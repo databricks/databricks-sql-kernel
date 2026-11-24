@@ -47,8 +47,8 @@ use crate::kernel_error::{Error, Result};
 use crate::util::runtime::block_on_in_runtime;
 use oauth2::basic::BasicClient;
 use oauth2::{
-    AuthUrl, AuthorizationCode, ClientId, CsrfToken, PkceCodeChallenge, RedirectUrl, RefreshToken,
-    Scope, TokenResponse, TokenUrl,
+    AuthUrl, AuthorizationCode, ClientId, CsrfToken, HttpRequest, HttpResponse, PkceCodeChallenge,
+    RedirectUrl, RefreshToken, RequestTokenError, Scope, TokenResponse, TokenUrl,
 };
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -61,6 +61,40 @@ const DEFAULT_CALLBACK_PORT: u16 = 8030;
 
 /// Default timeout for waiting for the OAuth callback.
 const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Send an `oauth2`-built token request once through the kernel client:
+/// no retry ladder (error statuses reach `oauth2` as before), but a
+/// Negotiate proxy 407 gets its fresh-token retry (D3).
+pub(crate) async fn send_token_request(
+    http_client: &DatabricksHttpClient,
+    request: HttpRequest,
+) -> Result<HttpResponse> {
+    let request = reqwest::Request::try_from(request).map_err(|e| {
+        Error::invalid_argument().message(format!("failed to build token request: {e}"))
+    })?;
+    let response = http_client
+        .send_once(request)
+        .await?
+        .map_err(|e| Error::network_error().message(format!("token request failed: {e}")))?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.bytes().await.map_err(|e| {
+        Error::network_error().message(format!("failed to read token response: {e}"))
+    })?;
+    let mut http_response = HttpResponse::new(body.to_vec());
+    *http_response.status_mut() = status;
+    *http_response.headers_mut() = headers;
+    Ok(http_response)
+}
+
+/// A token-request failure for the user: `oauth2` shows a transport
+/// failure only as "Request failed", so use the kernel's own message.
+fn token_error_text<T: oauth2::ErrorResponse + 'static>(e: &RequestTokenError<Error, T>) -> String {
+    match e {
+        RequestTokenError::Request(e) => e.message.clone(),
+        other => other.to_string(),
+    }
+}
 
 /// Persist `token` to the on-disk cache, or do nothing when disk caching
 /// is disabled (`passphrase` is `None`).
@@ -405,7 +439,7 @@ impl AuthProvider for AuthorizationCodeProvider {
                                 .exchange_refresh_token(&RefreshToken::new(
                                     refresh_token_str.clone(),
                                 ))
-                                .request_async(http_client.inner())
+                                .request_async(&|request| send_token_request(&http_client, request))
                                 .await
                             {
                                 Ok(token_response) => {
@@ -466,6 +500,7 @@ impl AuthProvider for AuthorizationCodeProvider {
                                     // browser flow remains reachable only for a
                                     // genuine first connect (no cached token),
                                     // below.
+                                    let e = token_error_text(&e);
                                     crate::klog::warn!("OAuth token refresh failed: {}", e);
                                     return Err(Error::unauthenticated().message(format!(
                                         "OAuth token refresh failed (refresh token expired or \
@@ -535,11 +570,14 @@ impl AuthProvider for AuthorizationCodeProvider {
                     let token_response = oauth_client
                         .exchange_code(AuthorizationCode::new(authorization_code))
                         .set_pkce_verifier(pkce_verifier)
-                        .request_async(http_client.inner())
+                        .request_async(&|request| send_token_request(&http_client, request))
                         .await
                         .map_err(|e| {
                             Error::unauthenticated()
-                                .message(format!("U2M authorization code exchange failed: {}", e))
+                                .message(format!(
+                                    "U2M authorization code exchange failed: {}",
+                                    token_error_text(&e)
+                                ))
                                 .context("authorization code grant")
                         })?;
 

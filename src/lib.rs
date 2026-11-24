@@ -135,8 +135,8 @@ pub mod c_abi;
 // === Public re-exports ===
 pub use config::{
     AuthConfig, ConnectionConfig, DefaultOpts, GeospatialResultRepresentation, HttpConfig,
-    LoggingConfig, ProxyConfig, ResultConfig, SessionConfig, TelemetryConfig, TlsConfig,
-    TokenCacheConfig, TransportMode,
+    LoggingConfig, NegotiateTokenCallback, ProxyAuth, ProxyConfig, ResultConfig, SessionConfig,
+    TelemetryConfig, TlsConfig, TokenCacheConfig, TransportMode,
 };
 pub use kernel_error::{Error, ErrorCode, Result};
 /// The `tracing` target string stamped on every kernel log event.

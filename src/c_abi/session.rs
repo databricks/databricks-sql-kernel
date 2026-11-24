@@ -27,8 +27,8 @@
 
 use super::{block_on_ffi, KernelStatusCode};
 use crate::config::{
-    AuthConfig, ConnectionConfig, GeospatialResultRepresentation, HttpConfig, ProxyConfig,
-    ResultConfig, TelemetryConfig, TlsConfig, TokenCacheConfig,
+    AuthConfig, ConnectionConfig, GeospatialResultRepresentation, HttpConfig, ProxyAuth,
+    ProxyConfig, ResultConfig, TelemetryConfig, TlsConfig, TokenCacheConfig,
 };
 use crate::kernel_error::Error;
 use crate::logging::{LoggingOutcome, LoggingSink};
@@ -149,6 +149,9 @@ pub struct KernelSessionConfig {
     /// Programmatic HTTP proxy (populated by `..._set_proxy`). `None` ⇒
     /// reqwest's env-var proxy behaviour.
     proxy: Option<ProxySpec>,
+    /// Negotiate proxy auth (populated by `..._set_proxy_negotiate`);
+    /// requires `proxy`.
+    proxy_negotiate: Option<ProxyAuth>,
     /// TLS relaxations / custom trust (populated by the `..._set_tls_*`
     /// setters). Defaults to the kernel's strict validation.
     tls: TlsSpec,
@@ -294,6 +297,7 @@ pub unsafe extern "C" fn kernel_session_config_new(
         session_conf: HashMap::new(),
         geospatial_result_representation: None,
         proxy: None,
+        proxy_negotiate: None,
         tls: TlsSpec::default(),
         custom_headers: Vec::new(),
         sea_response_compression_enabled: false,
@@ -1288,6 +1292,34 @@ pub unsafe extern "C" fn kernel_session_config_set_proxy(
     })
 }
 
+/// Authenticate to the proxy set by `kernel_session_config_set_proxy` with
+/// Kerberos (`Proxy-Authorization: Negotiate`), using the ambient
+/// credential cache / logon session. The target is `service/host[@realm]`:
+/// NULL or empty `service` means `HTTP`, `host` the proxy host and `realm`
+/// the Kerberos default realm. Session open fails if the proxy has Basic
+/// credentials, is not `http(s)://`, or the kernel lacks the
+/// `proxy-negotiate` feature. Maps to `ProxyAuth::Negotiate`.
+///
+/// # Safety
+/// `config` must be a live config handle; the args, if non-null, must be
+/// NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_proxy_negotiate(
+    config: *mut KernelSessionConfig,
+    service: *const c_char,
+    host: *const c_char,
+    realm: *const c_char,
+) -> KernelStatusCode {
+    set_on_config(config, |c| {
+        c.proxy_negotiate = Some(ProxyAuth::Negotiate {
+            service: optional_str(service, "proxy negotiate service")?,
+            host: optional_str(host, "proxy negotiate host")?,
+            realm: optional_str(realm, "proxy negotiate realm")?,
+        });
+        Ok(())
+    })
+}
+
 /// Add a PEM-encoded CA-certificate bundle (bytes) to the TLS trust store
 /// on top of the system roots — for a corporate re-signing proxy or an
 /// on-prem CA. Maps to `TlsConfig::custom_ca_cert`.
@@ -1755,6 +1787,7 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
         session_conf,
         geospatial_result_representation,
         proxy,
+        proxy_negotiate,
         tls,
         custom_headers,
         sea_response_compression_enabled,
@@ -1831,12 +1864,19 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
             }
 
             // Programmatic proxy (env-var behaviour preserved when unset).
+            if proxy.is_none() && proxy_negotiate.is_some() {
+                return Err(Error::invalid_argument().message(
+                    "kernel_session_config_set_proxy_negotiate requires \
+                     kernel_session_config_set_proxy",
+                ));
+            }
             if let Some(p) = proxy {
                 builder = builder.proxy(ProxyConfig {
                     url: Some(p.url),
                     username: p.username,
                     password: p.password,
                     bypass_hosts: p.bypass_hosts,
+                    auth: proxy_negotiate.unwrap_or_default(),
                     ..ProxyConfig::default()
                 });
             }

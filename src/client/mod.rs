@@ -32,6 +32,7 @@
 //! [`sea`]: self::sea
 
 pub mod http;
+pub(crate) mod proxy_negotiate;
 pub mod retry;
 pub mod sea;
 #[cfg(all(windows, feature = "tls-rustls"))]

@@ -260,6 +260,46 @@ fn build_http_config(
     Ok(Some(http))
 }
 
+/// Explicit proxy from the `proxy_*` kwargs; `None` keeps the kernel's
+/// environment-variable proxy behaviour. `proxy_negotiate_token` is a
+/// zero-argument callable returning one raw SPNEGO/Kerberos token
+/// (`bytes`) for the proxy; the kernel calls it from a worker thread at
+/// session open and once more if the proxy answers a `CONNECT` with 407.
+/// If it raises or returns no token, the request fails closed.
+fn build_proxy_config(
+    py: Python<'_>,
+    url: Option<String>,
+    bypass_hosts: Option<String>,
+    negotiate_token: Option<Py<PyAny>>,
+) -> PyResult<Option<databricks_sql_kernel::ProxyConfig>> {
+    if url.is_none() && bypass_hosts.is_none() && negotiate_token.is_none() {
+        return Ok(None);
+    }
+    let mut proxy = databricks_sql_kernel::ProxyConfig::default();
+    proxy.url = url;
+    proxy.bypass_hosts = bypass_hosts;
+    if let Some(callable) = negotiate_token {
+        if !callable.bind(py).is_callable() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "proxy_negotiate_token must be a callable returning bytes",
+            ));
+        }
+        proxy.auth = databricks_sql_kernel::ProxyAuth::NegotiateCallback(
+            databricks_sql_kernel::NegotiateTokenCallback::new(move || {
+                Python::attach(|py| {
+                    let value = callable.call0(py).map_err(|e| e.to_string())?;
+                    let value = value.bind(py);
+                    let bytes = value
+                        .cast::<pyo3::types::PyBytes>()
+                        .map_err(|_| "proxy_negotiate_token must return bytes".to_string())?;
+                    Ok(bytes.as_bytes().to_vec())
+                })
+            }),
+        );
+    }
+    Ok(Some(proxy))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_driver_system_configuration(
     driver_name: Option<String>,
@@ -347,6 +387,16 @@ impl Session {
     /// `tls_client_cert` + `tls_client_key` (both PEM bytes) configure
     /// mutual TLS. The two mTLS fields must be set together.
     ///
+    /// Proxy: `proxy_url` (`http://` or `https://`) overrides the
+    /// `HTTPS_PROXY` / `NO_PROXY` environment variables, with
+    /// `proxy_bypass_hosts` (comma-separated) as its bypass list.
+    /// `proxy_negotiate_token` (requires `proxy_url`) authenticates to it
+    /// with `Proxy-Authorization: Negotiate`: a zero-argument callable
+    /// returning one raw SPNEGO/Kerberos token as `bytes`, called at
+    /// session open and once more if the proxy answers 407. If it raises
+    /// or returns no token, the connection fails; it never falls back to
+    /// another proxy or a direct connection.
+    ///
     /// Retry/backoff: all optional, default to the kernel's built-in
     /// policy (1s/60s backoff, 6 total attempts, 900s budget) when
     /// unset. `retry_min_wait_secs` / `retry_max_wait_secs` bound the
@@ -417,6 +467,9 @@ impl Session {
         tls_skip_hostname_verify=false,
         tls_client_cert=None,
         tls_client_key=None,
+        proxy_url=None,
+        proxy_bypass_hosts=None,
+        proxy_negotiate_token=None,
         sea_response_compression_enabled=false,
         request_timeout_secs=None,
         max_connections=None,
@@ -485,6 +538,9 @@ impl Session {
         tls_skip_hostname_verify: bool,
         tls_client_cert: Option<Vec<u8>>,
         tls_client_key: Option<Vec<u8>>,
+        proxy_url: Option<String>,
+        proxy_bypass_hosts: Option<String>,
+        proxy_negotiate_token: Option<Py<PyAny>>,
         sea_response_compression_enabled: bool,
         request_timeout_secs: Option<f64>,
         max_connections: Option<usize>,
@@ -589,6 +645,9 @@ impl Session {
             None
         };
 
+        let proxy_config =
+            build_proxy_config(py, proxy_url, proxy_bypass_hosts, proxy_negotiate_token)?;
+
         // Build an HttpConfig only when the caller tuned the request timeout,
         // retry/backoff, or supplied custom headers; otherwise leave the
         // builder on its defaults (120s request timeout,
@@ -666,6 +725,9 @@ impl Session {
                 .auth(auth_config);
             if let Some(tls) = tls_config {
                 builder = builder.tls(tls);
+            }
+            if let Some(proxy) = proxy_config {
+                builder = builder.proxy(proxy);
             }
             if let Some(http) = http_config {
                 builder = builder.http(http);

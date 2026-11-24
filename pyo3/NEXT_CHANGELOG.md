@@ -16,6 +16,7 @@ changes go in the root `NEXT_CHANGELOG.md`.
 - `Session(..., port=None)`: an optional connection port. A value outside
   `0..=65535` raises `ValueError`; a host the kernel can't combine with the port
   raises `KernelError` (`InvalidArgument`).
+- `Session` accepts `proxy_url`, `proxy_bypass_hosts` and `proxy_negotiate_token` (a callable returning a Kerberos token as `bytes`) to authenticate to an HTTP proxy with `Proxy-Authorization: Negotiate`. The wheel links no GSSAPI library.
 
 ### Changed
 

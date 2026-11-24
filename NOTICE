@@ -35,6 +35,9 @@ Copyright: Copyright (c) 2014--2026, Kang Seonghoon and contributors; Copyright 
 Package: chrono-tz
 Project URL: https://github.com/chronotope/chrono-tz
 Copyright: Copyright (c) 2016-2024 Benjamin Sago & the chronotope maintainers
+Package: cross-krb5 (optional, `proxy-negotiate` feature; links the system GSSAPI library, e.g. MIT `libgssapi_krb5`)
+Project URL: https://github.com/estokes/cross-krb5
+Copyright: Copyright cross-krb5 Authors.
 
 
 Package: dashmap

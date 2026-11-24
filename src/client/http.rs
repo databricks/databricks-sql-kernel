@@ -23,6 +23,7 @@
 //! - Configurable timeouts
 
 use crate::auth::AuthProvider;
+use crate::client::proxy_negotiate::{is_proxy_auth_required, next_redirect, NegotiateSource};
 use crate::client::retry::{
     calculate_backoff, is_certificate_verification_failure, RequestCategory, RequestType,
     RetryConfig, RetryStrategy,
@@ -127,6 +128,8 @@ pub struct ProxyConfig {
     /// Comma-separated list of hosts/domains to bypass the proxy
     /// (e.g., "localhost,*.internal.corp,.example.com").
     pub bypass_hosts: Option<String>,
+    /// Proxy authentication scheme (Basic/none or Negotiate).
+    pub auth: crate::config::ProxyAuth,
 }
 
 impl std::fmt::Debug for ProxyConfig {
@@ -136,6 +139,7 @@ impl std::fmt::Debug for ProxyConfig {
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("bypass_hosts", &self.bypass_hosts)
+            .field("auth", &self.auth)
             .finish()
     }
 }
@@ -393,6 +397,143 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
     })
 }
 
+/// Test hook: the proxy URL of each client whose [`ReusableTls`] was loaded.
+#[cfg(test)]
+static TLS_LOADS: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mutex::new(Vec::new());
+
+/// The token-independent, costly part of a Negotiate client's TLS setup. It
+/// is loaded once per [`DatabricksHttpClient`] and shared by its first client
+/// and every proxy-407 rebuild, so a rebuild only creates a client with the
+/// new token instead of reloading the system trust store. It comes from the
+/// same [`TlsConfig`] settings as reqwest's own setup, with the same result.
+#[derive(Clone)]
+struct ReusableTls {
+    /// The connector, built with the native-tls calls reqwest 0.12 makes for
+    /// these settings: system roots, custom CAs, mTLS identity, verification
+    /// flags and SNI. reqwest's `http2` and `native-tls-alpn` are off, so it
+    /// sets no ALPN.
+    #[cfg(feature = "tls-native")]
+    connector: native_tls::TlsConnector,
+    /// The OS trust store, which `rustls-tls-native-roots` otherwise reloads
+    /// on every build. reqwest still builds the rest of the rustls setup.
+    #[cfg(feature = "tls-rustls")]
+    system_roots: Vec<reqwest::Certificate>,
+    /// With revocation on: the whole rustls config, as
+    /// [`super::tls_revocation::client_config`] builds it (session resumption
+    /// off, so clients share no session state).
+    #[cfg(all(windows, feature = "tls-rustls"))]
+    revocation: Option<rustls::ClientConfig>,
+}
+
+impl std::fmt::Debug for ReusableTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReusableTls")
+    }
+}
+
+/// Built at the first Negotiate client build; `None` keeps reqwest's own setup.
+type SharedTls = OnceLock<Option<ReusableTls>>;
+
+impl ReusableTls {
+    /// `None` for a custom CA bundle that native-tls and reqwest would parse
+    /// differently: that client keeps reqwest's own TLS setup.
+    /// `revocation` is the effective mode; this backend rejects it at open.
+    #[cfg(feature = "tls-native")]
+    fn load(config: &TlsConfig, _revocation: Option<bool>) -> Result<Option<Self>> {
+        let mut tls = native_tls::TlsConnector::builder();
+        tls.danger_accept_invalid_hostnames(config.allow_hostname_mismatch.unwrap_or(false))
+            .danger_accept_invalid_certs(config.allow_self_signed.unwrap_or(false))
+            .use_sni(true)
+            .disable_built_in_roots(false);
+        let file = match &config.trusted_certificate_path {
+            Some(path) => Some(std::fs::read(path).map_err(|e| {
+                Error::invalid_argument()
+                    .message(format!("Failed to read TLS certificate '{path}': {e}"))
+            })?),
+            None => None,
+        };
+        for pem in file.iter().chain(&config.trusted_certificate_pem) {
+            // reqwest reads only `CERTIFICATE` blocks and OpenSSL also reads
+            // other labels, so the same count means the same certificates.
+            let (Ok(certs), Ok(expected)) = (
+                native_tls::Certificate::stack_from_pem(pem),
+                reqwest::Certificate::from_pem_bundle(pem),
+            ) else {
+                return Ok(None);
+            };
+            if certs.len() != expected.len() {
+                return Ok(None);
+            }
+            for cert in certs {
+                tls.add_root_certificate(cert);
+            }
+        }
+        if let (Some(cert), Some(key)) = (&config.client_cert_pem, &config.client_key_pem) {
+            tls.identity(native_tls::Identity::from_pkcs8(cert, key).map_err(|e| {
+                Error::invalid_argument().message(format!(
+                    "Invalid mTLS client certificate/key in TlsConfig.client_cert_pem/client_key_pem: {e}"
+                ))
+            })?);
+        }
+        let connector = tls.build().map_err(|e| {
+            Error::invalid_argument().message(format!("Failed to create HTTP client: {e}"))
+        })?;
+        Ok(Some(Self { connector }))
+    }
+
+    /// `revocation` is the effective mode (Windows only; rejected at open elsewhere).
+    #[cfg(feature = "tls-rustls")]
+    fn load(config: &TlsConfig, revocation: Option<bool>) -> Result<Option<Self>> {
+        #[cfg(windows)]
+        if let Some(accept_undetermined) = revocation {
+            let config = super::tls_revocation::client_config(config, accept_undetermined)?;
+            return Ok(Some(Self {
+                system_roots: Vec::new(),
+                revocation: Some(config),
+            }));
+        }
+        let _ = (config, revocation);
+        let loaded = rustls_native_certs::load_native_certs();
+        let mut store = rustls::RootCertStore::empty();
+        let (mut system_roots, mut invalid) = (Vec::new(), 0);
+        for cert in loaded.certs {
+            // Like reqwest, skip certificates rustls cannot use as roots.
+            if store.add(cert.clone()).is_err() {
+                invalid += 1;
+                continue;
+            }
+            system_roots.push(reqwest::Certificate::from_der(&cert).map_err(|e| {
+                Error::invalid_argument().message(format!("Failed to create HTTP client: {e}"))
+            })?);
+        }
+        if system_roots.is_empty() && invalid > 0 {
+            return Err(Error::invalid_argument().message(
+                "Failed to create HTTP client: zero valid certificates found in native root store",
+            ));
+        }
+        Ok(Some(Self {
+            system_roots,
+            #[cfg(windows)]
+            revocation: None,
+        }))
+    }
+
+    fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        #[cfg(all(windows, feature = "tls-rustls"))]
+        if let Some(config) = &self.revocation {
+            return builder.use_preconfigured_tls(config.clone());
+        }
+        #[cfg(feature = "tls-native")]
+        let builder = builder.use_preconfigured_tls(self.connector.clone());
+        #[cfg(feature = "tls-rustls")]
+        let builder = self.system_roots.iter().cloned().fold(
+            builder.tls_built_in_native_certs(false),
+            reqwest::ClientBuilder::add_root_certificate,
+        );
+        builder
+    }
+}
+
 /// HTTP client for communicating with Databricks SQL endpoints.
 ///
 /// This client handles:
@@ -417,6 +558,11 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
 #[derive(Debug)]
 pub struct DatabricksHttpClient {
     client: Client,
+    /// Replaces `client` for new requests once a Negotiate proxy `407` made
+    /// the kernel rebuild it with a fresh token (its pool keeps that tunnel).
+    negotiate_client: std::sync::RwLock<Option<Client>>,
+    /// With Negotiate, the TLS setup shared by every client build.
+    negotiate_tls: Arc<SharedTls>,
     config: HttpClientConfig,
     auth_provider: OnceLock<Arc<dyn AuthProvider>>,
     retry_configs: HashMap<RequestCategory, RetryConfig>,
@@ -529,8 +675,13 @@ impl DatabricksHttpClient {
         let revocation = revocation.filter(|_| config.tls.allow_self_signed != Some(true));
 
         // Follow redirects for normal traffic (reqwest's default policy).
-        let client =
-            Self::build_reqwest_client(&config, reqwest::redirect::Policy::default(), revocation)?;
+        let negotiate_tls = Arc::new(SharedTls::new());
+        let client = Self::build_reqwest_client(
+            &config,
+            Self::redirect_policy(&config),
+            revocation,
+            Self::shared_tls(&config, &negotiate_tls),
+        )?;
 
         // Surface which TLS backend was compiled in so oncall debugging
         // a handshake / unknown-CA report can tell at a glance whether
@@ -550,11 +701,31 @@ impl DatabricksHttpClient {
 
         Ok(Self {
             client,
+            negotiate_client: std::sync::RwLock::new(None),
+            negotiate_tls,
             config,
             auth_provider: OnceLock::new(),
             retry_configs,
             revocation,
         })
+    }
+
+    /// [`Self::with_revocation`] for async callers: with Negotiate the first
+    /// token is created off the async workers (GSSAPI may contact the KDC; a
+    /// token callback may block). Default proxy auth builds inline.
+    pub(crate) async fn with_revocation_async(
+        config: HttpClientConfig,
+        retry_configs: HashMap<RequestCategory, RetryConfig>,
+        revocation: Option<bool>,
+    ) -> Result<Self> {
+        if matches!(config.proxy.auth, crate::config::ProxyAuth::Default) {
+            return Self::with_revocation(config, retry_configs, revocation);
+        }
+        tokio::task::spawn_blocking(move || {
+            Self::with_revocation(config, retry_configs, revocation)
+        })
+        .await
+        .map_err(|e| Error::internal().message(format!("Negotiate token task failed: {e}")))?
     }
 
     /// Build a `reqwest::Client` from `config` with the given redirect policy.
@@ -563,10 +734,13 @@ impl DatabricksHttpClient {
     /// does NOT follow redirects (to read the first `/aad/auth` hop's
     /// `Location`) while still honouring the workspace's TLS, proxy, timeout,
     /// and user-agent configuration.
+    ///
+    /// `tls` (Negotiate only) is loaded at the first build and reused after.
     fn build_reqwest_client(
         config: &HttpClientConfig,
         redirect: reqwest::redirect::Policy,
         revocation: Option<bool>,
+        tls: Option<&SharedTls>,
     ) -> Result<Client> {
         check_revocation_support(&config.tls, revocation)?;
         let mut builder = Client::builder()
@@ -698,6 +872,15 @@ impl DatabricksHttpClient {
             (None, None) => {}
         }
 
+        // Negotiate: validated before any I/O; the token is created per
+        // client build (preemptive) and rides only on the proxy CONNECT.
+        let negotiate = NegotiateSource::resolve(
+            config.proxy.url.as_deref(),
+            config.proxy.username.as_deref(),
+            config.proxy.password.as_deref(),
+            &config.proxy.auth,
+        )?;
+
         // Apply proxy configuration
         if let Some(ref proxy_url) = config.proxy.url {
             // Validate proxy URL scheme
@@ -713,9 +896,13 @@ impl DatabricksHttpClient {
                     .message(format!("Invalid proxy URL '{}': {}", proxy_url, e))
             })?;
 
+            if let Some(ref negotiate) = negotiate {
+                proxy = proxy.custom_http_auth(negotiate.header()?);
+                debug!("HTTP proxy auth: Negotiate configured ({negotiate:?})");
+            }
             // Add basic auth if credentials provided.
             // Explicit username/password override any credentials embedded in the URL.
-            if let Some(ref username) = config.proxy.username {
+            else if let Some(ref username) = config.proxy.username {
                 if proxy_url.contains('@') {
                     warn!("Proxy URL contains embedded credentials, but explicit username/password are also set; explicit credentials take precedence");
                 }
@@ -756,14 +943,26 @@ impl DatabricksHttpClient {
 
         // With revocation on, the verifier replaces reqwest's trust roots and identity.
         // Those were already validated above. `allow_self_signed` turns revocation off.
+        // With Negotiate it is part of the reused TLS setup below.
+        let revocation = revocation.filter(|_| config.tls.allow_self_signed != Some(true));
         #[cfg(all(windows, feature = "tls-rustls"))]
-        if let Some(accept_undetermined) =
-            revocation.filter(|_| config.tls.allow_self_signed != Some(true))
-        {
+        if let Some(accept_undetermined) = revocation.filter(|_| tls.is_none()) {
             builder = builder.use_preconfigured_tls(super::tls_revocation::client_config(
                 &config.tls,
                 accept_undetermined,
             )?);
+        }
+
+        // After the token, so a missing ticket still fails fast.
+        if let Some(shared) = tls {
+            if shared.get().is_none() {
+                #[cfg(test)]
+                TLS_LOADS.lock().unwrap().push(config.proxy.url.clone());
+                let _ = shared.set(ReusableTls::load(&config.tls, revocation)?);
+            }
+            if let Some(Some(reusable)) = shared.get() {
+                builder = reusable.apply(builder);
+            }
         }
 
         builder.build().map_err(|e| {
@@ -806,6 +1005,132 @@ impl DatabricksHttpClient {
     /// Returns the underlying reqwest client for building requests.
     pub fn inner(&self) -> &Client {
         &self.client
+    }
+
+    /// The client new requests go through: the Negotiate rebuild, if any.
+    pub(crate) fn current_client(&self) -> Client {
+        self.negotiate_client
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| self.client.clone())
+    }
+
+    /// Negotiate clients follow no redirects: [`Self::send_once`] follows
+    /// them hop by hop so a proxy 407 is retried at the failing hop.
+    fn redirect_policy(config: &HttpClientConfig) -> reqwest::redirect::Policy {
+        match config.proxy.auth {
+            crate::config::ProxyAuth::Default => reqwest::redirect::Policy::default(),
+            _ => reqwest::redirect::Policy::none(),
+        }
+    }
+
+    /// The shared TLS setup to build with: only with Negotiate.
+    fn shared_tls<'a>(config: &HttpClientConfig, tls: &'a SharedTls) -> Option<&'a SharedTls> {
+        (!matches!(config.proxy.auth, crate::config::ProxyAuth::Default)).then_some(tls)
+    }
+
+    /// Rebuild the client with a fresh Negotiate token after a proxy 407.
+    async fn rebuild_negotiate_client(&self) -> Result<Client> {
+        self.build_negotiate_client(Self::redirect_policy(&self.config))
+            .await
+    }
+
+    /// Build a client with a fresh Negotiate token, off the async workers
+    /// (GSSAPI may contact the KDC; a token callback may block). It reuses
+    /// the client's TLS setup, so only the token is new.
+    async fn build_negotiate_client(&self, redirect: reqwest::redirect::Policy) -> Result<Client> {
+        let (config, tls) = (self.config.clone(), self.negotiate_tls.clone());
+        let revocation = self.revocation;
+        tokio::task::spawn_blocking(move || {
+            Self::build_reqwest_client(&config, redirect, revocation, Some(&tls))
+        })
+        .await
+        .map_err(|e| Error::internal().message(format!("Negotiate token task failed: {e}")))?
+    }
+
+    /// Send `request` once, without the retry ladder. The outer error is a
+    /// kernel failure; the inner result is the transport outcome.
+    ///
+    /// Without Negotiate this is `execute` on the client. With Negotiate (D3)
+    /// it follows redirects itself ([`next_redirect`]). A proxy 407 on a
+    /// hop's `CONNECT` gets one retry of that hop on a client rebuilt with a
+    /// fresh token, so hops that already reached their server are never
+    /// resent. A second 407 on the same hop fails closed.
+    ///
+    /// Like reqwest's own redirect handling, one deadline (the request's
+    /// timeout, else the client's) covers every hop, the token rebuild and
+    /// the final response body: each hop is sent with the remaining time.
+    pub(crate) async fn send_once(
+        &self,
+        request: Request,
+    ) -> Result<std::result::Result<Response, reqwest::Error>> {
+        let mut client = self.current_client();
+        if matches!(self.config.proxy.auth, crate::config::ProxyAuth::Default) {
+            return Ok(client.execute(request).await);
+        }
+        let budget = request
+            .timeout()
+            .copied()
+            .unwrap_or(self.config.read_timeout);
+        let deadline = tokio::time::Instant::now() + budget;
+        // An exhausted budget fails the hop with reqwest's own timeout error.
+        let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+        let mut rebuilt = false;
+        let mut previous = Vec::new();
+        let mut hop = request;
+        loop {
+            let mut fresh_token = false;
+            let response = loop {
+                // A streaming body cannot be resent: one plain attempt.
+                let Some(mut attempt) = hop.try_clone() else {
+                    *hop.timeout_mut() = Some(remaining());
+                    return Ok(client.execute(hop).await);
+                };
+                *attempt.timeout_mut() = Some(remaining());
+                match client.execute(attempt).await {
+                    Ok(response) => break response,
+                    Err(mut e) if is_proxy_auth_required(&e) => {
+                        if fresh_token {
+                            if let Some(url) = e.url_mut() {
+                                url.set_query(None);
+                            }
+                            let mut causes = super::error_chain(&e)
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>();
+                            causes.dedup();
+                            return Err(Error::unauthenticated().message(format!(
+                                "Negotiate proxy authentication failed: the proxy rejected a \
+                                 fresh token (HTTP 407): {}",
+                                causes.join(": ")
+                            )));
+                        }
+                        debug!("proxy 407; retrying this hop once with a fresh Negotiate token");
+                        client = tokio::time::timeout(remaining(), self.rebuild_negotiate_client())
+                            .await
+                            .map_err(|_| {
+                                Error::timeout().message(format!(
+                                    "Negotiate proxy authentication timed out: no fresh token \
+                                     within the {budget:?} request timeout"
+                                ))
+                            })??;
+                        (rebuilt, fresh_token) = (true, true);
+                    }
+                    Err(e) => return Ok(Err(e)),
+                }
+            };
+            if rebuilt {
+                // Its tunnel is up: later requests reuse its pool.
+                *self
+                    .negotiate_client
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client.clone());
+            }
+            match next_redirect(&hop, &response, &mut previous)? {
+                Some(next) => hop = next,
+                None => return Ok(Ok(response)),
+            }
+        }
     }
 
     /// Get the authorization header value.
@@ -877,11 +1202,12 @@ impl DatabricksHttpClient {
     /// `azure_tenant_id` (which skips discovery entirely). A single hop is
     /// sufficient for discovery, so no retry is attempted here.
     pub async fn first_redirect_location(&self, url: &str) -> Result<Option<String>> {
-        let client = Self::build_reqwest_client(
-            &self.config,
-            reqwest::redirect::Policy::none(),
-            self.revocation,
-        )?;
+        let redirect = reqwest::redirect::Policy::none();
+        let client = if matches!(self.config.proxy.auth, crate::config::ProxyAuth::Default) {
+            Self::build_reqwest_client(&self.config, redirect, self.revocation, None)?
+        } else {
+            self.build_negotiate_client(redirect).await?
+        };
         let response = client.get(url).send().await.map_err(|e| {
             Error::network_error().message(format!("Redirect-probe request to {url} failed: {e}"))
         })?;
@@ -920,7 +1246,6 @@ impl DatabricksHttpClient {
             .body()
             .and_then(|b| b.as_bytes())
             .map(|b| b.to_vec());
-
         loop {
             attempts += 1;
 
@@ -1016,7 +1341,8 @@ impl DatabricksHttpClient {
                 max_attempts
             );
 
-            match self.client.execute(request).await {
+            // Negotiate's proxy 407 retry happens per hop inside `send_once`.
+            match self.send_once(request).await? {
                 Ok(response) => {
                     let status = response.status();
 
@@ -1195,6 +1521,10 @@ mod revocation_support_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "http_negotiate_tests.rs"]
+mod negotiate_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1933,6 +2263,7 @@ lGrv15pBcePj
             username: Some("user".to_string()),
             password: Some("secret123".to_string()),
             bypass_hosts: None,
+            ..Default::default()
         };
         let debug_output = format!("{:?}", config);
         assert!(debug_output.contains("[REDACTED]"));
