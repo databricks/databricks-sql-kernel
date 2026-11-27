@@ -153,6 +153,7 @@ fn build_execute_params(
             wait_timeout,
             on_wait_timeout,
             row_limit: spec.row_limit,
+            lz4_compression: spec.lz4_compression,
             ..ExecuteParams::default()
         },
         parameter_sets: Vec::new(),

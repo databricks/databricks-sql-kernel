@@ -687,6 +687,14 @@ impl SeaRestTransport {
             ),
             Some(SessionRoute::Realtime { .. }) => (None, None),
         };
+        let compression = if scalar
+            .lz4_compression
+            .unwrap_or(self.config.lz4_compression_enabled)
+        {
+            "LZ4_FRAME"
+        } else {
+            "NONE"
+        };
         let request_body = ExecuteStatementRequest {
             warehouse_id,
             statement: sql.to_string(),
@@ -699,7 +707,7 @@ impl SeaRestTransport {
             wait_timeout: scalar.wait_timeout.clone(),
             on_wait_timeout: scalar.on_wait_timeout.clone(),
             row_limit: scalar.row_limit,
-            result_compression: Some("LZ4_FRAME".to_string()),
+            result_compression: Some(compression.to_string()),
             parameters: scalar.parameters.clone(),
             query_tags: scalar.query_tags.clone(),
         };
