@@ -16,6 +16,7 @@ changes go in the root `NEXT_CHANGELOG.md`.
 - `Session(..., port=None)`: an optional connection port. A value outside
   `0..=65535` raises `ValueError`; a host the kernel can't combine with the port
   raises `KernelError` (`InvalidArgument`).
+- `Statement.set_lz4_compression` overrides Arrow result LZ4 compression per statement.
 
 ### Changed
 - Allow pyarrow 24.x through 26.x on Python 3.10+ (`pyarrow>=23.0.1,<27`),
