@@ -164,6 +164,7 @@ impl ConnectionConfig {
 /// language's value onto this; [`port_from_value`] holds the rules, so every binding accepts the
 /// same ports and reports a bad one with the same message.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum PortValue {
     /// An integer, such as a Python `int`.
     Integer(i64),
@@ -234,9 +235,9 @@ pub(crate) fn fold_host_port(
     if port == 0 {
         return Ok((host.to_owned(), None));
     }
-    let default_port = match host.split_once("://") {
-        Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => 443,
-        Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => 80,
+    let (default_port, rest) = match host.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (443, rest),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (80, rest),
         _ => {
             return Err(invalid_port(
                 port,
@@ -255,18 +256,20 @@ pub(crate) fn fold_host_port(
             "credentials (userinfo) cannot be combined with a port",
         ));
     }
+    // Checked on the raw text: the parser would normalise a path such as `/a/..` away, and it
+    // reads `\` as a path separator too. A trailing `/` is already stripped by normalise_host.
+    if rest.contains(['/', '?', '#', '\\']) {
+        return Err(invalid_port(
+            port,
+            "a port cannot be combined with a host that has a path, query or fragment",
+        ));
+    }
     let mut url = reqwest::Url::parse(host).map_err(|_| {
         invalid_port(
             port,
             "the host is not a valid host name or IP address (an IPv6 address needs brackets)",
         )
     })?;
-    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
-        return Err(invalid_port(
-            port,
-            "a port cannot be combined with a host that has a path, query or fragment",
-        ));
-    }
     let conflicting = match url.port() {
         Some(0) => {
             return Err(invalid_port(
@@ -2327,6 +2330,7 @@ mod tests {
         for host in [
             "https://",
             "https://h/path",
+            "https://h/private/..",
             "https://h?x=1",
             "https://h#frag",
             "https://h\\path",

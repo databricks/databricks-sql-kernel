@@ -318,9 +318,9 @@ impl Session {
     /// default (443 for `https`, 80 for `http`) change nothing. The host
     /// must not carry credentials, a path, a query, or a fragment, and an
     /// IPv6 address needs brackets. A non-default port already in `host`
-    /// wins over `port`, and the kernel logs a warning when they differ. A bad host/port combination raises `KernelError`
-    /// (`InvalidArgument`). A value outside `0..=65535`, or a non-int, raises
-    /// `ValueError`.
+    /// wins over `port`, and the kernel logs a warning when they differ. A
+    /// bad host/port combination raises `KernelError` (`InvalidArgument`). A
+    /// value outside `0..=65535`, or a non-int, raises `ValueError`.
     ///
     /// Auth: pass `auth_type` plus the matching credentials.
     ///
