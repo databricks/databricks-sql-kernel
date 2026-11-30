@@ -453,15 +453,10 @@ pub struct ConnectionOptions {
     /// server) can now route a single connection through a proxy
     /// programmatically.
     pub proxy: Option<ProxyInput>,
-    /// Per-connection socket read timeout, in milliseconds. Caps how
-    /// long a single HTTP round-trip may block waiting on the server
-    /// before the request errors out. Maps onto the kernel
-    /// [`HttpConfig::request_timeout`] (the internal reqwest
-    /// `Client::timeout`).
-    ///
-    /// Omitted ⇒ kernel default (120 000 ms / 120 s). Napi-rs
-    /// serialises `u32` as JS `number`; the largest representable value
-    /// (~49.7 days) far exceeds any sensible socket timeout.
+    /// Timeout for SQL HTTP requests, in milliseconds. A positive value also
+    /// sets the idle limit for Volume file transfers. Omitted keeps the SQL
+    /// default of 120 seconds and the Volume idle default of 15 minutes.
+    /// Zero disables the Volume idle limit and keeps the SQL request default.
     pub socket_timeout_ms: Option<u32>,
 }
 
@@ -657,7 +652,13 @@ fn build_http_config(options: &mut ConnectionOptions) -> HttpConfig {
     // `request_timeout` (the reqwest `Client::timeout`). Omitted ⇒ kernel
     // default (120 s).
     if let Some(ms) = options.socket_timeout_ms {
-        http.request_timeout = std::time::Duration::from_millis(u64::from(ms));
+        if ms == 0 {
+            http.storage_read_timeout = None;
+        } else {
+            let timeout = std::time::Duration::from_millis(u64::from(ms));
+            http.request_timeout = timeout;
+            http.storage_read_timeout = Some(timeout);
+        }
     }
     http
 }
@@ -1533,6 +1534,30 @@ mod tests {
         HeaderEntry {
             name: name.to_owned(),
             value: value.to_owned(),
+        }
+    }
+
+    #[test]
+    fn socket_timeout_sets_sql_and_storage_limits() {
+        use std::time::Duration;
+        for (value, sql, storage) in [
+            (
+                None,
+                Duration::from_secs(120),
+                Some(Duration::from_secs(900)),
+            ),
+            (Some(0), Duration::from_secs(120), None),
+            (
+                Some(1500),
+                Duration::from_millis(1500),
+                Some(Duration::from_millis(1500)),
+            ),
+        ] {
+            let mut options = base();
+            options.socket_timeout_ms = value;
+            let http = build_http_config(&mut options);
+            assert_eq!(http.request_timeout, sql, "{value:?}");
+            assert_eq!(http.storage_read_timeout, storage, "{value:?}");
         }
     }
 

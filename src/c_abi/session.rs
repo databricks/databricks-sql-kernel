@@ -660,7 +660,11 @@ pub unsafe extern "C" fn kernel_session_config_set_storage_read_timeout(
     timeout_ms: u64,
 ) -> KernelStatusCode {
     set_on_config(config, |c| {
-        c.storage_read_timeout = (timeout_ms != 0).then(|| Duration::from_millis(timeout_ms));
+        c.storage_read_timeout = Some(if timeout_ms == 0 {
+            Duration::MAX
+        } else {
+            Duration::from_millis(timeout_ms)
+        });
         Ok(())
     })
 }
@@ -1538,9 +1542,11 @@ fn merge_http_config(
     let mut http = HttpConfig {
         custom_headers,
         sea_response_compression_enabled,
-        storage_read_timeout,
         ..HttpConfig::default()
     };
+    if let Some(t) = storage_read_timeout {
+        http.storage_read_timeout = Some(t);
+    }
     if let Some(t) = request_timeout {
         http.request_timeout = t;
     }
@@ -2680,6 +2686,22 @@ mod tests {
                 .storage_read_timeout,
                 Some(Duration::from_millis(4_500))
             );
+            assert_eq!(
+                kernel_session_config_set_storage_read_timeout(config, 0),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                merge_http_config(
+                    Vec::new(),
+                    false,
+                    None,
+                    None,
+                    None,
+                    config.as_ref().unwrap().storage_read_timeout
+                )
+                .storage_read_timeout,
+                Some(Duration::MAX)
+            );
             kernel_session_config_free(config);
         }
     }
@@ -3461,6 +3483,7 @@ mod tests {
             None,
         );
         assert_eq!(http.request_timeout, Duration::from_millis(4_500));
+        assert_eq!(http.storage_read_timeout, Some(Duration::from_secs(900)));
         assert_eq!(http.retry_min_wait, default.retry_min_wait);
         assert_eq!(http.overall_timeout, default.overall_timeout);
     }

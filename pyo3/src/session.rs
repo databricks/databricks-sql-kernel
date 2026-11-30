@@ -326,7 +326,7 @@ impl Session {
     /// For Volume file transfers a positive value is an idle limit instead:
     /// a transfer fails after that long without progress, except a PUT
     /// that storage redirects, which is resent without the limit.
-    /// Unset or `0` sets no Volume idle limit.
+    /// Unset or `0` keeps the 15-minute default.
     ///
     /// `max_connections` sets the maximum idle connections retained per host.
     /// Unset keeps the kernel default (100); zero is rejected.

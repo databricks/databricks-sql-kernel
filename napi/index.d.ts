@@ -603,15 +603,10 @@ export interface ConnectionOptions {
    */
   proxy?: ProxyInput
   /**
-   * Per-connection socket read timeout, in milliseconds. Caps how
-   * long a single HTTP round-trip may block waiting on the server
-   * before the request errors out. Maps onto the kernel
-   * [`HttpConfig::request_timeout`] (the internal reqwest
-   * `Client::timeout`).
-   *
-   * Omitted ⇒ kernel default (120 000 ms / 120 s). Napi-rs
-   * serialises `u32` as JS `number`; the largest representable value
-   * (~49.7 days) far exceeds any sensible socket timeout.
+   * Timeout for SQL HTTP requests, in milliseconds. A positive value also
+   * sets the idle limit for Volume file transfers. Omitted keeps the SQL
+   * default of 120 seconds and the Volume idle default of 15 minutes.
+   * Zero disables the Volume idle limit and keeps the SQL request default.
    */
   socketTimeoutMs?: number
 }

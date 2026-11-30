@@ -82,10 +82,9 @@ no file moves and the result is only the server's instruction row.
 `execute_update` returns no rows, so without the option it fails with
 `InvalidState` for a Volume statement.
 The option remains enabled for the statement until set to JSON `null`; an empty
-array still permits REMOVE while denying file PUT and GET. Local `..` components collapse
-before symlink resolution. REMOVE of a missing object succeeds. Input-stream PUT is unsupported.
+array still permits REMOVE while denying file PUT and GET. REMOVE of a missing object succeeds. Input-stream PUT is unsupported.
 The client timeout ends at the terminal SQL status and does not bound Volume transfers.
-`SocketTimeout` (milliseconds) also sets the idle limit for Volume transfers;
+`SocketTimeout` (milliseconds) also sets the idle limit for Volume transfers (15 minutes when unset; `0` disables it);
 `adbc.databricks.http_request_timeout` sets only the SQL request deadline.
 See the kernel [Volume file operations](../README.md#volume-file-operations).
 

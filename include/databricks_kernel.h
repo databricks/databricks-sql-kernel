@@ -381,7 +381,7 @@ KernelStatusCode kernel_session_config_set_request_timeout(KernelSessionConfig* 
                                                            uint64_t request_timeout_ms);
 
 /* Idle limit for Volume file transfers: a transfer fails after this long without
- * progress. Also caps connection setup. Zero sets no limit. */
+ * progress. Also caps connection setup. Omitted defaults to 15 minutes; zero sets no limit. */
 KernelStatusCode kernel_session_config_set_storage_read_timeout(KernelSessionConfig* config,
                                                                 uint64_t timeout_ms);
 
