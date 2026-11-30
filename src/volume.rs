@@ -39,6 +39,7 @@ pub struct VolumeOptions {
     /// Local directories a PUT may read from and a GET may write to. Both the
     /// path named in the statement and the file it resolves to through
     /// symlinks must be inside one of them. Empty allows no local file access.
+    /// The first check collapses `..`; the resolved check follows symlinks before applying `..`.
     /// The check runs before the file is opened, so nothing else may swap
     /// files or links in these directories during a transfer.
     pub allowed_paths: Vec<PathBuf>,
@@ -127,7 +128,10 @@ impl VolumeState {
                     {
                         return Ok::<_, Error>((VolumeCompletion::NeedsInputStream, None));
                     }
-                    let client = self.storage.get().await?;
+                    let client = self
+                        .storage
+                        .get(matches!(instruction.operation, Operation::Get(_)))
+                        .await?;
                     let destination = self
                         .transfer(instruction, client, options, input_bytes)
                         .await?;
@@ -427,7 +431,10 @@ impl VolumeState {
                         .parent()
                         .ok_or_else(|| invalid("Missing destination parent"))?;
                     let temp = match tempfile::tempfile_in(parent) {
-                        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::PermissionDenied
+                                && existing.is_some() =>
+                        {
                             tempfile::tempfile()
                         }
                         other => other,
@@ -743,16 +750,11 @@ fn resolve_existing_parent(
                         .ok_or_else(|| invalid("Invalid local path"))?
                         .join(target)
                 };
-                return resolve_existing_parent(
-                    &normalize(&target)?,
-                    requested,
-                    remaining_symlinks - 1,
-                );
+                return resolve_existing_parent(&target, requested, remaining_symlinks - 1);
             }
-            let parent = path.parent().ok_or_else(|| local_error(error, requested))?;
-            let name = path
-                .file_name()
-                .ok_or_else(|| invalid("Invalid local path"))?;
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(local_error(error, requested));
+            };
             Ok(resolve_existing_parent(parent, requested, remaining_symlinks)?.join(name))
         }
         Err(error) => Err(local_error(error, requested)),
@@ -798,7 +800,8 @@ fn allowed_path(requested: &str, roots: &[PathBuf]) -> Result<PathBuf> {
                 .with_error_code("VOLUME_PATH_NOT_ALLOWED"),
         );
     }
-    let resolved = resolve_existing_parent(&path, requested, MAX_SYMLINK_RESOLUTIONS)?;
+    let absolute = std::path::absolute(requested).map_err(|e| local_error(e, requested))?;
+    let resolved = resolve_existing_parent(&absolute, requested, MAX_SYMLINK_RESOLUTIONS)?;
     let mut root_error = None;
     for root in roots {
         let root = match resolve_existing_parent(
@@ -1296,6 +1299,29 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn get_in_read_only_directory_fails_before_downloading() {
+        let server = MockServer::start().await;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        if tempfile::tempfile_in(directory.path()).is_ok() {
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            eprintln!("SKIP: directory permissions are not enforced for this user");
+            return;
+        }
+        let destination = directory.path().join("download");
+        let batch = instruction("GET", &server.uri(), &destination);
+        let result = transfer_state(0)
+            .complete(async { Ok(batch) }, &options(directory.path()), None)
+            .await;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap_err().code, crate::ErrorCode::PermissionDenied);
+        assert!(!destination.exists());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn get_writes_in_place_and_preserves_old_bytes_on_download_failure() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1596,6 +1622,7 @@ mod tests {
             ("PUT", stall, 1, Peer::Partial, Some("read timed out")),
             ("GET", Duration::from_millis(500), 0, Peer::Trickle, None),
             ("PUT", Duration::MAX, 0, Peer::Respond, None),
+            ("GET", Duration::MAX, 0, Peer::Respond, None),
         ] {
             let case = format!("{operation} {peer_mode:?}");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1680,7 +1707,12 @@ mod tests {
             } else {
                 assert_eq!(result.expect(&case), VolumeCompletion::Completed, "{case}");
                 if operation == "GET" {
-                    assert_eq!(std::fs::read(&dest).unwrap(), b"xxxxx", "{case}");
+                    let expected: &[u8] = if matches!(peer_mode, Peer::Trickle) {
+                        b"xxxxx"
+                    } else {
+                        b""
+                    };
+                    assert_eq!(std::fs::read(&dest).unwrap(), expected, "{case}");
                 }
             }
             assert_eq!(connections.load(Ordering::SeqCst), 1, "{case}");
@@ -1858,20 +1890,52 @@ mod tests {
             looping_root.to_string_lossy()
         );
         symlink_dir(&other, root.join("link")).unwrap();
+        let through_parent = root.join("link/../file");
+        std::fs::write(dir.path().join("file"), b"beside target").unwrap();
+        assert_eq!(
+            allowed_path(
+                through_parent.to_str().unwrap(),
+                std::slice::from_ref(&root)
+            )
+            .unwrap_err()
+            .error_code
+            .as_deref(),
+            Some("VOLUME_PATH_NOT_ALLOWED")
+        );
+        assert_eq!(
+            allowed_path(
+                through_parent.to_str().unwrap(),
+                &[root.clone(), dir.path().to_owned()]
+            )
+            .unwrap(),
+            dir.path().join("file").canonicalize().unwrap()
+        );
+        let missing_parent = root.join("missing/../file");
+        let error = allowed_path(
+            missing_parent.to_str().unwrap(),
+            std::slice::from_ref(&root),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::NotFound);
+        assert_eq!(
+            error.local_error.unwrap().kind,
+            std::io::ErrorKind::NotFound
+        );
         for (name, suffix) in [("cycle", ""), ("nested", "missing")] {
             let cycle = root.join(name);
-            let target = Path::new("link").join("..").join(name).join(suffix);
+            let target = Path::new("link")
+                .join("..")
+                .join("root")
+                .join(name)
+                .join(suffix);
             symlink_file(target, &cycle).unwrap();
+            let os_error = cycle.canonicalize().unwrap_err();
             let requested = cycle.to_str().unwrap();
             let error = allowed_path(requested, std::slice::from_ref(&root)).unwrap_err();
             let local = error.local_error.unwrap();
             assert_eq!(local.path, requested);
-            #[cfg(unix)]
-            {
-                assert_eq!(error.code, crate::ErrorCode::NotFound);
-                assert_eq!(local.kind, std::io::ErrorKind::NotFound);
-                assert_eq!(local.raw_os_error, Some(2));
-            }
+            assert_eq!(local.kind, os_error.kind());
+            assert_eq!(local.raw_os_error, os_error.raw_os_error());
         }
         assert!(allowed_path(root.join("../other/missing").to_str().unwrap(), &[root]).is_err());
     }
@@ -2021,7 +2085,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn see_other_redirect_is_not_followed() {
+    async fn see_other_redirect_is_followed_only_for_get() {
         for operation in ["PUT", "REMOVE", "GET"] {
             let server = MockServer::start().await;
             Mock::given(path("/original"))
@@ -2031,7 +2095,7 @@ mod tests {
                 .await;
             Mock::given(path("/target"))
                 .respond_with(ResponseTemplate::new(200))
-                .expect(0)
+                .expect(if operation == "GET" { 1 } else { 0 })
                 .mount(&server)
                 .await;
             let directory = tempfile::tempdir().unwrap();
@@ -2040,10 +2104,14 @@ mod tests {
                 std::fs::write(&local, b"payload").unwrap();
             }
             let batch = instruction(operation, &format!("{}/original", server.uri()), &local);
-            let error = transfer_state(0)
+            let result = transfer_state(0)
                 .complete(async { Ok(batch) }, &options(directory.path()), None)
-                .await
-                .unwrap_err();
+                .await;
+            if operation == "GET" {
+                assert_eq!(result.unwrap(), VolumeCompletion::Completed);
+                continue;
+            }
+            let error = result.unwrap_err();
             assert_eq!(
                 error.error_code.as_deref(),
                 Some("VOLUME_STORAGE_HTTP_ERROR"),

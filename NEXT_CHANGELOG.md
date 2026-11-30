@@ -18,6 +18,8 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
+- Volume file transfers default to a 15-minute idle limit. Set
+  `HttpConfig::storage_read_timeout` to `None` for no limit.
 - Adds public fields to `Error` and `ResultManifest`. Code that builds these
   structs with struct literals must be updated. Supported consumers are the PyO3,
   NAPI, C ABI and ADBC bindings.

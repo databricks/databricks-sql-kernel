@@ -391,17 +391,23 @@ pub struct DatabricksHttpClient {
 pub(crate) struct StorageClient {
     pub(crate) read_timeout: Option<Duration>,
     config: HttpClientConfig,
-    client: tokio::sync::OnceCell<Client>,
+    get_client: tokio::sync::OnceCell<Client>,
+    write_client: tokio::sync::OnceCell<Client>,
 }
 
 impl StorageClient {
-    pub(crate) async fn get(&self) -> Result<&Client> {
-        self.client
+    pub(crate) async fn get(&self, follow_see_other: bool) -> Result<&Client> {
+        let client = if follow_see_other {
+            &self.get_client
+        } else {
+            &self.write_client
+        };
+        client
             .get_or_try_init(|| async {
                 DatabricksHttpClient::build_reqwest_client(
                     &self.config,
-                    reqwest::redirect::Policy::custom(|attempt| {
-                        if attempt.status() == reqwest::StatusCode::SEE_OTHER {
+                    reqwest::redirect::Policy::custom(move |attempt| {
+                        if !follow_see_other && attempt.status() == reqwest::StatusCode::SEE_OTHER {
                             // A 303 turns PUT and DELETE into GET, and the policy cannot see the method.
                             attempt.stop()
                         } else if attempt.url().scheme() == "http"
@@ -790,7 +796,8 @@ impl DatabricksHttpClient {
         StorageClient {
             read_timeout: storage_read_timeout,
             config,
-            client: tokio::sync::OnceCell::new(),
+            get_client: tokio::sync::OnceCell::new(),
+            write_client: tokio::sync::OnceCell::new(),
         }
     }
 

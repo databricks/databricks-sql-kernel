@@ -759,7 +759,8 @@ pub struct HttpConfig {
     pub request_timeout: Duration,
 
     /// Idle limit for Volume file transfers: a transfer fails after this long
-    /// without progress. Also caps connection setup. None sets no limit.
+    /// without progress. Defaults to 15 minutes. Also caps connection setup.
+    /// None sets no limit.
     /// Exception: a PUT that storage redirects is resent without this limit.
     pub storage_read_timeout: Option<Duration>,
 
@@ -842,7 +843,7 @@ impl Default for HttpConfig {
         Self {
             sea_response_compression_enabled: false,
             request_timeout: Duration::from_secs(120),
-            storage_read_timeout: None,
+            storage_read_timeout: Some(Duration::from_secs(900)),
             overall_timeout: Duration::from_secs(900),
             pool_max_idle_per_host: 100,
             // Mirror `RetryConfig::default()` so a stock `HttpConfig`

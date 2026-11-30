@@ -660,7 +660,7 @@ impl ResultStream {
     /// A PUT source must be a regular file that reports its size.
     /// A file PUT that storage redirects with 301, 302, 307 or 308 is resent from memory,
     /// so that upload needs memory equal to the file size.
-    /// A 303 redirect from storage fails the transfer, including a GET.
+    /// A 303 fails a PUT or REMOVE; a GET follows it.
     /// Cancelling does not undo work already done: a PUT or REMOVE may already
     /// have reached storage, and a copy that has started runs to the end.
     /// Results from [`Session::attach_async_statement`](crate::Session::attach_async_statement)

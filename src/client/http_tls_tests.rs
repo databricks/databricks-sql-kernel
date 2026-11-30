@@ -343,7 +343,7 @@ async fn storage_redirect_rejects_https_to_http_on_the_same_port() {
     );
     let storage = client.storage_client(None);
     let error = storage
-        .get()
+        .get(true)
         .await
         .unwrap()
         .get(format!("https://{address}/object"))
@@ -378,7 +378,7 @@ async fn storage_idle_timeout_also_bounds_connection_setup() {
     );
     for timeout in [None, Some(Duration::from_millis(100))] {
         let storage = client.storage_client(timeout);
-        let storage = storage.get().await.unwrap();
+        let storage = storage.get(true).await.unwrap();
         let deadline = if timeout.is_some() {
             Duration::from_millis(500)
         } else {
