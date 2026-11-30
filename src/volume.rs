@@ -381,6 +381,10 @@ impl VolumeState {
                 Operation::Put(Source::File(path)) => {
                     let local_file = path.to_string_lossy().into_owned();
                     let path = allowed_path(&local_file, &roots)?;
+                    // Checked before opening because opening a FIFO waits for a writer.
+                    if std::fs::metadata(&path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+                        return Err(unsupported_source("not a regular file", &local_file));
+                    }
                     let mut file =
                         std::fs::File::open(path).map_err(|e| local_error(e, &local_file))?;
                     let metadata = file.metadata().map_err(|e| local_error(e, &local_file))?;
@@ -390,6 +394,22 @@ impl VolumeState {
                             .err()
                             .unwrap_or_else(|| std::io::ErrorKind::IsADirectory.into());
                         return Err(local_error(error, &local_file));
+                    }
+                    if !metadata.is_file() {
+                        return Err(unsupported_source("not a regular file", &local_file));
+                    }
+                    // procfs files are regular files that report size 0 but are not empty.
+                    if metadata.len() == 0 {
+                        match read_from_start(&file, 1) {
+                            Ok(_) => {
+                                return Err(unsupported_source(
+                                    "reports size 0 but is not empty",
+                                    &local_file,
+                                ))
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                            Err(error) => return Err(local_error(error, &local_file)),
+                        }
                     }
                     source = Some((file, metadata.len()));
                     (Method::PUT, local_file)
@@ -675,6 +695,13 @@ fn local_error(error: std::io::Error, path: &str) -> Error {
         error.kind(),
         path,
     ))
+}
+
+fn unsupported_source(reason: &'static str, path: &str) -> Error {
+    local_error(
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, reason),
+        path,
+    )
 }
 
 fn normalize(path: &Path) -> Result<PathBuf> {
@@ -1359,17 +1386,17 @@ mod tests {
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn cancellation_returns_while_local_preparation_waits_for_a_fifo_writer() {
+    async fn cancellation_returns_while_local_preparation_waits_for_a_fifo_reader() {
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
         assert!(std::process::Command::new("mkfifo")
-            .arg(&source)
+            .arg(&destination)
             .status()
             .unwrap()
             .success());
         let state = transfer_state(0);
         let canceller = Arc::clone(&state);
-        let batch = instruction("PUT", "http://unused.invalid/object", &source);
+        let batch = instruction("GET", "http://unused.invalid/object", &destination);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
             canceller.cancel();
@@ -1379,13 +1406,75 @@ mod tests {
             state.complete(async { Ok(batch) }, &options(dir.path()), None),
         )
         .await;
-        let _writer = std::fs::OpenOptions::new()
-            .write(true)
-            .open(source)
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .open(destination)
             .unwrap();
         assert_eq!(
             result.unwrap().unwrap_err().code,
             crate::ErrorCode::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn put_rejects_a_source_that_is_not_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success());
+        let batch = instruction("PUT", "http://unused.invalid/object", &source);
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            transfer_state(0).complete(async { Ok(batch) }, &options(dir.path()), None),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::InvalidArgument);
+        assert_eq!(error.error_code.as_deref(), Some("VOLUME_LOCAL_FILE_ERROR"));
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn put_rejects_a_source_that_reports_size_zero_but_has_content() {
+        let batch = instruction(
+            "PUT",
+            "http://unused.invalid/object",
+            Path::new("/proc/version"),
+        );
+        let error = transfer_state(0)
+            .complete(async { Ok(batch) }, &options(Path::new("/proc")), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::InvalidArgument);
+        assert_eq!(error.error_code.as_deref(), Some("VOLUME_LOCAL_FILE_ERROR"));
+    }
+
+    #[tokio::test]
+    async fn put_uploads_an_empty_file() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/object"))
+            .and(body_bytes(Vec::<u8>::new()))
+            .and(header("content-length", "0"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"").unwrap();
+        let batch = instruction("PUT", &format!("{}/object", server.uri()), &source);
+        assert_eq!(
+            transfer_state(0)
+                .complete(async { Ok(batch) }, &options(dir.path()), None)
+                .await
+                .unwrap(),
+            VolumeCompletion::Completed
         );
     }
 
