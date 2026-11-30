@@ -1094,6 +1094,10 @@ impl ExecutedStatementHandle for ExecutedAsyncStatement {
     }
 
     async fn cancel(&self) -> Result<()> {
+        // Stops a running transfer even after the parent `Statement` is dropped.
+        if self.owning {
+            self.cancel_volume();
+        }
         async {
             self.valid.check()?;
             // A non-owning (attached) handle must not cancel a statement
@@ -1107,7 +1111,6 @@ impl ExecutedStatementHandle for ExecutedAsyncStatement {
                      submitted it",
                 ));
             }
-            self.cancel_volume();
             self.session
                 .transport()
                 .cancel_statement(&self.statement_id)
@@ -1241,13 +1244,15 @@ impl AsyncStatementCanceller {
     ///
     /// Short-circuits to `InvalidStatementHandle` (no wire round-trip)
     /// if the parent handle was invalidated (re-execute / parent
-    /// `Statement` drop). Idempotent against a server already in a
+    /// `Statement` drop); a running Volume transfer is cancelled first
+    /// in that case too. Idempotent against a server already in a
     /// terminal state — the kernel's `cancel_statement` is a no-op
     /// there. Byte-for-byte the same operation as
     /// [`ExecutedAsyncStatement::cancel`]; the two share no mutable
     /// state, so this can run concurrently with an in-flight
     /// `await_result` on the same statement.
     pub async fn cancel(&self) -> Result<()> {
+        self.cancel_volume_operation();
         async {
             self.valid.check()?;
             if !self.owning {
@@ -1257,7 +1262,6 @@ impl AsyncStatementCanceller {
                      is owned by whoever submitted it",
                 ));
             }
-            self.cancel_volume_operation();
             self.session
                 .transport()
                 .cancel_statement(&self.statement_id)
