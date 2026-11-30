@@ -14,6 +14,10 @@ layout, or npm publishing. Pure-kernel changes go in the root
 
 ### Added
 
+- `ConnectionOptions.port`: an optional connection port. A value outside
+  `0..=65535`, or a host the kernel can't combine with the port, gives
+  `InvalidArgument`.
+
 ### Changed
 
 ### Updated
