@@ -96,7 +96,7 @@ use crate::session::SessionInner;
 use crate::statement::Statement;
 use crate::telemetry::{ExecutionResultFormat, OperationType, StatementTelemetry, StatementType};
 use crate::types::sea::StatementState;
-use arrow_array::{Array, ArrayRef};
+use arrow_array::{Array, ArrayRef, RecordBatch, StringArray};
 use arrow_schema::SchemaRef;
 use std::sync::Arc;
 use tracing::{debug, Instrument};
@@ -573,6 +573,13 @@ impl Metadata {
             );
         }
         catalog
+    }
+
+    pub(crate) async fn current_catalog_stream(&self) -> Result<ResultStream> {
+        let catalogs = StringArray::from(vec![self.current_catalog().await?]);
+        let schema = GET_CATALOGS_SCHEMA.clone();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(catalogs)])?;
+        ResultStream::from_reader(Box::new(InMemoryReader::new(schema, vec![batch]))).await
     }
 
     async fn current_catalog_and_schema(&self) -> Result<(String, String)> {

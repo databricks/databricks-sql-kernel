@@ -54,7 +54,8 @@ mod c_abi_operation {
         kernel_metadata_list_schemas, kernel_metadata_operation_cancel,
         kernel_metadata_operation_close, kernel_metadata_operation_get_result_stream,
         kernel_metadata_operation_status, kernel_metadata_operation_t,
-        kernel_metadata_submit_list_catalogs, kernel_metadata_submit_list_schemas,
+        kernel_metadata_submit_current_catalog, kernel_metadata_submit_list_catalogs,
+        kernel_metadata_submit_list_schemas,
     };
     use databricks_sql_kernel::c_abi::result::{
         kernel_result_stream_close, kernel_result_stream_next_batch, kernel_result_stream_t,
@@ -146,6 +147,96 @@ mod c_abi_operation {
             CStr::from_ptr(error.sql_state).to_str().unwrap().to_owned(),
             CStr::from_ptr(error.message).to_str().unwrap().to_owned(),
         )
+    }
+
+    #[test]
+    fn current_catalog_is_materialized_and_closed_before_the_operation_succeeds() {
+        const CHUNK: &str = "/cloud/current-catalog.arrow";
+        const CLOSE: &str = "/api/2.0/sql/statements/stmt-test";
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            mount_create_session(&server).await;
+            mount_delete_session(&server).await;
+            let batch = string_batch(vec![("current_catalog()", vec![Some("main_prod")])]);
+            let bytes = arrow_ipc_bytes(&batch);
+            let mut response: serde_json::Value =
+                serde_json::from_str(&succeeded_inline_response_body(&batch)).unwrap();
+            response["result"] = json!({"external_links": [{
+                "external_link": format!("{}{CHUNK}", server.uri()),
+                "expiration": "2099-01-01T00:00:00.000Z",
+                "chunk_index": 0, "row_offset": 0, "row_count": 1, "byte_count": bytes.len(),
+            }]});
+            mount_execute_expecting_sql(&server, "SELECT CURRENT_CATALOG()", response.to_string())
+                .await;
+            Mock::given(method("GET"))
+                .and(path(CHUNK))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(bytes)
+                        .set_delay(Duration::from_millis(300)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(path(CLOSE))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string("{}")
+                        .set_delay(Duration::from_millis(300)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
+
+        let requests = || rt.block_on(server.received_requests()).unwrap();
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_current_catalog(session, &mut op),
+                Code::Success
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            for target in [CHUNK, CLOSE] {
+                while !requests()
+                    .iter()
+                    .any(|request| request.url.path() == target)
+                {
+                    assert_eq!(poll(op), (Status::Pending, Code::Success));
+                    assert!(Instant::now() < deadline, "missing request to {target}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(poll(op), (Status::Pending, Code::Success));
+            }
+            assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
+
+            let before = requests().len();
+            let mut stream = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::Success
+            );
+            let batch = next_batch(stream);
+            assert_eq!(
+                batch,
+                string_batch(vec![("TABLE_CAT", vec![Some("main_prod")])])
+            );
+            let mut array = FFI_ArrowArray::empty();
+            let mut schema = FFI_ArrowSchema::empty();
+            assert_eq!(
+                kernel_result_stream_next_batch(stream, &mut array, &mut schema),
+                Code::Success
+            );
+            assert!(array.is_released());
+            assert_eq!(kernel_result_stream_close(stream), Code::Success);
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(requests().len(), before);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
     }
 
     #[test]

@@ -318,6 +318,23 @@ macro_rules! metadata_entry_points {
     };
 }
 
+/// Submit a lookup of the session's current catalog. Success contains one
+/// in-memory TABLE_CAT row after the lookup and statement close attempt finish.
+///
+/// # Safety
+/// `session` must be live during submit and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_metadata_submit_current_catalog(
+    session: *mut kernel_session_t,
+    out: *mut *mut kernel_metadata_operation_t,
+) -> KernelStatusCode {
+    run_metadata(
+        session,
+        MetadataOutput::Operation(out),
+        |metadata| async move { metadata.current_catalog_stream().await },
+    )
+}
+
 metadata_entry_points!(
 /// List the catalogs visible to the session.
 ///

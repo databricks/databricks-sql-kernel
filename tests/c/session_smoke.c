@@ -443,6 +443,8 @@ static void test_metadata_operation_symbols(void) {
   KernelStatementStatusKind status = KernelStatementStatusKind_Succeeded;
   CHECK(kernel_metadata_submit_list_catalogs(NULL, &op) == KernelStatusCode_InvalidArgument && op == NULL,
         "catalogs submit rejects a null session and clears output");
+  CHECK(kernel_metadata_submit_current_catalog(NULL, &op) == KernelStatusCode_InvalidArgument,
+        "current catalog submit rejects a null session");
   CHECK(kernel_metadata_submit_list_schemas(NULL, NULL, NULL, &op) == KernelStatusCode_InvalidArgument,
         "schemas submit rejects a null session");
   CHECK(kernel_metadata_submit_list_tables(NULL, NULL, NULL, NULL, NULL, &op) == KernelStatusCode_InvalidArgument,

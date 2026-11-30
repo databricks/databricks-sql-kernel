@@ -1153,6 +1153,13 @@ KernelStatusCode kernel_metadata_procedure_columns(kernel_session_t* session, co
  * during submit, and the operation owns the session state it needs. The session
  * handle must be valid throughout submit. A successfully submitted operation
  * must be closed even if it fails or is canceled. */
+/* Succeeded means the current catalog value has been read and the lookup
+ * statement's close attempt has finished. The result is an in-memory single
+ * TABLE_CAT row using the catalog-list schema. An empty string is valid.
+ * Missing, NULL, or non-string values report DataLoss. Taking or reading the
+ * result issues no network requests. The usual operation lifecycle applies. */
+KernelStatusCode kernel_metadata_submit_current_catalog(kernel_session_t* session,
+                                                        kernel_metadata_operation_t** out);
 KernelStatusCode kernel_metadata_submit_list_catalogs(kernel_session_t* session,
                                                       kernel_metadata_operation_t** out);
 KernelStatusCode kernel_metadata_submit_list_schemas(kernel_session_t* session, const char* catalog,
