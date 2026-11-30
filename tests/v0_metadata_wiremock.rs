@@ -45,6 +45,245 @@ use std::sync::Arc;
 use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+mod c_abi_operation {
+    use super::*;
+    use arrow_array::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+    use arrow_array::StructArray;
+    use databricks_sql_kernel::c_abi::error::{kernel_get_last_error, KernelError};
+    use databricks_sql_kernel::c_abi::metadata::{
+        kernel_metadata_list_schemas, kernel_metadata_operation_cancel,
+        kernel_metadata_operation_close, kernel_metadata_operation_get_result_stream,
+        kernel_metadata_operation_status, kernel_metadata_operation_t,
+        kernel_metadata_submit_list_catalogs, kernel_metadata_submit_list_schemas,
+    };
+    use databricks_sql_kernel::c_abi::result::{
+        kernel_result_stream_close, kernel_result_stream_next_batch, kernel_result_stream_t,
+    };
+    use databricks_sql_kernel::c_abi::session::{
+        kernel_session_close, kernel_session_config_new, kernel_session_config_set_auth_pat,
+        kernel_session_config_set_http_path, kernel_session_open, kernel_session_t,
+    };
+    use databricks_sql_kernel::c_abi::statement::KernelStatementStatusKind as Status;
+    use databricks_sql_kernel::c_abi::KernelStatusCode as Code;
+    use std::ffi::{CStr, CString};
+    use std::ptr;
+    use std::time::{Duration, Instant};
+
+    fn server(sql: &str, response: ResponseTemplate) -> (tokio::runtime::Runtime, MockServer) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            mount_create_session(&server).await;
+            mount_delete_session(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .and(body_string_contains(sql))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            server
+        });
+        (rt, server)
+    }
+
+    fn open(server: &MockServer) -> *mut kernel_session_t {
+        let host = CString::new(server.uri()).unwrap();
+        unsafe {
+            let mut config = ptr::null_mut();
+            assert_eq!(kernel_session_config_new(&mut config), Code::Success);
+            assert_eq!(
+                kernel_session_config_set_http_path(
+                    config,
+                    host.as_ptr(),
+                    c"/sql/1.0/warehouses/test_wh".as_ptr(),
+                ),
+                Code::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_auth_pat(config, c"dapi_test_token".as_ptr()),
+                Code::Success
+            );
+            let mut session = ptr::null_mut();
+            assert_eq!(kernel_session_open(config, &mut session), Code::Success);
+            session
+        }
+    }
+
+    unsafe fn poll(op: *mut kernel_metadata_operation_t) -> (Status, Code) {
+        let mut status = Status::Pending;
+        let code = kernel_metadata_operation_status(op, &mut status);
+        (status, code)
+    }
+
+    unsafe fn await_terminal(op: *mut kernel_metadata_operation_t) -> (Status, Code) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            let result = poll(op);
+            if result != (Status::Pending, Code::Success) {
+                return result;
+            }
+            assert!(Instant::now() < limit, "metadata operation never completed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    unsafe fn next_batch(stream: *mut kernel_result_stream_t) -> RecordBatch {
+        let mut array = FFI_ArrowArray::empty();
+        let mut schema = FFI_ArrowSchema::empty();
+        assert_eq!(
+            kernel_result_stream_next_batch(stream, &mut array, &mut schema),
+            Code::Success
+        );
+        RecordBatch::from(StructArray::from(from_ffi(array, &schema).unwrap()))
+    }
+
+    unsafe fn last_error() -> (String, String) {
+        let mut error = std::mem::MaybeUninit::<KernelError>::uninit();
+        assert!(kernel_get_last_error(error.as_mut_ptr()));
+        let error = error.assume_init();
+        assert!(!error.sql_state.is_null() && !error.message.is_null());
+        (
+            CStr::from_ptr(error.sql_state).to_str().unwrap().to_owned(),
+            CStr::from_ptr(error.message).to_str().unwrap().to_owned(),
+        )
+    }
+
+    #[test]
+    fn submit_snapshots_inputs_and_returns_an_owned_take_once_stream() {
+        let batch = string_batch(vec![("databaseName", vec![Some("expected_schema")])]);
+        let (_rt, server) = server(
+            "SHOW SCHEMAS IN `main`",
+            ResponseTemplate::new(200)
+                .set_body_string(closed_inline_response_body(&batch))
+                .set_delay(Duration::from_millis(500)),
+        );
+        let session = open(&server);
+        let mut arg = b"main\0".to_vec();
+        unsafe {
+            let mut blocking = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_list_schemas(
+                    session,
+                    arg.as_ptr().cast(),
+                    ptr::null(),
+                    &mut blocking
+                ),
+                Code::Success
+            );
+            let expected = next_batch(blocking);
+            assert_eq!(kernel_result_stream_close(blocking), Code::Success);
+
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_schemas(
+                    session,
+                    arg.as_ptr().cast(),
+                    ptr::null(),
+                    &mut op
+                ),
+                Code::Success
+            );
+            arg[0] = b'x';
+            std::hint::black_box(&arg);
+            drop(arg);
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            let mut stream = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::InvalidArgument
+            );
+            assert!(stream.is_null());
+            assert_eq!(kernel_session_close(session), Code::Success);
+            assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::Success
+            );
+            let mut second_stream = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut second_stream),
+                Code::InvalidArgument
+            );
+            assert!(second_stream.is_null());
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(next_batch(stream), expected);
+            assert_eq!(kernel_result_stream_close(stream), Code::Success);
+        }
+    }
+
+    #[test]
+    fn terminal_failure_republishes_the_server_error_on_each_polling_thread() {
+        let (_rt, server) = server(
+            "SHOW CATALOGS",
+            ResponseTemplate::new(200)
+                .set_body_string(failed_response_body("42501", "metadata denied")),
+        );
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session, &mut op),
+                Code::Success
+            );
+            let addr = op as usize;
+            let first = std::thread::spawn(move || {
+                let status = await_terminal(addr as *mut kernel_metadata_operation_t);
+                assert_eq!(status.0, Status::Failed);
+                assert_ne!(status.1, Code::Success);
+                (status, last_error())
+            })
+            .join()
+            .unwrap();
+            assert_eq!(poll(op), first.0);
+            assert_eq!(last_error(), first.1);
+            assert_eq!(first.1 .0, "42501");
+            assert!(first.1 .1.contains("metadata denied"));
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
+    fn cancel_interrupts_pending_metadata_and_exclusive_close_consumes_it() {
+        let batch = string_batch(vec![("catalog", vec![Some("main")])]);
+        let (_rt, server) = server(
+            "SHOW CATALOGS",
+            ResponseTemplate::new(200)
+                .set_body_string(closed_inline_response_body(&batch))
+                .set_delay(Duration::from_secs(1)),
+        );
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session, &mut op),
+                Code::Success
+            );
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            let addr = op as usize;
+            let cancel = std::thread::spawn(move || {
+                assert_eq!(
+                    kernel_metadata_operation_cancel(addr as *mut kernel_metadata_operation_t),
+                    Code::Success
+                );
+            });
+            assert_eq!(await_terminal(op), (Status::Cancelled, Code::Cancelled));
+            assert_eq!(last_error().0, "HY008");
+            cancel.join().unwrap();
+            assert_eq!(kernel_metadata_operation_cancel(op), Code::Success);
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session, &mut op),
+                Code::Success
+            );
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+}
+
 // ─── Helpers ────────────────────────────────────────────────────────
 
 async fn open_session(server: &MockServer) -> Session {
