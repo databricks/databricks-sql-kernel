@@ -3711,9 +3711,10 @@ async fn native_batch_direct_and_async_use_aggregate_counts() {
     assert_eq!(direct.num_modified_rows(), Some(3));
 
     let submitted = stmt.submit().await.unwrap();
+    let result_reader = submitted.reader().unwrap();
+    let _stream = result_reader.await_result().await.unwrap();
+    assert_eq!(result_reader.num_modified_rows().unwrap(), Some(3));
     submitted.status().await.unwrap();
-    assert_eq!(submitted.num_modified_rows(), Some(3));
-    let _stream = submitted.await_result().await.unwrap();
     assert_eq!(submitted.num_modified_rows(), Some(3));
     Mock::given(method("GET"))
         .and(path("/api/2.0/sql/statements/batch-async"))
@@ -3725,6 +3726,7 @@ async fn native_batch_direct_and_async_use_aggregate_counts() {
         .mount(&server)
         .await;
     submitted.status().await.unwrap();
+    let _stream = submitted.await_result().await.unwrap();
     assert_eq!(submitted.num_modified_rows(), Some(3));
     assert_eq!(
         submitted.reader().unwrap().num_modified_rows().unwrap(),

@@ -1017,8 +1017,10 @@ impl ExecutedAsyncStatement {
                     )
                     .await
                     .map_err(batch_error)?;
-                    if let Ok(mut status) = self.latest_status.lock() {
-                        status.num_modified_rows = count;
+                    if let Some(count) = count {
+                        if let Ok(mut status) = self.latest_status.lock() {
+                            status.num_modified_rows = Some(count);
+                        }
                     }
                 } else if self.num_modified_rows().is_none() {
                     if let Some(n) =
