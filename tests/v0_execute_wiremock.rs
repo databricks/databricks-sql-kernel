@@ -3702,6 +3702,8 @@ async fn native_batch_direct_and_async_use_aggregate_counts() {
     assert_eq!(direct.num_modified_rows(), Some(3));
 
     let submitted = stmt.submit().await.unwrap();
+    submitted.status().await.unwrap();
+    assert_eq!(submitted.num_modified_rows(), Some(3));
     let _stream = submitted.await_result().await.unwrap();
     assert_eq!(submitted.num_modified_rows(), Some(3));
     Mock::given(method("GET"))

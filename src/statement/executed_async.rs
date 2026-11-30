@@ -542,7 +542,7 @@ impl ExecutedAsyncStatement {
         // Payload before metadata keeps concurrent publications from mixing observations.
         let pending = self.pending_result.lock().ok();
         if let Ok(mut guard) = self.latest_status.lock() {
-            // Status polls never carry a batch's aggregate count; keep the one read from the result.
+            // The transport never derives a batch count; keep the one this handle read from the result.
             if self.parameter_set_count != 0 {
                 fresh.num_modified_rows = guard.num_modified_rows;
             }
@@ -688,7 +688,18 @@ impl ExecutedAsyncStatement {
                 | StatementStatus::Succeeded
                 | StatementStatus::Closed => {}
             }
+            let batch_count = match status {
+                StatementStatus::Succeeded | StatementStatus::Closed => {
+                    self.read_batch_count(&response).await
+                }
+                _ => None,
+            };
             self.record_latest_status(response.status.clone(), Some(response));
+            if let Some(count) = batch_count {
+                if let Ok(mut latest) = self.latest_status.lock() {
+                    latest.num_modified_rows = Some(count);
+                }
+            }
             Ok(status)
         }
         .instrument(span)
@@ -914,6 +925,25 @@ impl ExecutedAsyncStatement {
             self.statement_telemetry.finalize(Some(error));
         }
         result
+    }
+
+    /// Read a batch's aggregate count from a successful status response. The
+    /// transport derives only scalar DML counts on status polls. A read error
+    /// leaves the count unknown; reading the result reports it.
+    async fn read_batch_count(&self, response: &ExecuteResponse) -> Option<i64> {
+        if self.parameter_set_count == 0 || self.num_modified_rows().is_some() {
+            return None;
+        }
+        let result = self
+            .session
+            .transport()
+            .completed_result(response.clone(), self.session_attribution)
+            .await
+            .ok()??;
+        let mut stream = ResultStream::from_reader(result.reader).await.ok()?;
+        crate::statement::dml_count::read_batch_affected_rows(&mut stream, self.parameter_set_count)
+            .await
+            .ok()?
     }
 
     /// Internal: resolve the reader for an (expected to be) terminal
