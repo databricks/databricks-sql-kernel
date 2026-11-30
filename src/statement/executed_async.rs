@@ -172,6 +172,7 @@ impl StatementStatus {
 
 /// Async-consumption executed handle.
 pub struct ExecutedAsyncStatement {
+    volume: Option<Arc<crate::volume::VolumeState>>,
     session: Arc<SessionInner>,
     statement_id: String,
     /// Shared with the parent `Statement`; flipped on re-execute or
@@ -277,10 +278,17 @@ fn deadline_policy(timeout: ExecutionTimeout) -> (Option<std::time::Instant>, bo
 }
 
 impl ExecutedAsyncStatement {
+    fn cancel_volume(&self) {
+        if let Some(volume) = &self.volume {
+            volume.cancel();
+        }
+    }
+
     /// Produce the stable client query-timeout error and schedule bounded,
     /// best-effort server cleanup when a deadline retained across
     /// caller-driven status polls expires.
     pub(crate) fn expire_client_query_timeout(&self) -> Error {
+        self.cancel_volume();
         self.owner_released.store(true, Ordering::Release);
         self.clear_pending_result();
         if !self.client_timeout_expired.swap(true, Ordering::AcqRel) {
@@ -314,6 +322,7 @@ impl ExecutedAsyncStatement {
     /// deadline and the transport's default `poll_timeout` ceiling;
     /// `Default` keeps the `poll_timeout` ceiling with no client
     /// deadline.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         session: Arc<SessionInner>,
         statement_id: String,
@@ -322,6 +331,7 @@ impl ExecutedAsyncStatement {
         initial_status: crate::types::sea::StatementStatus,
         statement_telemetry: StatementTelemetry,
         timeout: ExecutionTimeout,
+        volume: Arc<crate::volume::VolumeState>,
     ) -> Self {
         let (client_deadline, poll_timeout_disabled) = deadline_policy(timeout);
         let initial_terminal = initial_status.state.is_terminal();
@@ -331,6 +341,7 @@ impl ExecutedAsyncStatement {
             valid,
             closed,
             owner_released: Arc::new(AtomicBool::new(false)),
+            volume: Some(volume),
             // The submitting handle owns the statement lifecycle.
             owning: true,
             session_attribution: SessionAttribution::Current,
@@ -398,6 +409,7 @@ impl ExecutedAsyncStatement {
             valid,
             closed: Arc::new(AtomicBool::new(true)),
             owner_released,
+            volume: None,
             owning: false,
             session_attribution,
             latest_status: Arc::new(std::sync::Mutex::new(initial_status)),
@@ -421,17 +433,17 @@ impl ExecutedAsyncStatement {
             .lock()
             .map_err(|error| Error::internal().message(format!("Statement status lock: {error}")))?
             .clone();
-        Ok(AsyncStatementReader {
-            inner: Self::new_read_only(
-                Arc::clone(&self.session),
-                self.statement_id.clone(),
-                self.valid.clone(),
-                Arc::clone(&self.owner_released),
-                self.session_attribution,
-                status,
-            )
-            .with_parameter_set_count(self.parameter_set_count),
-        })
+        let mut inner = Self::new_read_only(
+            Arc::clone(&self.session),
+            self.statement_id.clone(),
+            self.valid.clone(),
+            Arc::clone(&self.owner_released),
+            self.session_attribution,
+            status,
+        )
+        .with_parameter_set_count(self.parameter_set_count);
+        inner.volume = self.volume.clone();
+        Ok(AsyncStatementReader { inner })
     }
 
     fn check_owner_available(&self) -> Result<()> {
@@ -1004,7 +1016,16 @@ impl ExecutedAsyncStatement {
                 if result.status.state == crate::types::sea::StatementState::Closed {
                     self.closed.store(true, Ordering::Release);
                 }
+                let marked = result
+                    .manifest
+                    .as_ref()
+                    .is_some_and(|m| m.is_volume_operation);
                 let mut stream = ResultStream::from_reader(result.reader).await?;
+                if marked {
+                    if let Some(volume) = &self.volume {
+                        stream.attach_volume(Arc::clone(volume));
+                    }
+                }
                 stream.attach_telemetry(self.statement_telemetry.clone());
                 // SEA carries no row count on the async status either; for a
                 // DML the count rides in the result set. Derive it once
@@ -1149,6 +1170,10 @@ impl ExecutedStatementHandle for ExecutedAsyncStatement {
     }
 
     async fn cancel(&self) -> Result<()> {
+        // Stops a running transfer even after the parent `Statement` is dropped.
+        if self.owning {
+            self.cancel_volume();
+        }
         async {
             self.valid.check()?;
             // A non-owning (attached) handle must not cancel a statement
@@ -1192,6 +1217,7 @@ impl ExecutedAsyncStatement {
 
     async fn close_server_statement(&self) -> Result<()> {
         if self.owning {
+            self.cancel_volume();
             self.owner_released.store(true, Ordering::Release);
             self.clear_pending_result();
         }
@@ -1252,6 +1278,7 @@ impl ExecutedAsyncStatement {
             // either — otherwise the footgun just moves to the detached
             // canceller.
             owning: self.owning,
+            volume: self.volume.clone(),
         }
     }
 }
@@ -1268,6 +1295,7 @@ impl ExecutedAsyncStatement {
 /// Cheap to [`Clone`] (one `Arc` bump plus a `String` / flag clone).
 #[derive(Clone)]
 pub struct AsyncStatementCanceller {
+    volume: Option<Arc<crate::volume::VolumeState>>,
     session: Arc<SessionInner>,
     statement_id: String,
     valid: ValidityFlag,
@@ -1279,17 +1307,28 @@ pub struct AsyncStatementCanceller {
 }
 
 impl AsyncStatementCanceller {
+    /// Cancel local Volume completion without waiting for a server request.
+    pub fn cancel_volume_operation(&self) {
+        if self.owning {
+            if let Some(volume) = &self.volume {
+                volume.cancel();
+            }
+        }
+    }
+
     /// Server-side cancel via `cancel_statement(statement_id)`.
     ///
     /// Short-circuits to `InvalidStatementHandle` (no wire round-trip)
     /// if the parent handle was invalidated (re-execute / parent
-    /// `Statement` drop). Idempotent against a server already in a
+    /// `Statement` drop); a running Volume transfer is cancelled first
+    /// in that case too. Idempotent against a server already in a
     /// terminal state — the kernel's `cancel_statement` is a no-op
     /// there. Byte-for-byte the same operation as
     /// [`ExecutedAsyncStatement::cancel`]; the two share no mutable
     /// state, so this can run concurrently with an in-flight
     /// `await_result` on the same statement.
     pub async fn cancel(&self) -> Result<()> {
+        self.cancel_volume_operation();
         async {
             self.valid.check()?;
             if !self.owning {
@@ -1317,6 +1356,7 @@ impl AsyncStatementCanceller {
 impl Drop for ExecutedAsyncStatement {
     fn drop(&mut self) {
         if self.owning {
+            self.cancel_volume();
             self.owner_released.store(true, Ordering::Release);
             self.clear_pending_result();
         }
