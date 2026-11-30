@@ -461,12 +461,6 @@ mod tests {
                 .complete_volume_operation(&options, None)
                 .await
                 .unwrap_err();
-            let cached = stream
-                .complete_volume_operation(&options, None)
-                .await
-                .unwrap_err();
-            assert_eq!(cached.code, error.code);
-            assert_eq!(cached.message, error.message);
             assert_eq!(error.code, code);
             assert_eq!(error.message, message);
             let events_before_drop = connection

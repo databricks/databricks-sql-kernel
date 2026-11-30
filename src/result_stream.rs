@@ -881,8 +881,11 @@ impl ResultStream {
         }
     }
 
-    /// Before the first next_batch, returns the first batch without consuming it.
-    /// The following next_batch returns the same batch or error.
+    /// Returns the first unread batch without consuming it, or `None` at the end
+    /// of the stream; the following `next_batch` returns the same batch or error.
+    /// Reads from the reader only when nothing is buffered. Call it before the
+    /// first `next_batch`: once a batch is current it reads nothing more, so it
+    /// can return `None` before the stream ends.
     pub(crate) async fn peek_first_batch(&mut self) -> Result<Option<&ResultBatch>> {
         if self.prefetched.is_empty() && self.current.is_none() && !self.exhausted {
             let reader = self

@@ -195,6 +195,18 @@ async fn session_with_http(
         .unwrap()
 }
 
+async fn wait_for_request(server: &MockServer, request_path: &str) {
+    while !server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|request| request.url.path() == request_path)
+    {
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test]
 async fn storage_transfers_outlive_rpc_deadline() {
     let server = MockServer::start().await;
@@ -398,63 +410,11 @@ async fn owner_reader_and_repeated_materialization_share_one_completion() {
 }
 
 #[tokio::test]
-async fn async_executed_canceller_interrupts_volume_transfer() {
-    let server = MockServer::start().await;
-    let directory = tempfile::tempdir().unwrap();
-    let destination = directory.path().join("download");
-    let session = session(
-        &server,
-        response(&server, true, destination.to_str().unwrap()),
-    )
-    .await;
-    Mock::given(method("GET"))
-        .and(path("/object"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(Duration::from_secs(30))
-                .set_body_bytes(b"data"),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    let mut statement = session.statement();
-    statement.spec().sql("operation");
-    let executed = statement.submit().await.unwrap();
-    let canceller = executed.canceller();
-    let mut stream = executed.fetch_result().await.unwrap();
-    let options = VolumeOptions::new(vec![directory.path().to_owned()], false);
-    let cancel = async {
-        while !server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .any(|request| request.url.path() == "/object")
-        {
-            tokio::task::yield_now().await;
-        }
-        canceller.cancel().await.unwrap();
-    };
-    let (result, _) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(stream.complete_volume_operation(&options, None), cancel)
-    })
-    .await
-    .unwrap();
-    assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
-    assert_eq!(
-        stream
-            .complete_volume_operation(&options, None)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::Cancelled
-    );
-    session.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn async_cancel_stops_a_transfer_after_the_parent_statement_is_dropped() {
-    for through_canceller in [false, true] {
+async fn async_cancel_stops_a_transfer_whether_or_not_the_parent_is_dropped() {
+    for (drop_parent, through_canceller) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let case = format!("drop_parent={drop_parent} through_canceller={through_canceller}");
         let server = MockServer::start().await;
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("download");
@@ -478,32 +438,41 @@ async fn async_cancel_stops_a_transfer_after_the_parent_statement_is_dropped() {
         let executed = statement.submit().await.unwrap();
         let canceller = executed.canceller();
         let mut stream = executed.await_result().await.unwrap();
-        drop(statement);
+        if drop_parent {
+            drop(statement);
+        }
         let options = VolumeOptions::new(vec![directory.path().to_owned()], false);
         let cancel = async {
-            while !server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .any(|request| request.url.path() == "/object")
-            {
-                tokio::task::yield_now().await;
-            }
+            wait_for_request(&server, "/object").await;
             let result = if through_canceller {
                 canceller.cancel().await
             } else {
                 executed.cancel().await
             };
-            assert_eq!(result.unwrap_err().code, ErrorCode::InvalidStatementHandle);
+            if drop_parent {
+                let error = result.expect_err(&case);
+                assert_eq!(error.code, ErrorCode::InvalidStatementHandle, "{case}");
+            } else {
+                result.expect(&case);
+            }
         };
         let (result, _) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(stream.complete_volume_operation(&options, None), cancel)
         })
         .await
-        .unwrap();
-        assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
-        assert!(!destination.exists());
+        .expect(&case);
+        assert_eq!(
+            result.expect_err(&case).code,
+            ErrorCode::Cancelled,
+            "{case}"
+        );
+        let repeated = stream.complete_volume_operation(&options, None).await;
+        assert_eq!(
+            repeated.expect_err(&case).code,
+            ErrorCode::Cancelled,
+            "{case}"
+        );
+        assert!(!destination.exists(), "{case}");
         session.close().await.unwrap();
     }
 }
@@ -594,18 +563,7 @@ async fn cancellation_and_session_close_interrupt_instruction_or_storage_after_s
             .result_stream_mut()
             .complete_volume_operation(&options, None);
         let cancel = async {
-            loop {
-                if server
-                    .received_requests()
-                    .await
-                    .unwrap()
-                    .iter()
-                    .any(|req| req.url.path() == held_path)
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            wait_for_request(&server, held_path).await;
             if close_session {
                 session.take().unwrap().close().await.unwrap();
             } else {

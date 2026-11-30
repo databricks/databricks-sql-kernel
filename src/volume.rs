@@ -226,24 +226,17 @@ impl VolumeState {
                 .await
             {
                 Ok(completion) => {
-                    tracing::debug!(
-                        target: crate::klog::KERNEL_LOG_TARGET,
-                        attempt = attempt + 1,
-                        attempt_ms = attempt_started.elapsed().as_millis() as u64,
-                        "volume transfer attempt succeeded"
-                    );
+                    if attempt > 0 {
+                        tracing::debug!(
+                            target: crate::klog::KERNEL_LOG_TARGET,
+                            attempts = attempt + 1,
+                            "volume transfer succeeded after retrying"
+                        );
+                    }
                     return Ok(completion);
                 }
                 Err(error) => error,
             };
-            tracing::debug!(
-                target: crate::klog::KERNEL_LOG_TARGET,
-                attempt = attempt + 1,
-                attempt_ms = attempt_started.elapsed().as_millis() as u64,
-                retryable = error.retryable,
-                error = %error.message,
-                "volume transfer attempt failed"
-            );
             // The retry clock starts at the first failure, so a long transfer does not
             // use up the retry budget.
             let started = retry_started.get_or_insert_with(std::time::Instant::now);
@@ -257,8 +250,10 @@ impl VolumeState {
             tracing::debug!(
                 target: crate::klog::KERNEL_LOG_TARGET,
                 attempt = attempt + 1,
+                attempt_ms = attempt_started.elapsed().as_millis() as u64,
                 wait_ms = wait.as_millis() as u64,
-                "waiting before retrying volume transfer"
+                error = %error.message,
+                "retrying volume transfer"
             );
             tokio::time::sleep(wait).await;
             attempt += 1;
@@ -1564,149 +1559,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn response_inactivity_bounds_headers_and_body_without_publishing() {
+    async fn idle_limit_stops_stalled_transfers_and_resets_on_progress() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::AsyncReadExt;
-        for (operation, headers_sent) in [("GET", false), ("GET", true), ("PUT", true)] {
+        #[derive(Clone, Copy, Debug)]
+        enum Peer {
+            // Holds the connection without reading the request.
+            Unread,
+            // Reads the request and never responds.
+            Silent,
+            // Reads the request, then sends headers and part of the body.
+            Partial,
+            // Reads the request, then sends a 5-byte body one byte every 150 ms.
+            Trickle,
+            // Reads the request, then responds with an empty body.
+            Respond,
+        }
+        let stall = Duration::from_millis(150);
+        for (operation, idle, retries, peer_mode, expected_error) in [
+            ("GET", stall, 0, Peer::Silent, Some("read timed out")),
+            ("GET", stall, 0, Peer::Partial, Some("read timed out")),
+            (
+                "PUT",
+                stall,
+                1,
+                Peer::Unread,
+                Some("upload or response wait timed out"),
+            ),
+            (
+                "PUT",
+                stall,
+                1,
+                Peer::Silent,
+                Some("upload or response wait timed out"),
+            ),
+            ("PUT", stall, 1, Peer::Partial, Some("read timed out")),
+            ("GET", Duration::from_millis(500), 0, Peer::Trickle, None),
+            ("PUT", Duration::MAX, 0, Peer::Respond, None),
+        ] {
+            let case = format!("{operation} {peer_mode:?}");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let received = Arc::clone(&requests);
+            let connections = Arc::new(AtomicUsize::new(0));
+            let accepted = Arc::clone(&connections);
             let peer = tokio::spawn(async move {
                 loop {
                     let (mut socket, _) = listener.accept().await.unwrap();
-                    received.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    accepted.fetch_add(1, Ordering::SeqCst);
                     tokio::spawn(async move {
-                        let mut request = Vec::new();
-                        let mut byte = [0];
-                        while !request.ends_with(b"\r\n\r\n") {
-                            socket.read_exact(&mut byte).await.unwrap();
-                            request.push(byte[0]);
+                        if !matches!(peer_mode, Peer::Unread) {
+                            let mut head = Vec::new();
+                            while !head.ends_with(b"\r\n\r\n") {
+                                head.push(socket.read_u8().await.unwrap());
+                            }
+                            let length: usize = String::from_utf8_lossy(&head)
+                                .to_lowercase()
+                                .split_once("content-length:")
+                                .map_or(0, |(_, rest)| {
+                                    rest.lines().next().unwrap().trim().parse().unwrap()
+                                });
+                            socket.read_exact(&mut vec![0; length]).await.unwrap();
                         }
-                        let size = String::from_utf8(request)
-                            .unwrap()
-                            .lines()
-                            .find_map(|line| {
-                                line.to_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|size| size.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap_or(0);
-                        socket.read_exact(&mut vec![0; size]).await.unwrap();
-                        if headers_sent {
-                            socket
-                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort")
-                                .await
-                                .unwrap();
+                        let response: &[u8] = match peer_mode {
+                            Peer::Partial => b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort",
+                            Peer::Trickle => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+                            Peer::Respond => b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                            Peer::Unread | Peer::Silent => b"",
+                        };
+                        socket.write_all(response).await.unwrap();
+                        if matches!(peer_mode, Peer::Trickle) {
+                            for _ in 0..5 {
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                socket.write_all(b"x").await.unwrap();
+                            }
                         }
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        std::future::pending::<()>().await;
                     });
                 }
             });
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("download");
+            let source = dir.path().join("source");
             std::fs::write(&dest, b"old").unwrap();
+            // An unread upload stalls only after it fills the socket buffers.
+            let size = if matches!(peer_mode, Peer::Unread) {
+                16 << 20
+            } else {
+                5
+            };
+            std::fs::write(&source, vec![b'x'; size]).unwrap();
             let state = VolumeState::new(
-                transfer_state(if operation == "PUT" { 1 } else { 0 })
-                    .retry
-                    .clone(),
-                storage(Some(Duration::from_millis(150))),
+                transfer_state(retries).retry.clone(),
+                storage(Some(idle)),
                 Default::default(),
             );
-            let batch = instruction(operation, &url, &dest);
-            let error = tokio::time::timeout(
-                Duration::from_secs(2),
-                state.complete(async { Ok(batch.clone()) }, &options(dir.path()), None),
+            let local = if operation == "GET" { &dest } else { &source };
+            let batch = instruction(operation, &url, local);
+            let options = options(dir.path());
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                state.complete(async { Ok(batch.clone()) }, &options, None),
             )
             .await
-            .unwrap()
-            .unwrap_err();
-            assert_eq!(error.code, crate::ErrorCode::NetworkError);
-            assert_eq!(
-                error.error_code.as_deref(),
-                Some("VOLUME_STORAGE_NETWORK_ERROR")
-            );
-            assert!(error.message.contains("read timed out"));
-            let repeated = state
-                .complete(async { Ok(batch.clone()) }, &options(dir.path()), None)
-                .await
-                .unwrap_err();
-            assert_eq!(repeated.message, error.message);
-            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert_eq!(std::fs::read(&dest).unwrap(), b"old");
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            .expect(&case);
+            if let Some(expected_error) = expected_error {
+                let error = result.expect_err(&case);
+                assert_eq!(error.code, crate::ErrorCode::NetworkError, "{case}");
+                assert_eq!(
+                    error.error_code.as_deref(),
+                    Some("VOLUME_STORAGE_NETWORK_ERROR"),
+                    "{case}"
+                );
+                assert!(error.message.contains(expected_error), "{case}: {error}");
+                let repeated = state
+                    .complete(async { Ok(batch.clone()) }, &options, None)
+                    .await
+                    .expect_err(&case);
+                assert_eq!(repeated.message, error.message, "{case}");
+                assert_eq!(std::fs::read(&dest).unwrap(), b"old", "{case}");
+            } else {
+                assert_eq!(result.expect(&case), VolumeCompletion::Completed, "{case}");
+                if operation == "GET" {
+                    assert_eq!(std::fs::read(&dest).unwrap(), b"xxxxx", "{case}");
+                }
+            }
+            assert_eq!(connections.load(Ordering::SeqCst), 1, "{case}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "{case}");
             peer.abort();
         }
-    }
 
-    #[tokio::test]
-    async fn upload_accepts_maximum_idle_timeout() {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .and(body_bytes(b"upload"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let state = VolumeState::new(
-            transfer_state(0).retry.clone(),
-            storage(Some(Duration::MAX)),
-            Default::default(),
-        );
-        assert_eq!(
-            state
-                .complete(
-                    async {
-                        Ok(instruction(
-                            "PUT",
-                            &server.uri(),
-                            Path::new("__input_stream__"),
-                        ))
-                    },
-                    &VolumeOptions::default(),
-                    Some(b"upload".to_vec()),
-                )
-                .await
-                .unwrap(),
-            VolumeCompletion::Completed
-        );
-    }
-
-    #[tokio::test]
-    async fn get_progress_and_put_idle_limits() {
-        use tokio::io::AsyncReadExt;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let peer = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0; 2048];
-            assert!(socket.read(&mut request).await.unwrap() > 0);
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
-                .await
-                .unwrap();
-            for _ in 0..5 {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                socket.write_all(b"x").await.unwrap();
-            }
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("download");
-        let state = VolumeState::new(
-            transfer_state(0).retry.clone(),
-            storage(Some(Duration::from_millis(500))),
-            Default::default(),
-        );
-        state
-            .complete(
-                async { Ok(instruction("GET", &url, &dest)) },
-                &options(dir.path()),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"xxxxx");
-        peer.await.unwrap();
-
+        // An upload that keeps producing bytes outlasts the idle limit.
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(body_bytes(b"xxxxx"))
@@ -1737,53 +1719,6 @@ mod tests {
         .await
         .unwrap();
         producer.await.unwrap();
-
-        for header_wait in [false, true] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let payload = vec![b'x'; 16 * 1024 * 1024];
-            std::fs::write(&dest, &payload).unwrap();
-            let length = payload.len();
-            let peer = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                if header_wait {
-                    let mut headers = Vec::new();
-                    while !headers.ends_with(b"\r\n\r\n") {
-                        headers.push(socket.read_u8().await.unwrap());
-                    }
-                    let mut remaining = length;
-                    let mut buffer = vec![0; 256 * 1024];
-                    while remaining > 0 {
-                        let n = socket.read(&mut buffer).await.unwrap();
-                        assert!(n > 0);
-                        remaining -= n;
-                    }
-                }
-                std::future::pending::<()>().await;
-            });
-            let state = VolumeState::new(
-                transfer_state(0).retry.clone(),
-                storage(Some(Duration::from_millis(150))),
-                Default::default(),
-            );
-            let error = tokio::time::timeout(
-                Duration::from_secs(3),
-                state.complete(
-                    async { Ok(instruction("PUT", &url, &dest)) },
-                    &options(dir.path()),
-                    None,
-                ),
-            )
-            .await
-            .expect("PUT idle watchdog")
-            .unwrap_err();
-            assert_eq!(
-                error.error_code.as_deref(),
-                Some("VOLUME_STORAGE_NETWORK_ERROR")
-            );
-            assert!(error.message.contains("timed out"));
-            peer.abort();
-        }
     }
 
     #[tokio::test]
