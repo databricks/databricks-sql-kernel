@@ -163,8 +163,14 @@ impl VolumeState {
                                 .map_err(|e| local_error(e, &local_file))?;
                             let length = std::io::copy(&mut temp, &mut file)
                                 .map_err(|e| local_error(e, &local_file))?;
-                            file.set_len(length)
-                                .map_err(|e| local_error(e, &local_file))
+                            // Only a regular file has a length to set; a pipe takes the bytes as written.
+                            let metadata =
+                                file.metadata().map_err(|e| local_error(e, &local_file))?;
+                            if metadata.is_file() {
+                                file.set_len(length)
+                                    .map_err(|e| local_error(e, &local_file))?;
+                            }
+                            Ok(())
                         })
                         .await
                         .map_err(|e| {
@@ -1414,6 +1420,35 @@ mod tests {
             result.unwrap().unwrap_err().code,
             crate::ErrorCode::Cancelled
         );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn get_writes_into_a_pipe_that_has_a_reader() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/object"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"downloaded"))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&destination)
+            .status()
+            .unwrap()
+            .success());
+        let pipe = destination.clone();
+        let reader = std::thread::spawn(move || std::fs::read(pipe).unwrap());
+        let batch = instruction("GET", &format!("{}/object", server.uri()), &destination);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            transfer_state(0).complete(async { Ok(batch) }, &options(dir.path()), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), VolumeCompletion::Completed);
+        assert_eq!(reader.join().unwrap(), b"downloaded");
     }
 
     #[tokio::test]
