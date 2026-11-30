@@ -32,6 +32,11 @@ Project URL: https://github.com/chronotope/chrono
 Copyright: Copyright (c) 2014--2026, Kang Seonghoon and contributors; Copyright (c) 2014, Kang Seonghoon
 
 
+Package: chrono-tz
+Project URL: https://github.com/chronotope/chrono-tz
+Copyright: Copyright (c) 2016-2024 Benjamin Sago & the chronotope maintainers
+
+
 Package: dashmap
 Project URL: https://github.com/xacrimon/dashmap
 Copyright: Copyright (c) 2025 Joel Wejdenstål
@@ -107,6 +112,16 @@ Project URL: https://github.com/RustCrypto/password-hashes
 Copyright: Copyright (c) 2017 Artyom Pavlov; Copyright (c) 2018-2023 The RustCrypto Project Developers
 
 
+Package: phf
+Project URL: https://github.com/rust-phf/rust-phf
+Copyright: Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
+
+
+Package: phf_shared
+Project URL: https://github.com/rust-phf/rust-phf
+Copyright: Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
+
+
 Package: pkcs8
 Project URL: https://github.com/RustCrypto/formats/tree/master/pkcs8
 Copyright: Copyright (c) 2020-2023 The RustCrypto Project Developers
@@ -140,6 +155,11 @@ Copyright: Copyright serde Authors.
 Package: serde_json
 Project URL: https://github.com/serde-rs/json
 Copyright: Copyright serde_json Authors.
+
+
+Package: siphasher
+Project URL: https://github.com/jedisct1/rust-siphash
+Copyright: Copyright 2012-2016 The Rust Project Developers; Copyright 2016-2026 Frank Denis
 
 
 Package: thiserror
