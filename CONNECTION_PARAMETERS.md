@@ -44,7 +44,7 @@ no longer build the port into the host string themselves.
 |------|--------|
 | `0` (or omitted) | Unset. The host is unchanged. |
 | The scheme default (`443` for `https`, `80` for `http`) | Unchanged, with no validation. |
-| Any other port | Folded into the host. |
+| Any other port | Appended to the host, which otherwise stays as written. |
 
 The host is parsed with the same URL parser the transport uses. A non-default
 port is rejected with `InvalidArgument` when:

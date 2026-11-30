@@ -207,7 +207,8 @@ pub fn port_from_value(value: Option<PortValue>) -> crate::kernel_error::Result<
 /// - A non-default port already in the host wins: the host is kept, and a
 ///   warning names both ports when they differ. A default port written in the
 ///   host (`h:443`) counts as no port, as the URL parser drops it.
-/// - Otherwise the result is `scheme://host:port`.
+/// - Otherwise the result is `scheme://host:port`, with the host as written
+///   (its case is kept).
 ///
 /// Every error is `InvalidArgument`. Neither the errors nor the warning repeat
 /// the host, so a credential or token in it never reaches error or log text.
@@ -264,27 +265,30 @@ pub(crate) fn fold_host_port(
             "a port cannot be combined with a host that has a path, query or fragment",
         ));
     }
-    let mut url = reqwest::Url::parse(host).map_err(|_| {
+    let url = reqwest::Url::parse(host).map_err(|_| {
         invalid_port(
             port,
             "the host is not a valid host name or IP address (an IPv6 address needs brackets)",
         )
     })?;
-    let conflicting = match url.port() {
-        Some(0) => {
-            return Err(invalid_port(
-                port,
-                "the port in the host must be 1 to 65535",
-            ))
-        }
-        Some(embedded) => (embedded != port).then_some(embedded),
+    match url.port() {
+        Some(0) => Err(invalid_port(
+            port,
+            "the port in the host must be 1 to 65535",
+        )),
+        Some(embedded) => Ok((host.to_owned(), (embedded != port).then_some(embedded))),
+        // The port is appended to the host as written; the parser's own output would also
+        // lowercase and normalise the host. An empty or default port the parser dropped
+        // (`h:`, `h:443`) is removed first.
         None => {
-            url.set_port(Some(port))
-                .map_err(|()| invalid_port(port, "the host cannot take a port"))?;
-            None
+            let authority = match rest.rfind(':') {
+                Some(i) if !rest[i..].contains(']') => &rest[..i],
+                _ => rest,
+            };
+            let scheme = &host[..host.len() - rest.len()];
+            Ok((format!("{scheme}{authority}:{port}"), None))
         }
-    };
-    Ok((url.origin().ascii_serialization(), conflicting))
+    }
 }
 
 /// Effective port of a host that [`host_with_port`] has accepted: its explicit
@@ -2312,9 +2316,21 @@ mod tests {
             ("http://h", 443, "http://h:443"),
             ("https://10.0.0.1", 8443, "https://10.0.0.1:8443"),
             ("https://[2001:db8::1]", 8443, "https://[2001:db8::1]:8443"),
-            // A non-default port in the host wins; a default one counts as no port.
-            ("https://h:9000", 8443, "https://h:9000"),
+            // The host is kept as written, case included.
+            (
+                "https://MyWS.Example.com",
+                8443,
+                "https://MyWS.Example.com:8443",
+            ),
+            // A non-default port in the host wins; an empty or default one counts as no port.
+            ("https://H:9000", 8443, "https://H:9000"),
             ("https://h:443", 8443, "https://h:8443"),
+            ("https://h:", 8443, "https://h:8443"),
+            (
+                "https://[2001:db8::1]:443",
+                8443,
+                "https://[2001:db8::1]:8443",
+            ),
         ];
         for &(host, port, want) in cases {
             assert_eq!(
