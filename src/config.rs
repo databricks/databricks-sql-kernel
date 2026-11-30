@@ -249,6 +249,10 @@ pub(crate) fn fold_host_port(
     if port == default_port {
         return Ok((host.to_owned(), None));
     }
+    // The parser ignores trailing spaces and control characters, so drop them here too: the
+    // result is built from the host text and must not carry them.
+    let host = host.trim_end_matches(|c: char| c <= ' ');
+    let rest = rest.trim_end_matches(|c: char| c <= ' ');
     // Checked before parsing: a password may contain `/`, `?` or `#`, which the
     // parser would read as the end of the authority rather than as credentials.
     if host.contains('@') {
@@ -278,12 +282,10 @@ pub(crate) fn fold_host_port(
         )),
         Some(embedded) => Ok((host.to_owned(), (embedded != port).then_some(embedded))),
         // The port is appended to the host as written; the parser's own output would also
-        // lowercase and normalise the host. Trailing spaces and control characters, which the
-        // parser ignores, are trimmed first, then an empty or default port it dropped (`h:`,
-        // `h:443`).
+        // lowercase and normalise the host. An empty or default port the parser dropped
+        // (`h:`, `h:443`) is removed first.
         None => {
             let scheme = &host[..host.len() - rest.len()];
-            let rest = rest.trim_end_matches(|c: char| c <= ' ');
             let authority = match rest.rfind(':') {
                 Some(i) if !rest[i..].contains(']') => &rest[..i],
                 _ => rest,
@@ -2336,6 +2338,7 @@ mod tests {
             // Trailing whitespace, which the parser ignores, is not carried into the result.
             ("https://h ", 8443, "https://h:8443"),
             ("https://h:443\t\n", 8443, "https://h:8443"),
+            ("https://H:9000 ", 8443, "https://H:9000"),
         ];
         for &(host, port, want) in cases {
             assert_eq!(
