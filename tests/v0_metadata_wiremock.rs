@@ -55,7 +55,7 @@ mod c_abi_operation {
         kernel_metadata_operation_close, kernel_metadata_operation_get_result_stream,
         kernel_metadata_operation_status, kernel_metadata_operation_t,
         kernel_metadata_submit_current_catalog, kernel_metadata_submit_list_catalogs,
-        kernel_metadata_submit_list_schemas,
+        kernel_metadata_submit_list_schemas, kernel_metadata_submit_primary_keys,
     };
     use databricks_sql_kernel::c_abi::result::{
         kernel_result_stream_close, kernel_result_stream_next_batch, kernel_result_stream_t,
@@ -69,6 +69,9 @@ mod c_abi_operation {
     use std::ffi::{CStr, CString};
     use std::ptr;
     use std::time::{Duration, Instant};
+
+    const STATEMENT: &str = "/api/2.0/sql/statements/stmt-test";
+    const CANCEL: &str = "/api/2.0/sql/statements/stmt-test/cancel";
 
     fn server(sql: &str, response: ResponseTemplate) -> (tokio::runtime::Runtime, MockServer) {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -138,49 +141,92 @@ mod c_abi_operation {
         RecordBatch::from(StructArray::from(from_ffi(array, &schema).unwrap()))
     }
 
-    unsafe fn last_error() -> (String, String) {
+    unsafe fn last_error() -> (i32, Option<String>, String) {
         let mut error = std::mem::MaybeUninit::<KernelError>::uninit();
         assert!(kernel_get_last_error(error.as_mut_ptr()));
         let error = error.assume_init();
-        assert!(!error.sql_state.is_null() && !error.message.is_null());
+        assert!(!error.message.is_null());
         (
-            CStr::from_ptr(error.sql_state).to_str().unwrap().to_owned(),
+            error.code,
+            (!error.sql_state.is_null())
+                .then(|| CStr::from_ptr(error.sql_state).to_str().unwrap().to_owned()),
             CStr::from_ptr(error.message).to_str().unwrap().to_owned(),
         )
+    }
+
+    async fn mount_cloudfetch_execute(
+        server: &MockServer,
+        sql: &str,
+        chunk: &str,
+        batch: &RecordBatch,
+        delay: Duration,
+    ) {
+        let bytes = arrow_ipc_bytes(batch);
+        let mut response: serde_json::Value =
+            serde_json::from_str(&succeeded_inline_response_body(batch)).unwrap();
+        response["result"] = json!({"external_links": [{
+            "external_link": format!("{}{chunk}", server.uri()),
+            "expiration": "2099-01-01T00:00:00.000Z",
+            "chunk_index": 0, "row_offset": 0, "row_count": 1, "byte_count": bytes.len(),
+        }]});
+        mount_execute_expecting_sql(server, sql, response.to_string()).await;
+        Mock::given(method("GET"))
+            .and(path(chunk))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(bytes)
+                    .set_delay(delay),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_cleanup(server: &MockServer, cancel_count: u64) {
+        for (verb, route, count) in [("POST", CANCEL, cancel_count), ("DELETE", STATEMENT, 1)] {
+            Mock::given(method(verb))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .expect(count)
+                .mount(server)
+                .await;
+        }
+    }
+
+    async fn await_request(server: &MockServer, verb: &str, route: &str) -> Vec<wiremock::Request> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let requests = server.received_requests().await.unwrap();
+            if requests
+                .iter()
+                .any(|request| request.method.as_str() == verb && request.url.path() == route)
+            {
+                return requests;
+            }
+            assert!(Instant::now() < deadline, "missing {verb} {route}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[test]
     fn current_catalog_is_materialized_and_closed_before_the_operation_succeeds() {
         const CHUNK: &str = "/cloud/current-catalog.arrow";
-        const CLOSE: &str = "/api/2.0/sql/statements/stmt-test";
         let rt = tokio::runtime::Runtime::new().unwrap();
         let server = rt.block_on(async {
             let server = MockServer::start().await;
             mount_create_session(&server).await;
             mount_delete_session(&server).await;
             let batch = string_batch(vec![("current_catalog()", vec![Some("main_prod")])]);
-            let bytes = arrow_ipc_bytes(&batch);
-            let mut response: serde_json::Value =
-                serde_json::from_str(&succeeded_inline_response_body(&batch)).unwrap();
-            response["result"] = json!({"external_links": [{
-                "external_link": format!("{}{CHUNK}", server.uri()),
-                "expiration": "2099-01-01T00:00:00.000Z",
-                "chunk_index": 0, "row_offset": 0, "row_count": 1, "byte_count": bytes.len(),
-            }]});
-            mount_execute_expecting_sql(&server, "SELECT CURRENT_CATALOG()", response.to_string())
-                .await;
-            Mock::given(method("GET"))
-                .and(path(CHUNK))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_bytes(bytes)
-                        .set_delay(Duration::from_millis(300)),
-                )
-                .expect(1)
-                .mount(&server)
-                .await;
+            mount_cloudfetch_execute(
+                &server,
+                "SELECT CURRENT_CATALOG()",
+                CHUNK,
+                &batch,
+                Duration::from_millis(300),
+            )
+            .await;
             Mock::given(method("DELETE"))
-                .and(path(CLOSE))
+                .and(path(STATEMENT))
                 .respond_with(
                     ResponseTemplate::new(200)
                         .set_body_string("{}")
@@ -201,7 +247,7 @@ mod c_abi_operation {
                 Code::Success
             );
             let deadline = Instant::now() + Duration::from_secs(5);
-            for target in [CHUNK, CLOSE] {
+            for target in [CHUNK, STATEMENT] {
                 while !requests()
                     .iter()
                     .any(|request| request.url.path() == target)
@@ -235,6 +281,142 @@ mod c_abi_operation {
             assert_eq!(kernel_result_stream_close(stream), Code::Success);
             assert_eq!(kernel_metadata_operation_close(op), Code::Success);
             assert_eq!(requests().len(), before);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
+    fn cancel_running_metadata_cancels_then_closes_the_known_statement() {
+        let running = ResponseTemplate::new(200)
+            .set_body_json(json!({"statement_id": "stmt-test", "status": {"state": "RUNNING"}}));
+        let (rt, server) = server("SHOW CATALOGS", running.clone());
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path(STATEMENT))
+                .respond_with(running)
+                .mount(&server)
+                .await;
+            mount_cleanup(&server, 1).await;
+        });
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session, &mut op),
+                Code::Success
+            );
+            rt.block_on(await_request(&server, "GET", STATEMENT));
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            assert_eq!(kernel_metadata_operation_cancel(op), Code::Success);
+            assert_eq!(poll(op), (Status::Cancelled, Code::Cancelled));
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            let requests = rt.block_on(await_request(&server, "DELETE", STATEMENT));
+            let cleanup: Vec<_> = requests
+                .iter()
+                .filter_map(|request| {
+                    let route = (request.method.as_str(), request.url.path());
+                    matches!(route, ("POST", CANCEL) | ("DELETE", STATEMENT)).then_some(route)
+                })
+                .collect();
+            assert_eq!(cleanup, [("POST", CANCEL), ("DELETE", STATEMENT)]);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
+    fn close_during_metadata_materialization_closes_the_succeeded_statement() {
+        const CHUNK: &str = "/cloud/catalogs.arrow";
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            mount_create_session(&server).await;
+            mount_delete_session(&server).await;
+            let batch = string_batch(vec![("catalog", vec![Some("main")])]);
+            mount_cloudfetch_execute(
+                &server,
+                "SHOW CATALOGS",
+                CHUNK,
+                &batch,
+                Duration::from_secs(10),
+            )
+            .await;
+            mount_cleanup(&server, 0).await;
+            server
+        });
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session, &mut op),
+                Code::Success
+            );
+            rt.block_on(await_request(&server, "GET", CHUNK));
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            rt.block_on(await_request(&server, "DELETE", STATEMENT));
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
+    fn submit_primary_keys_reports_null_table_in_operation_status() {
+        let (rt, server) = server("SHOW KEYS", ResponseTemplate::new(500));
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_primary_keys(
+                    session,
+                    c"main".as_ptr(),
+                    c"default".as_ptr(),
+                    ptr::null(),
+                    &mut op
+                ),
+                Code::Success
+            );
+            assert_eq!(await_terminal(op), (Status::Failed, Code::InvalidArgument));
+            assert_eq!(
+                last_error(),
+                (
+                    Code::InvalidArgument as i32,
+                    None,
+                    "table must not be null".into()
+                )
+            );
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        assert!(requests
+            .iter()
+            .all(|request| request.url.path() != "/api/2.0/sql/statements"));
+    }
+
+    #[test]
+    fn submit_current_catalog_reports_null_as_data_loss_and_closes_the_lookup() {
+        let batch = string_batch(vec![("current_catalog()", vec![None])]);
+        let (rt, server) = server(
+            "SELECT CURRENT_CATALOG()",
+            ResponseTemplate::new(200).set_body_string(succeeded_inline_response_body(&batch)),
+        );
+        rt.block_on(mount_cleanup(&server, 0));
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_current_catalog(session, &mut op),
+                Code::Success
+            );
+            assert_eq!(await_terminal(op), (Status::Failed, Code::DataLoss));
+            assert_eq!(
+                last_error(),
+                (
+                    Code::DataLoss as i32,
+                    None,
+                    "CURRENT_CATALOG() returned null".into()
+                )
+            );
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
             assert_eq!(kernel_session_close(session), Code::Success);
         }
     }
@@ -327,8 +509,8 @@ mod c_abi_operation {
             .unwrap();
             assert_eq!(poll(op), first.0);
             assert_eq!(last_error(), first.1);
-            assert_eq!(first.1 .0, "42501");
-            assert!(first.1 .1.contains("metadata denied"));
+            assert_eq!(first.1 .1.as_deref(), Some("42501"));
+            assert!(first.1 .2.contains("metadata denied"));
             assert_eq!(kernel_metadata_operation_close(op), Code::Success);
             assert_eq!(kernel_session_close(session), Code::Success);
         }
@@ -359,7 +541,7 @@ mod c_abi_operation {
                 );
             });
             assert_eq!(await_terminal(op), (Status::Cancelled, Code::Cancelled));
-            assert_eq!(last_error().0, "HY008");
+            assert_eq!(last_error().1.as_deref(), Some("HY008"));
             cancel.join().unwrap();
             assert_eq!(kernel_metadata_operation_cancel(op), Code::Success);
             assert_eq!(kernel_metadata_operation_close(op), Code::Success);

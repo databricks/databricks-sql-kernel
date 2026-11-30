@@ -1152,7 +1152,8 @@ KernelStatusCode kernel_metadata_procedure_columns(kernel_session_t* session, co
 /* Submit pollable versions of the metadata calls above. Inputs are copied
  * during submit, and the operation owns the session state it needs. The session
  * handle must be valid throughout submit. A successfully submitted operation
- * must be closed even if it fails or is canceled. */
+ * must be closed even if it fails or is canceled.
+ * Argument validation failures may be reported through the operation's status. */
 /* Succeeded means the current catalog value has been read and the lookup
  * statement's close attempt has finished. The result is an in-memory single
  * TABLE_CAT row using the catalog-list schema. An empty string is valid.

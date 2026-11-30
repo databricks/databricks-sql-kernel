@@ -91,7 +91,7 @@ use crate::metadata::thrift_shape::{
     GET_PROCEDURES_SCHEMA, GET_PROCEDURE_COLUMNS_SCHEMA, GET_SCHEMAS_SCHEMA, GET_TABLES_SCHEMA,
 };
 use crate::reader::{EmptyReader, InMemoryReader};
-use crate::result_stream::{ResultBatch, ResultStream};
+use crate::result_stream::{ResultBatch, ResultStream, StatementCloseGuard};
 use crate::session::SessionInner;
 use crate::statement::Statement;
 use crate::telemetry::{ExecutionResultFormat, OperationType, StatementTelemetry, StatementType};
@@ -1032,18 +1032,7 @@ impl Metadata {
             Err(e) if thrift_shape::is_object_not_found(&e) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        // Read + reshape into `out`. Capture the result rather than `?`-ing
-        // out early: the fan-out opens one statement per catalog and
-        // `ExecuteResult` has no Drop-based close, so a mid-stream read
-        // error must still close this statement or it leaks server-side
-        // (unlike the streaming paths, which close via a StatementCloseGuard).
-        //
-        // `close_id` returns an empty id when the server already reported
-        // `status.state == Closed` (statement reaped server-side); skip the
-        // redundant CloseStatement DELETE in that case, mirroring the
-        // streaming metadata paths and the regular-query path in
-        // `statement/mutable.rs`.
-        let stmt_id = close_id(&raw);
+        let close_guard = StatementCloseGuard::new(Arc::clone(&self.session), close_id(&raw));
         let native = is_native_metadata_result(&raw);
         let mut reader = raw.reader;
         let read: Result<Vec<arrow_array::RecordBatch>> = async {
@@ -1068,14 +1057,8 @@ impl Metadata {
             Ok(out)
         }
         .await;
-        // Best-effort close on every exit (success or error), unless the
-        // statement was already closed server-side.
-        if !stmt_id.is_empty() {
-            self.session
-                .transport()
-                .close_statement(&stmt_id)
-                .await
-                .ok();
+        if let Some(guard) = close_guard {
+            guard.close().await;
         }
         read
     }

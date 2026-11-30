@@ -336,29 +336,33 @@ pub unsafe extern "C" fn kernel_metadata_submit_current_catalog(
 }
 
 metadata_entry_points!(
-/// List the catalogs visible to the session.
-///
-/// # Safety
-/// `session` must be a live handle from `kernel_session_open`; `out`
-/// must be a valid, writable pointer.
-    kernel_metadata_list_catalogs, kernel_metadata_submit_list_catalogs,
-    (), |metadata| {
-        metadata.list_catalogs().await
-    }
+    /// List the catalogs visible to the session.
+    ///
+    /// # Safety
+    /// `session` must be a live handle from `kernel_session_open`; `out`
+    /// must be a valid, writable pointer.
+    kernel_metadata_list_catalogs,
+    kernel_metadata_submit_list_catalogs,
+    (),
+    |metadata| { metadata.list_catalogs().await }
 );
 
 metadata_entry_points!(
-/// List schemas filtered by catalog (exact) and schema-name pattern.
-///
-/// # Safety
-/// `session` must be a live session handle; the string args, if
-/// non-null, must be NUL-terminated C strings; `out` must be writable.
-    kernel_metadata_list_schemas, kernel_metadata_submit_list_schemas,
-    (catalog, schema_pattern), |metadata| {
-        metadata.list_schemas(
-            opt_ident(catalog.as_deref(), "catalog")?,
-            opt_pattern(schema_pattern.as_deref(), "schema_pattern")?,
-        ).await
+    /// List schemas filtered by catalog (exact) and schema-name pattern.
+    ///
+    /// # Safety
+    /// `session` must be a live session handle; the string args, if
+    /// non-null, must be NUL-terminated C strings; `out` must be writable.
+    kernel_metadata_list_schemas,
+    kernel_metadata_submit_list_schemas,
+    (catalog, schema_pattern),
+    |metadata| {
+        metadata
+            .list_schemas(
+                opt_ident(catalog.as_deref(), "catalog")?,
+                opt_pattern(schema_pattern.as_deref(), "schema_pattern")?,
+            )
+            .await
     }
 );
 
@@ -402,102 +406,125 @@ fn parse_table_types_filter(csv: Option<&str>) -> Option<Vec<&str>> {
 }
 
 metadata_entry_points!(
-/// List tables filtered by catalog (**pattern**), schema / table
-/// patterns, and an optional comma-separated `table_types` filter.
-///
-/// The catalog is an ODBC/JDBC LIKE pattern here (`%` / `_`),
-/// matching Thrift's `TGetTablesReq.catalogName` and ODBC `SQLTables`
-/// under the default `SQL_ATTR_METADATA_ID = SQL_FALSE`. A literal
-/// catalog (no wildcards, or `SQL_ATTR_METADATA_ID = SQL_TRUE`
-/// identifier semantics) still works — it takes the fast exact
-/// single-catalog path. See [`Metadata::list_tables`](crate::metadata_v0::Metadata::list_tables).
-///
-/// **Empty-string catalog:** at this C ABI boundary a `NULL` **or an
-/// empty / whitespace-only** `catalog` is normalized to "all catalogs"
-/// (the ODBC convention where drivers pass `""` for "no catalog
-/// filter"). This differs from the Rust / pyo3 / napi surface, where an
-/// empty-string catalog is a valid `LikePattern` meaning "match
-/// nothing" (zero rows). C / ODBC callers who want "match nothing"
-/// should not rely on `""`; the pattern-value distinction only exists
-/// on the typed surfaces.
-///
-/// # Safety
-/// `session` must be a live session handle; the string args, if
-/// non-null, must be NUL-terminated C strings; `out` must be writable.
-    kernel_metadata_list_tables, kernel_metadata_submit_list_tables,
-    (catalog, schema_pattern, table_pattern, table_types), |metadata| {
+    /// List tables filtered by catalog (**pattern**), schema / table
+    /// patterns, and an optional comma-separated `table_types` filter.
+    ///
+    /// The catalog is an ODBC/JDBC LIKE pattern here (`%` / `_`),
+    /// matching Thrift's `TGetTablesReq.catalogName` and ODBC `SQLTables`
+    /// under the default `SQL_ATTR_METADATA_ID = SQL_FALSE`. A literal
+    /// catalog (no wildcards, or `SQL_ATTR_METADATA_ID = SQL_TRUE`
+    /// identifier semantics) still works — it takes the fast exact
+    /// single-catalog path. See [`Metadata::list_tables`](crate::metadata_v0::Metadata::list_tables).
+    ///
+    /// **Empty-string catalog:** at this C ABI boundary a `NULL` **or an
+    /// empty / whitespace-only** `catalog` is normalized to "all catalogs"
+    /// (the ODBC convention where drivers pass `""` for "no catalog
+    /// filter"). This differs from the Rust / pyo3 / napi surface, where an
+    /// empty-string catalog is a valid `LikePattern` meaning "match
+    /// nothing" (zero rows). C / ODBC callers who want "match nothing"
+    /// should not rely on `""`; the pattern-value distinction only exists
+    /// on the typed surfaces.
+    ///
+    /// # Safety
+    /// `session` must be a live session handle; the string args, if
+    /// non-null, must be NUL-terminated C strings; `out` must be writable.
+    kernel_metadata_list_tables,
+    kernel_metadata_submit_list_tables,
+    (catalog, schema_pattern, table_pattern, table_types),
+    |metadata| {
         let catalog = opt_pattern(catalog.as_deref(), "catalog")?;
         let schema = opt_pattern(schema_pattern.as_deref(), "schema_pattern")?;
         let table = opt_pattern(table_pattern.as_deref(), "table_pattern")?;
         let types = parse_table_types_filter(opt_str(table_types.as_deref(), "table_types")?);
-        metadata.list_tables(catalog, schema, table, types.as_deref()).await
+        metadata
+            .list_tables(catalog, schema, table, types.as_deref())
+            .await
     }
 );
 
 metadata_entry_points!(
-/// List columns filtered by catalog (exact) and schema / table / column
-/// patterns.
-///
-/// # Safety
-/// `session` must be a live session handle; the string args, if
-/// non-null, must be NUL-terminated C strings; `out` must be writable.
-    kernel_metadata_list_columns, kernel_metadata_submit_list_columns,
-    (catalog, schema_pattern, table_pattern, column_pattern), |metadata| {
-        metadata.list_columns(
-            opt_ident(catalog.as_deref(), "catalog")?,
-            opt_pattern(schema_pattern.as_deref(), "schema_pattern")?,
-            opt_pattern(table_pattern.as_deref(), "table_pattern")?,
-            opt_pattern(column_pattern.as_deref(), "column_pattern")?,
-        ).await
+    /// List columns filtered by catalog (exact) and schema / table / column
+    /// patterns.
+    ///
+    /// # Safety
+    /// `session` must be a live session handle; the string args, if
+    /// non-null, must be NUL-terminated C strings; `out` must be writable.
+    kernel_metadata_list_columns,
+    kernel_metadata_submit_list_columns,
+    (catalog, schema_pattern, table_pattern, column_pattern),
+    |metadata| {
+        metadata
+            .list_columns(
+                opt_ident(catalog.as_deref(), "catalog")?,
+                opt_pattern(schema_pattern.as_deref(), "schema_pattern")?,
+                opt_pattern(table_pattern.as_deref(), "table_pattern")?,
+                opt_pattern(column_pattern.as_deref(), "column_pattern")?,
+            )
+            .await
     }
 );
 
 metadata_entry_points!(
-/// Primary keys for an exactly-named table.
-///
-/// # Safety
-/// `session` must be a live session handle; `table` must be a
-/// NUL-terminated C string; `catalog` / `schema`, if non-null, must be
-/// NUL-terminated C strings; `out` must be writable.
-    kernel_metadata_primary_keys, kernel_metadata_submit_primary_keys,
-    (catalog, schema, table), |metadata| {
-        metadata.primary_keys(
-            opt_ident(catalog.as_deref(), "catalog")?,
-            opt_ident(schema.as_deref(), "schema")?,
-            Identifier::new(req_str(table.as_deref(), "table")?)?,
-        ).await
+    /// Primary keys for an exactly-named table.
+    ///
+    /// # Safety
+    /// `session` must be a live session handle; `table` must be a
+    /// NUL-terminated C string; `catalog` / `schema`, if non-null, must be
+    /// NUL-terminated C strings; `out` must be writable.
+    kernel_metadata_primary_keys,
+    kernel_metadata_submit_primary_keys,
+    (catalog, schema, table),
+    |metadata| {
+        metadata
+            .primary_keys(
+                opt_ident(catalog.as_deref(), "catalog")?,
+                opt_ident(schema.as_deref(), "schema")?,
+                Identifier::new(req_str(table.as_deref(), "table")?)?,
+            )
+            .await
     }
 );
 
 metadata_entry_points!(
-/// Foreign keys. Mirrors ODBC `SQLForeignKeys`: the `parent_*` triple is
-/// the referenced (primary-key) table, the `foreign_*` triple the
-/// referencing table. The `parent_*` triple is optional and filters the
-/// referenced side.
-///
-/// A NULL `foreign_table` means "no referencing table to look up": the
-/// call returns an **empty result** (0 rows, no server statement) rather
-/// than `InvalidArgument`. This matches the JDBC SEA
-/// `listCrossReferences` contract and the ODBC "primary-keys only"
-/// `SQLForeignKeys` form (FK table left NULL). Only when a
-/// `foreign_table` *is* supplied are `foreign_catalog` / `foreign_schema`
-/// required (they scope the `SHOW FOREIGN KEYS` lookup); a NULL there
-/// returns `InvalidArgument`.
-///
-/// # Safety
-/// `session` must be a live session handle; the identifier args, if
-/// non-null, must be NUL-terminated C strings; `out` must be writable.
+    /// Foreign keys. Mirrors ODBC `SQLForeignKeys`: the `parent_*` triple is
+    /// the referenced (primary-key) table, the `foreign_*` triple the
+    /// referencing table. The `parent_*` triple is optional and filters the
+    /// referenced side.
+    ///
+    /// A NULL `foreign_table` means "no referencing table to look up": the
+    /// call returns an **empty result** (0 rows, no server statement) rather
+    /// than `InvalidArgument`. This matches the JDBC SEA
+    /// `listCrossReferences` contract and the ODBC "primary-keys only"
+    /// `SQLForeignKeys` form (FK table left NULL). Only when a
+    /// `foreign_table` *is* supplied are `foreign_catalog` / `foreign_schema`
+    /// required (they scope the `SHOW FOREIGN KEYS` lookup); a NULL there
+    /// returns `InvalidArgument`.
+    ///
+    /// # Safety
+    /// `session` must be a live session handle; the identifier args, if
+    /// non-null, must be NUL-terminated C strings; `out` must be writable.
     #[allow(clippy::too_many_arguments)]
-    kernel_metadata_foreign_keys, kernel_metadata_submit_foreign_keys,
-    (parent_catalog, parent_schema, parent_table, foreign_catalog, foreign_schema, foreign_table), |metadata| {
-        metadata.foreign_keys(
-            opt_ident(parent_catalog.as_deref(), "parent_catalog")?,
-            opt_ident(parent_schema.as_deref(), "parent_schema")?,
-            opt_ident(parent_table.as_deref(), "parent_table")?,
-            opt_ident(foreign_catalog.as_deref(), "foreign_catalog")?,
-            opt_ident(foreign_schema.as_deref(), "foreign_schema")?,
-            opt_ident(foreign_table.as_deref(), "foreign_table")?,
-        ).await
+    kernel_metadata_foreign_keys,
+    kernel_metadata_submit_foreign_keys,
+    (
+        parent_catalog,
+        parent_schema,
+        parent_table,
+        foreign_catalog,
+        foreign_schema,
+        foreign_table
+    ),
+    |metadata| {
+        metadata
+            .foreign_keys(
+                opt_ident(parent_catalog.as_deref(), "parent_catalog")?,
+                opt_ident(parent_schema.as_deref(), "parent_schema")?,
+                opt_ident(parent_table.as_deref(), "parent_table")?,
+                opt_ident(foreign_catalog.as_deref(), "foreign_catalog")?,
+                opt_ident(foreign_schema.as_deref(), "foreign_schema")?,
+                opt_ident(foreign_table.as_deref(), "foreign_table")?,
+            )
+            .await
     }
 );
 
@@ -524,20 +551,24 @@ pub unsafe extern "C" fn kernel_metadata_list_table_types(
 }
 
 metadata_entry_points!(
-/// List procedures filtered by catalog (exact) and schema / procedure
-/// name patterns. Mirrors JDBC `getProcedures` / ODBC `SQLProcedures`.
-/// Result columns are the JDBC-canonical `getProcedures` set.
-///
-/// # Safety
-/// `session` must be a live session handle; the string args, if
-/// non-null, must be NUL-terminated C strings; `out` must be writable.
-    kernel_metadata_procedures, kernel_metadata_submit_procedures,
-    (catalog, schema_pattern, procedure_pattern), |metadata| {
-        metadata.procedures(
-            opt_ident(catalog.as_deref(), "catalog")?,
-            opt_pattern(schema_pattern.as_deref(), "schema_pattern")?,
-            opt_pattern(procedure_pattern.as_deref(), "procedure_pattern")?,
-        ).await
+    /// List procedures filtered by catalog (exact) and schema / procedure
+    /// name patterns. Mirrors JDBC `getProcedures` / ODBC `SQLProcedures`.
+    /// Result columns are the JDBC-canonical `getProcedures` set.
+    ///
+    /// # Safety
+    /// `session` must be a live session handle; the string args, if
+    /// non-null, must be NUL-terminated C strings; `out` must be writable.
+    kernel_metadata_procedures,
+    kernel_metadata_submit_procedures,
+    (catalog, schema_pattern, procedure_pattern),
+    |metadata| {
+        metadata
+            .procedures(
+                opt_ident(catalog.as_deref(), "catalog")?,
+                opt_pattern(schema_pattern.as_deref(), "schema_pattern")?,
+                opt_pattern(procedure_pattern.as_deref(), "procedure_pattern")?,
+            )
+            .await
     }
 );
 
@@ -573,23 +604,27 @@ pub unsafe extern "C" fn kernel_metadata_functions(
 }
 
 metadata_entry_points!(
-/// List procedure parameter / return columns filtered by catalog
-/// (exact) and schema / procedure / column name patterns. Mirrors JDBC
-/// `getProcedureColumns` / ODBC `SQLProcedureColumns` (procedures only —
-/// function arguments are excluded). Result columns are the
-/// JDBC-canonical `getProcedureColumns` set.
-///
-/// # Safety
-/// `session` must be a live session handle; the string args, if
-/// non-null, must be NUL-terminated C strings; `out` must be writable.
-    kernel_metadata_procedure_columns, kernel_metadata_submit_procedure_columns,
-    (catalog, schema_pattern, procedure_pattern, column_pattern), |metadata| {
-        metadata.procedure_columns(
-            opt_ident(catalog.as_deref(), "catalog")?,
-            opt_pattern(schema_pattern.as_deref(), "schema_pattern")?,
-            opt_pattern(procedure_pattern.as_deref(), "procedure_pattern")?,
-            opt_pattern(column_pattern.as_deref(), "column_pattern")?,
-        ).await
+    /// List procedure parameter / return columns filtered by catalog
+    /// (exact) and schema / procedure / column name patterns. Mirrors JDBC
+    /// `getProcedureColumns` / ODBC `SQLProcedureColumns` (procedures only —
+    /// function arguments are excluded). Result columns are the
+    /// JDBC-canonical `getProcedureColumns` set.
+    ///
+    /// # Safety
+    /// `session` must be a live session handle; the string args, if
+    /// non-null, must be NUL-terminated C strings; `out` must be writable.
+    kernel_metadata_procedure_columns,
+    kernel_metadata_submit_procedure_columns,
+    (catalog, schema_pattern, procedure_pattern, column_pattern),
+    |metadata| {
+        metadata
+            .procedure_columns(
+                opt_ident(catalog.as_deref(), "catalog")?,
+                opt_pattern(schema_pattern.as_deref(), "schema_pattern")?,
+                opt_pattern(procedure_pattern.as_deref(), "procedure_pattern")?,
+                opt_pattern(column_pattern.as_deref(), "column_pattern")?,
+            )
+            .await
     }
 );
 
