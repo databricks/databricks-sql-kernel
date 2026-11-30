@@ -161,6 +161,41 @@ impl ConnectionConfig {
     }
 }
 
+/// A connection port as a binding received it, before validation. A binding only maps its
+/// language's value onto this; [`port_from_value`] holds the rules, so every binding accepts the
+/// same ports and reports a bad one with the same message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PortValue {
+    /// An integer, such as a Python `int`.
+    Integer(i64),
+    /// A floating-point number, such as a JavaScript `number`.
+    Float(f64),
+    /// Any other type, such as a Python `bool` or `str`, or an integer too large for `i64`.
+    Unsupported,
+}
+
+/// Validate a connection port given to a binding, for [`ConnectionConfig::with_port`].
+///
+/// `None` means unset and gives `0`. An integer must be in `0..=65535`. A float must also be
+/// finite and whole, so `8443.5`, `NaN` and infinities are rejected rather than truncated or
+/// wrapped. Any other type is rejected. The error is `InvalidArgument`.
+pub fn port_from_value(value: Option<PortValue>) -> crate::kernel_error::Result<u16> {
+    let port = match value {
+        None => return Ok(0),
+        Some(PortValue::Integer(n)) => u16::try_from(n).ok(),
+        Some(PortValue::Float(f))
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=65535.0).contains(&f) =>
+        {
+            Some(f as u16)
+        }
+        Some(_) => None,
+    };
+    port.ok_or_else(|| {
+        crate::kernel_error::Error::invalid_argument()
+            .message("port must be an integer between 0 and 65535")
+    })
+}
+
 /// Fold `port` into a normalised `host` (`http` or `https` scheme, as
 /// [`normalise_host`] produces). Rules, in order:
 ///
@@ -2475,6 +2510,46 @@ mod tests {
             "<redacted>@h:1<redacted>"
         );
         assert_eq!(redact_host("h?t=1"), "h<redacted>");
+    }
+
+    #[test]
+    fn port_from_value_accepts_unset_and_whole_numbers_in_range() {
+        assert_eq!(port_from_value(None).unwrap(), 0);
+        for (value, port) in [
+            (PortValue::Integer(0), 0),
+            (PortValue::Integer(8443), 8443),
+            (PortValue::Integer(65535), 65535),
+            (PortValue::Float(0.0), 0),
+            (PortValue::Float(8443.0), 8443),
+            (PortValue::Float(65535.0), 65535),
+        ] {
+            assert_eq!(port_from_value(Some(value)).unwrap(), port, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn port_from_value_rejects_out_of_range_fractions_and_other_types() {
+        // A fraction would truncate and a negative would wrap under a plain cast; all of these,
+        // plus NaN, infinities and non-numbers, are InvalidArgument with one message.
+        for value in [
+            PortValue::Integer(-1),
+            PortValue::Integer(65536),
+            PortValue::Integer(i64::MAX),
+            PortValue::Integer(i64::MIN),
+            PortValue::Float(-1.0),
+            PortValue::Float(65536.0),
+            PortValue::Float(1e10),
+            PortValue::Float(0.5),
+            PortValue::Float(8443.25),
+            PortValue::Float(f64::NAN),
+            PortValue::Float(f64::INFINITY),
+            PortValue::Float(f64::NEG_INFINITY),
+            PortValue::Unsupported,
+        ] {
+            let err = port_from_value(Some(value)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{value:?}");
+            assert_eq!(err.message, "port must be an integer between 0 and 65535");
+        }
     }
 
     #[test]

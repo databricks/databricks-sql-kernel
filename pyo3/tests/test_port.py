@@ -37,7 +37,7 @@ def _open(port, host="x.databricks.com"):
 
 @pytest.mark.parametrize("bad", [-1, 65536, 10**12, True, False, 8443.0, "8443"])
 def test_port_out_of_range_or_non_int_raises_value_error(bad):
-    with pytest.raises(ValueError, match="port must be an int between 0 and 65535"):
+    with pytest.raises(ValueError, match="port must be an integer between 0 and 65535"):
         _open(bad)
 
 

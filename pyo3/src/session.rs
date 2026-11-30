@@ -25,6 +25,7 @@ use crate::executed_async::ExecutedAsyncStatement;
 use crate::metadata::Metadata;
 use crate::runtime::KernelRuntime;
 use crate::statement::Statement;
+use databricks_sql_kernel::config::{port_from_value, PortValue};
 use databricks_sql_kernel::{
     ConnectionConfig, GeospatialResultRepresentation, Session as KSession,
 };
@@ -146,29 +147,21 @@ fn build_telemetry_config(
     Ok(telemetry)
 }
 
-/// Validate the optional `port` argument. `None` (or Python `None`) means
-/// unset, which is `0`. Anything else must be an `int` in `0..=65535`: a
-/// non-int (`bool` included) or an out-of-range value raises `ValueError`.
+/// Validate the optional `port` argument with the kernel's [`port_from_value`],
+/// which holds the rules. Only Python's types are mapped here: `None` is unset,
+/// an `int` is an integer, and anything else (including `bool`, an `int`
+/// subclass) is unsupported. A bad port raises `ValueError`, like this
+/// binding's other argument checks, with the kernel's message.
 fn parse_port(port: Option<Bound<'_, PyAny>>) -> PyResult<u16> {
-    const INVALID: &str = "port must be an int between 0 and 65535";
-    let Some(obj) = port else {
-        return Ok(0);
-    };
-    if obj.is_none() {
-        return Ok(0);
-    }
-    if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
-        return Err(pyo3::exceptions::PyValueError::new_err(INVALID));
-    }
-    let value: i64 = obj
-        .extract()
-        .map_err(|_| pyo3::exceptions::PyValueError::new_err(INVALID))?;
-    port_from_int(value).ok_or_else(|| pyo3::exceptions::PyValueError::new_err(INVALID))
-}
-
-/// Range-check an already-extracted Python int into a port (`0..=65535`).
-fn port_from_int(value: i64) -> Option<u16> {
-    u16::try_from(value).ok()
+    let value = port.filter(|obj| !obj.is_none()).map(|obj| {
+        if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
+            PortValue::Unsupported
+        } else {
+            obj.extract::<i64>()
+                .map_or(PortValue::Unsupported, PortValue::Integer)
+        }
+    });
+    port_from_value(value).map_err(|err| pyo3::exceptions::PyValueError::new_err(err.message))
 }
 
 /// Build the kernel connection from `host`, `http_path` and the validated
@@ -814,16 +807,6 @@ mod send_sync_tests {
     fn runtime_arc_is_send_sync() {
         assert_send_sync::<Arc<KernelRuntime>>();
         assert_send_sync::<SessionInner>();
-    }
-
-    #[test]
-    fn port_range_check_accepts_0_to_65535_only() {
-        assert_eq!(port_from_int(0), Some(0));
-        assert_eq!(port_from_int(8443), Some(8443));
-        assert_eq!(port_from_int(65535), Some(65535));
-        for bad in [-1, 65536, i64::MAX, i64::MIN] {
-            assert_eq!(port_from_int(bad), None, "{bad}");
-        }
     }
 
     #[test]

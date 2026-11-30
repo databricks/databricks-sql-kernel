@@ -33,6 +33,7 @@ use napi::bindgen_prelude::Buffer;
 #[cfg(test)]
 type Buffer = Vec<u8>;
 
+use databricks_sql_kernel::config::{port_from_value, PortValue};
 use databricks_sql_kernel::{
     AuthConfig, ConnectionConfig, DefaultOpts, DriverSystemConfiguration, Error as KernelError,
     GeospatialResultRepresentation, HttpConfig, ProxyConfig, ResultConfig, Session,
@@ -473,30 +474,18 @@ pub struct ConnectionOptions {
 }
 
 /// Build the kernel [`ConnectionConfig`] from `hostName`, `httpPath` and
-/// the optional `port`. The port is validated as a JS number, then folded
-/// into the host by the kernel ([`ConnectionConfig::with_port`]). Pure
+/// the optional `port`. A JS number is passed to the kernel as a float
+/// ([`PortValue::Float`]), so the kernel's [`port_from_value`] rejects a
+/// fraction, `NaN` or an infinity instead of truncating it; the kernel then
+/// folds the port into the host ([`ConnectionConfig::with_port`]). Pure
 /// (borrows `options`) so it can be tested without opening a session.
 fn build_connection(options: &ConnectionOptions) -> napi::Result<ConnectionConfig> {
-    let port = port_from_js(options.port)?;
-    ConnectionConfig::from_http_path(options.host_name.clone(), &options.http_path)
-        .and_then(|connection| connection.with_port(port))
+    port_from_value(options.port.map(PortValue::Float))
+        .and_then(|port| {
+            ConnectionConfig::from_http_path(options.host_name.clone(), &options.http_path)?
+                .with_port(port)
+        })
         .map_err(napi_err_from_kernel)
-}
-
-/// Validate the JS `port` option. `undefined` / `null` means unset (`0`).
-/// Otherwise the value must be an integer in `0..=65535`. A JS number is
-/// read as `f64` so that a fraction, `NaN`, or an infinity is rejected
-/// rather than truncated or wrapped (as `u32` would do).
-fn port_from_js(port: Option<f64>) -> napi::Result<u16> {
-    let Some(value) = port else {
-        return Ok(0);
-    };
-    if !value.is_finite() || value.fract() != 0.0 || !(0.0..=65535.0).contains(&value) {
-        return Err(napi_err_from_kernel(
-            KernelError::invalid_argument().message("port must be an integer between 0 and 65535"),
-        ));
-    }
-    Ok(value as u16)
 }
 
 /// Map the JS `ConnectionOptions` auth fields onto the kernel
@@ -1410,28 +1399,13 @@ mod tests {
     }
 
     #[test]
-    fn port_from_js_accepts_unset_and_integers_in_range() {
-        assert_eq!(port_from_js(None).unwrap(), 0);
-        assert_eq!(port_from_js(Some(0.0)).unwrap(), 0);
-        assert_eq!(port_from_js(Some(8443.0)).unwrap(), 8443);
-        assert_eq!(port_from_js(Some(65535.0)).unwrap(), 65535);
-    }
-
-    #[test]
-    fn port_from_js_rejects_non_integers_and_out_of_range() {
-        // A fraction would truncate and a negative would wrap under a u32
-        // read; both, plus NaN and infinities, must be InvalidArgument.
-        for bad in [
-            -1.0,
-            65536.0,
-            1e10,
-            0.5,
-            8443.25,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            let err = port_from_js(Some(bad)).unwrap_err();
+    fn build_connection_rejects_a_bad_port_number_as_invalid_arg() {
+        // The rules live in the kernel's `port_from_value`; this checks the JS
+        // number reaches it as a float and the error maps to InvalidArg.
+        for bad in [-1.0, 65536.0, 8443.5, f64::NAN, f64::INFINITY] {
+            let mut o = base();
+            o.port = Some(bad);
+            let err = build_connection(&o).unwrap_err();
             assert_eq!(err.status, napi::Status::InvalidArg, "port={bad}");
         }
     }
