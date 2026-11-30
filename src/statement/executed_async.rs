@@ -694,12 +694,13 @@ impl ExecutedAsyncStatement {
                 }
                 _ => None,
             };
-            self.record_latest_status(response.status.clone(), Some(response));
+            // Record the count first so a reader that observes this success also observes it.
             if let Some(count) = batch_count {
                 if let Ok(mut latest) = self.latest_status.lock() {
                     latest.num_modified_rows = Some(count);
                 }
             }
+            self.record_latest_status(response.status.clone(), Some(response));
             Ok(status)
         }
         .instrument(span)
@@ -927,11 +928,15 @@ impl ExecutedAsyncStatement {
         result
     }
 
-    /// Read a batch's aggregate count from a successful status response. The
-    /// transport derives only scalar DML counts on status polls. A read error
-    /// leaves the count unknown; reading the result reports it.
+    /// Read a batch's aggregate count from a successful status response that
+    /// carries its entire result, so a status poll never fetches result data.
+    /// The transport derives only scalar DML counts on status polls. A read
+    /// error leaves the count unknown; reading the result reports it.
     async fn read_batch_count(&self, response: &ExecuteResponse) -> Option<i64> {
-        if self.parameter_set_count == 0 || self.num_modified_rows().is_some() {
+        if self.parameter_set_count == 0
+            || self.num_modified_rows().is_some()
+            || !response.has_entire_result_inline()
+        {
             return None;
         }
         let result = self

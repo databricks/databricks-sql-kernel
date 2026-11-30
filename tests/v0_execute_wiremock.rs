@@ -3648,6 +3648,15 @@ async fn native_batch_async_cloudfetch_failure_is_not_retryable() {
             stmt.spec().sql("SELECT 1 AS n");
         }
         let submitted = stmt.submit().await.unwrap();
+        submitted.status().await.unwrap();
+        let chunk_requests = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == chunk_path)
+            .count();
+        assert_eq!(chunk_requests, 0, "status() must not fetch result data");
         let error = submitted
             .await_result()
             .await

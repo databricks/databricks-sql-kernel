@@ -196,6 +196,18 @@ pub(crate) struct ExecuteResultData {
     pub(crate) inline_next_chunk_index: Option<i64>,
 }
 
+impl ExecuteResponse {
+    /// Whether this response carries its entire result inline, so reading it
+    /// needs no further requests.
+    pub(crate) fn has_entire_result_inline(&self) -> bool {
+        self.result.as_ref().is_some_and(|result| {
+            let links = result.external_links.as_deref().unwrap_or_default();
+            let inline = result.inline_arrow_data.as_deref().unwrap_or_default();
+            links.is_empty() && !inline.is_empty() && result.inline_next_chunk_index.is_none()
+        })
+    }
+}
+
 /// Result of fetching chunk links.
 #[derive(Debug, Clone)]
 pub(crate) struct ChunkLinkFetchResult {
