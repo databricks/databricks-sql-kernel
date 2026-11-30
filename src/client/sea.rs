@@ -1120,12 +1120,7 @@ impl SeaRestTransport {
         // `statement_id` — nothing was opened server-side, so there is
         // nothing to close. Skip rather than issue a CloseStatement for
         // an empty id.
-        if statement_id.is_empty()
-            || metadata_abort
-                .as_ref()
-                .and_then(|guard| guard.statement.as_ref())
-                .is_some_and(|(_, state)| *state == StatementState::Closed)
-        {
+        if statement_id.is_empty() {
             return;
         }
         debug!(

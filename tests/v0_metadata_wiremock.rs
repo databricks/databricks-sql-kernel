@@ -1000,7 +1000,7 @@ async fn native_functions_header_and_result_match_jdbc() {
             Some(""),
         ),
     ] {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         mount_create_session(&server).await;
         mount_delete_session(&server).await;
 
