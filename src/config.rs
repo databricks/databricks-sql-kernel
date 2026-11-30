@@ -80,6 +80,12 @@ pub struct ConnectionConfig {
     /// parameter when constructing via
     /// [`ConnectionConfig::from_http_path`].
     pub org_id: Option<String>,
+
+    /// The effective port applied by [`ConnectionConfig::with_port`]: the
+    /// requested port, or the port already embedded in the host when that
+    /// one wins. `None` when no port was applied. Crate-internal; connection
+    /// telemetry reports it as `host_info.port`.
+    pub(crate) applied_port: Option<u16>,
 }
 
 impl ConnectionConfig {
@@ -97,6 +103,7 @@ impl ConnectionConfig {
             host: normalise_host(host.into()),
             warehouse_id: warehouse_id.into(),
             org_id: None,
+            applied_port: None,
         }
     }
 
@@ -127,8 +134,187 @@ impl ConnectionConfig {
             host: normalise_host(host.into()),
             warehouse_id,
             org_id: parse_org_id(http_path),
+            applied_port: None,
         })
     }
+
+    /// Fold a connection `port` into [`Self::host`], so the transport
+    /// connects to it.
+    ///
+    /// `port` `0` means unset and is a no-op. A `port` equal to the
+    /// scheme's default (443 for `https`, 80 for `http`) leaves the host
+    /// unchanged and validates nothing. Any other port is written into the
+    /// host as `scheme://host:port`. A host that already carries a
+    /// non-default port keeps it, and that port is what the connection uses.
+    /// `Err(ErrorCode::InvalidArgument)` covers credentials, a path, query or
+    /// fragment, and a host the URL parser rejects (an empty host, a bad
+    /// port, an unbracketed IPv6 address). Error text never repeats the host.
+    pub fn with_port(mut self, port: u16) -> crate::kernel_error::Result<Self> {
+        let host = host_with_port(&self.host, port)?;
+        // Port 0 changes nothing, so it keeps a port an earlier call already applied to the host.
+        if port != 0 {
+            self.applied_port = Some(effective_port(&host));
+        }
+        self.host = host;
+        Ok(self)
+    }
+}
+
+/// A connection port as a binding received it, before validation. A binding only maps its
+/// language's value onto this; [`port_from_value`] holds the rules, so every binding accepts the
+/// same ports and reports a bad one with the same message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum PortValue {
+    /// An integer, such as a Python `int`.
+    Integer(i64),
+    /// A floating-point number, such as a JavaScript `number`.
+    Float(f64),
+    /// Any other type, such as a Python `bool` or `str`, or an integer too large for `i64`.
+    Unsupported,
+}
+
+/// Validate a connection port given to a binding, for [`ConnectionConfig::with_port`].
+///
+/// `None` means unset and gives `0`. An integer must be in `0..=65535`. A float must also be
+/// finite and whole, so `8443.5`, `NaN` and infinities are rejected rather than truncated or
+/// wrapped. Any other type is rejected. The error is `InvalidArgument`.
+pub fn port_from_value(value: Option<PortValue>) -> crate::kernel_error::Result<u16> {
+    let port = match value {
+        None => return Ok(0),
+        Some(PortValue::Integer(n)) => u16::try_from(n).ok(),
+        Some(PortValue::Float(f))
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=65535.0).contains(&f) =>
+        {
+            Some(f as u16)
+        }
+        Some(_) => None,
+    };
+    port.ok_or_else(|| {
+        crate::kernel_error::Error::invalid_argument()
+            .message("port must be an integer between 0 and 65535")
+    })
+}
+
+/// Fold `port` into a normalised `host` (`http` or `https` scheme, as
+/// [`normalise_host`] produces), parsing it with the URL parser the transport
+/// uses ([`reqwest::Url`]). Rules, in order:
+///
+/// - `port == 0`, or `port` equal to the scheme's default (443 for `https`,
+///   80 for `http`): `host` is returned unchanged, with no validation.
+/// - Otherwise `host` must be an `http` or `https` URL with no credentials and
+///   no path, query or fragment. An IPv6 address must be bracketed (`[::1]`).
+/// - A non-default port already in the host wins: the host is kept, and a
+///   warning names both ports when they differ. A default port written in the
+///   host (`h:443`) counts as no port, as the URL parser drops it.
+/// - Otherwise the result is `scheme://host:port`, with the host as written
+///   (its case is kept).
+///
+/// Every error is `InvalidArgument`. Neither the errors nor the warning repeat
+/// the host, so a credential or token in it never reaches error or log text.
+///
+/// This is the logging wrapper over [`fold_host_port`], which holds the
+/// rules; the config-time check in the C ABI calls `fold_host_port` directly
+/// so that it does not log a warning the open-time fold would log again.
+pub(crate) fn host_with_port(host: &str, port: u16) -> crate::kernel_error::Result<String> {
+    let (folded, conflicting_port) = fold_host_port(host, port)?;
+    if let Some(embedded_port) = conflicting_port {
+        crate::klog::warn!(
+            "connection port {port} ignored: the host already sets port {embedded_port}, \
+             and the host's port is used"
+        );
+    }
+    Ok(folded)
+}
+
+/// The rules of [`host_with_port`], without logging. Returns the folded host,
+/// and the host's own port when it differs from `port` (the caller warns).
+pub(crate) fn fold_host_port(
+    host: &str,
+    port: u16,
+) -> crate::kernel_error::Result<(String, Option<u16>)> {
+    if port == 0 {
+        return Ok((host.to_owned(), None));
+    }
+    let (default_port, rest) = match host.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (443, rest),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (80, rest),
+        _ => {
+            return Err(invalid_port(
+                port,
+                "the host must use an http or https scheme",
+            ))
+        }
+    };
+    if port == default_port {
+        return Ok((host.to_owned(), None));
+    }
+    // The parser ignores trailing spaces and control characters, so drop them here too: the
+    // result is built from the host text and must not carry them.
+    let host = host.trim_end_matches(|c: char| c <= ' ');
+    let rest = rest.trim_end_matches(|c: char| c <= ' ');
+    // Checked before parsing: a password may contain `/`, `?` or `#`, which the
+    // parser would read as the end of the authority rather than as credentials.
+    if host.contains('@') {
+        return Err(invalid_port(
+            port,
+            "credentials (userinfo) cannot be combined with a port",
+        ));
+    }
+    // Checked on the raw text: the parser would normalise a path such as `/a/..` away, and it
+    // reads `\` as a path separator too. A trailing `/` is already stripped by normalise_host.
+    if rest.contains(['/', '?', '#', '\\']) {
+        return Err(invalid_port(
+            port,
+            "a port cannot be combined with a host that has a path, query or fragment",
+        ));
+    }
+    let url = reqwest::Url::parse(host).map_err(|_| {
+        invalid_port(
+            port,
+            "the host is not a valid host name or IP address (an IPv6 address needs brackets)",
+        )
+    })?;
+    match url.port() {
+        Some(0) => Err(invalid_port(
+            port,
+            "the port in the host must be 1 to 65535",
+        )),
+        Some(embedded) => Ok((host.to_owned(), (embedded != port).then_some(embedded))),
+        // The port is appended to the host as written; the parser's own output would also
+        // lowercase and normalise the host. An empty or default port the parser dropped
+        // (`h:`, `h:443`) is removed first.
+        None => {
+            let scheme = &host[..host.len() - rest.len()];
+            let authority = match rest.rfind(':') {
+                Some(i) if !rest[i..].contains(']') => &rest[..i],
+                _ => rest,
+            };
+            Ok((format!("{scheme}{authority}:{port}"), None))
+        }
+    }
+}
+
+/// Effective port of a host that [`host_with_port`] has accepted: its explicit
+/// port, or the scheme's default.
+fn effective_port(host: &str) -> u16 {
+    if let Some(port) = reqwest::Url::parse(host)
+        .ok()
+        .and_then(|url| url.port_or_known_default())
+    {
+        return port;
+    }
+    match host.split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => 80,
+        _ => 443,
+    }
+}
+
+/// The `InvalidArgument` error for a rejected port. The host is not repeated,
+/// so credentials or tokens in it never reach the message.
+fn invalid_port(port: u16, reason: &str) -> crate::kernel_error::Error {
+    crate::kernel_error::Error::invalid_argument()
+        .message(format!("cannot apply connection port {port}: {reason}"))
 }
 
 /// Normalise a workspace host: prepend `https://` if no scheme is
@@ -136,7 +322,7 @@ impl ConnectionConfig {
 /// and strip any trailing `/`. Other explicit schemes are preserved so
 /// later configuration validation can reject them rather than disguising
 /// them as part of an HTTPS host.
-fn normalise_host(host: String) -> String {
+pub(crate) fn normalise_host(host: String) -> String {
     let with_scheme = match host.split_once("://") {
         Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => {
             format!("http://{rest}")
@@ -2165,6 +2351,204 @@ mod tests {
         )
         .expect("parse");
         assert_eq!(c.host, "https://workspace.databricks.com");
+    }
+
+    // ─── Connection port folding ───────────────────────────────────
+
+    use crate::kernel_error::ErrorCode;
+
+    #[test]
+    fn host_with_port_accepts_and_folds() {
+        let cases: &[(&str, u16, &str)] = &[
+            // Port 0 and the scheme default change nothing and validate nothing.
+            ("https://h", 0, "https://h"),
+            ("https://user:pw@h/path?q", 443, "https://user:pw@h/path?q"),
+            ("http://h", 80, "http://h"),
+            // A custom port folds in; over http, 443 is not the default.
+            ("https://h", 8443, "https://h:8443"),
+            ("http://h", 443, "http://h:443"),
+            ("https://10.0.0.1", 8443, "https://10.0.0.1:8443"),
+            ("https://[2001:db8::1]", 8443, "https://[2001:db8::1]:8443"),
+            // The host is kept as written, case included.
+            (
+                "https://MyWS.Example.com",
+                8443,
+                "https://MyWS.Example.com:8443",
+            ),
+            // A non-default port in the host wins; an empty or default one counts as no port.
+            ("https://H:9000", 8443, "https://H:9000"),
+            ("https://h:443", 8443, "https://h:8443"),
+            ("https://h:", 8443, "https://h:8443"),
+            (
+                "https://[2001:db8::1]:443",
+                8443,
+                "https://[2001:db8::1]:8443",
+            ),
+            // Trailing whitespace, which the parser ignores, is not carried into the result.
+            ("https://h ", 8443, "https://h:8443"),
+            ("https://h:443\t\n", 8443, "https://h:8443"),
+            ("https://H:9000 ", 8443, "https://H:9000"),
+        ];
+        for &(host, port, want) in cases {
+            assert_eq!(
+                host_with_port(host, port).unwrap(),
+                want,
+                "host={host} port={port}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_with_port_rejects_bad_combinations() {
+        for host in [
+            "https://",
+            "https://h/path",
+            "https://h/private/..",
+            "https://h?x=1",
+            "https://h#frag",
+            "https://h\\path",
+            "https://user:pw@h",
+            "https://h:0",
+            "https://h:99999",
+            "https://::1",
+            "https://[::1",
+            "ftp://h",
+            "h",
+        ] {
+            let err = host_with_port(host, 8443).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "host={host}");
+        }
+    }
+
+    #[test]
+    fn host_with_port_errors_never_repeat_the_host() {
+        for host in [
+            "https://user:s3cret@h",
+            "https://user:s3cret?pw@h",
+            "https://h?access_token=s3cret",
+            "https://h#s3cret",
+            "h?token=s3cret&next=https://x",
+        ] {
+            let err = host_with_port(host, 8443).unwrap_err();
+            assert!(!err.message.contains("s3cret"), "leaked: {}", err.message);
+            assert!(
+                err.message
+                    .starts_with("cannot apply connection port 8443: "),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn port_from_value_accepts_unset_and_whole_numbers_in_range() {
+        assert_eq!(port_from_value(None).unwrap(), 0);
+        for (value, port) in [
+            (PortValue::Integer(65535), 65535),
+            (PortValue::Float(8443.0), 8443),
+        ] {
+            assert_eq!(port_from_value(Some(value)).unwrap(), port, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn port_from_value_rejects_out_of_range_fractions_and_other_types() {
+        for value in [
+            PortValue::Integer(-1),
+            PortValue::Integer(65536),
+            PortValue::Float(8443.5),
+            PortValue::Float(f64::NAN),
+            PortValue::Float(f64::INFINITY),
+            PortValue::Unsupported,
+        ] {
+            let err = port_from_value(Some(value)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{value:?}");
+            assert_eq!(err.message, "port must be an integer between 0 and 65535");
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run `f` under a thread-local WARN-level subscriber and return its
+    /// result with everything logged meanwhile.
+    fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let sink = CapturedLogs::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        (out, logged)
+    }
+
+    #[test]
+    fn host_with_port_warns_only_when_the_host_port_overrides_another() {
+        let (result, logged) = capture_warnings(|| host_with_port("https://h:9000", 8443));
+        assert_eq!(result.unwrap(), "https://h:9000");
+        assert_eq!(
+            logged.matches("connection port 8443 ignored").count(),
+            1,
+            "{logged}"
+        );
+        assert!(
+            logged.contains("9000") && !logged.contains("https://h"),
+            "{logged}"
+        );
+        // The same port, or the scheme default, is silent.
+        for port in [9000, 443] {
+            let (_, logged) = capture_warnings(|| host_with_port("https://h:9000", port));
+            assert!(logged.is_empty(), "port={port}: {logged}");
+        }
+    }
+
+    #[test]
+    fn with_port_records_the_port_the_connection_uses() {
+        let folded = ConnectionConfig::new("workspace.databricks.com", "abc")
+            .with_port(8443)
+            .unwrap();
+        assert_eq!(folded.host, "https://workspace.databricks.com:8443");
+        assert_eq!(folded.applied_port, Some(8443));
+        // A non-default port in the host wins.
+        let kept = ConnectionConfig::new("https://[2001:db8::1]:9000", "abc")
+            .with_port(8443)
+            .unwrap();
+        assert_eq!(kept.applied_port, Some(9000));
+        // A default port validates nothing; the host's own port is reported past userinfo.
+        let default = ConnectionConfig::new("https://u:pw@h:9000", "abc")
+            .with_port(443)
+            .unwrap();
+        assert_eq!(default.host, "https://u:pw@h:9000");
+        assert_eq!(default.applied_port, Some(9000));
+        // Port 0 keeps a port an earlier call applied.
+        let again = folded.with_port(0).unwrap();
+        assert_eq!(again.host, "https://workspace.databricks.com:8443");
+        assert_eq!(again.applied_port, Some(8443));
+    }
+
+    #[test]
+    fn with_port_applies_after_from_http_path() {
+        let c = ConnectionConfig::from_http_path("h", "/sql/1.0/warehouses/abc123?o=42")
+            .expect("parse")
+            .with_port(8443)
+            .expect("fold");
+        assert_eq!(c.host, "https://h:8443");
+        assert_eq!(c.warehouse_id, "abc123");
+        assert_eq!(c.org_id, Some("42".to_string()));
     }
 
     // ─── AuthConfig Debug redaction ────────────────────────────────

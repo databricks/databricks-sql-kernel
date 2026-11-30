@@ -70,15 +70,21 @@ async fn native_parameter_batch_counts_values_and_atomic_errors() {
     let mut statement = session.statement();
     let checks = AssertUnwindSafe(async {
         statement.spec().sql(format!(
-            "CREATE TABLE {table} (id BIGINT NOT NULL) USING DELTA"
+            "CREATE TABLE {table} (id BIGINT NOT NULL, value BIGINT) USING DELTA"
         ));
         statement.execute().await.unwrap().close().await.unwrap();
-        let insert = format!("INSERT INTO {table} VALUES (?)");
+        let insert = format!("INSERT INTO {table} VALUES (?, ?)");
         statement.spec().sql(&insert);
-        for id in [17, 29, 43] {
+        for (id, value) in [
+            (1, TypedValue::Int64(10)),
+            (2, TypedValue::Null),
+            (3, TypedValue::Int64(30)),
+        ] {
             statement
                 .spec()
                 .param(1, TypedValue::Int64(id))
+                .unwrap()
+                .param(2, value)
                 .unwrap()
                 .add_parameter_set();
         }
@@ -92,7 +98,13 @@ async fn native_parameter_batch_counts_values_and_atomic_errors() {
             TypedValue::Null,
             TypedValue::Int64(103),
         ] {
-            statement.spec().param(1, id).unwrap().add_parameter_set();
+            statement
+                .spec()
+                .param(1, id)
+                .unwrap()
+                .param(2, TypedValue::Int64(0))
+                .unwrap()
+                .add_parameter_set();
         }
         let error = statement
             .execute()
@@ -100,19 +112,33 @@ async fn native_parameter_batch_counts_values_and_atomic_errors() {
             .err()
             .expect("NOT NULL batch must fail");
         assert_eq!(error.code, ErrorCode::SqlError);
+        // A type mismatch between sets would also fail the batch, before the
+        // NOT NULL check runs.
+        let message = error.message.to_uppercase();
+        assert!(
+            error.sql_state.as_deref() == Some("23502")
+                || message.contains("NOT_NULL")
+                || message.contains("NOT NULL"),
+            "expected the NOT NULL violation: {} (SQLSTATE {:?})",
+            error.message,
+            error.sql_state
+        );
 
         statement
             .spec()
-            .sql(format!("SELECT id FROM {table} ORDER BY id"));
+            .sql(format!("SELECT id, value FROM {table} ORDER BY id"));
         let mut executed = statement.execute().await.unwrap();
         let stream = executed.result_stream_mut();
         let mut rows = Vec::new();
         while stream.next_batch().await.unwrap().is_some() {
             while let Some(row) = stream.next_row_in_batch() {
-                rows.push(row.get_i64(0).unwrap());
+                rows.push((row.get_i64(0).unwrap(), row.get_i64(1).unwrap()));
             }
         }
-        assert_eq!(rows, vec![Some(17), Some(29), Some(43)]);
+        assert_eq!(
+            rows,
+            vec![(Some(1), Some(10)), (Some(2), None), (Some(3), Some(30))]
+        );
         executed.close().await.unwrap();
     })
     .catch_unwind()

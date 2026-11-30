@@ -13,6 +13,10 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Added
 
+- `Session(..., port=None)`: an optional connection port. A value outside
+  `0..=65535` raises `ValueError`; a host the kernel can't combine with the port
+  raises `KernelError` (`InvalidArgument`).
+
 ### Changed
 
 ### Updated

@@ -456,7 +456,7 @@ impl AuthProvider for FederationProvider {
 /// Extracts the hostname from a URL-ish string, lowercased and without its
 /// port. Accepts values with or without a scheme and returns `None` if no host
 /// can be found.
-fn host_of(url: &str) -> Option<String> {
+pub(super) fn host_of(url: &str) -> Option<String> {
     let normalized;
     let url = if url.contains("://") {
         url

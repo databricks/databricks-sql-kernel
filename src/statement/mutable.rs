@@ -160,7 +160,7 @@ fn build_execute_params(
             &spec.positional_params,
             &spec.named_params,
             &spec.raw_params,
-            1,
+            ParameterScope::Statement,
         )?;
     } else {
         if !spec.positional_params.is_empty()
@@ -174,7 +174,12 @@ fn build_execute_params(
         exec_params.scalar.row_limit = None;
         for set in &spec.parameter_sets {
             exec_params.parameter_sets.push(StatementParameterSet {
-                parameters: build_parameters(&set.positional, &set.named, &set.raw, 0)?,
+                parameters: build_parameters(
+                    &set.positional,
+                    &set.named,
+                    &set.raw,
+                    ParameterScope::ParameterSet,
+                )?,
             });
         }
     }
@@ -190,11 +195,38 @@ fn build_execute_params(
     Ok((sql, exec_params))
 }
 
+/// Where [`build_parameters`] sends a binding.
+#[derive(Clone, Copy)]
+enum ParameterScope {
+    /// The statement's own parameters, with one-based ordinals.
+    Statement,
+    /// One native parameter set, with zero-based ordinals. A typed NULL is
+    /// sent as VOID: the server combines the sets into one inline table, and a
+    /// STRING NULL would conflict with the type the other sets bind for that
+    /// column.
+    ParameterSet,
+}
+
+impl ParameterScope {
+    fn ordinal_base(self) -> i32 {
+        match self {
+            Self::Statement => 1,
+            Self::ParameterSet => 0,
+        }
+    }
+
+    fn encode_null(self, parameter: &mut StatementParameter, value: &TypedValue) {
+        if matches!(self, Self::ParameterSet) && matches!(value, TypedValue::Null) {
+            parameter.param_type = "VOID".to_owned();
+        }
+    }
+}
+
 fn build_parameters(
     positional: &[TypedValue],
     named: &HashMap<String, TypedValue>,
     raw: &[StatementParameter],
-    ordinal_base: i32,
+    scope: ParameterScope,
 ) -> Result<Vec<StatementParameter>> {
     // The server rejects mixed positional and named markers with an opaque
     // BAD_REQUEST; reject every mixed binding style here.
@@ -214,15 +246,19 @@ fn build_parameters(
     let ordinal = |i: usize| {
         i32::try_from(i)
             .ok()
-            .and_then(|i| i.checked_add(ordinal_base))
+            .and_then(|i| i.checked_add(scope.ordinal_base()))
             .ok_or_else(|| Error::invalid_argument().message("parameter ordinal exceeds i32"))
     };
     let mut parameters = Vec::with_capacity(positional.len() + named.len() + raw.len());
     for (i, value) in positional.iter().enumerate() {
-        parameters.push(typed_value_to_sea_parameter(ordinal(i)?, value)?);
+        let mut parameter = typed_value_to_sea_parameter(ordinal(i)?, value)?;
+        scope.encode_null(&mut parameter, value);
+        parameters.push(parameter);
     }
     for (name, value) in named {
-        parameters.push(named_typed_value_to_sea_parameter(name.clone(), value)?);
+        let mut parameter = named_typed_value_to_sea_parameter(name.clone(), value)?;
+        scope.encode_null(&mut parameter, value);
+        parameters.push(parameter);
     }
     for (i, p) in raw.iter().enumerate() {
         let mut param = p.clone();
@@ -1367,5 +1403,40 @@ mod tests {
             .unwrap_err()
             .message
             .contains("native parameter sets"));
+    }
+
+    #[test]
+    fn native_batch_sends_typed_null_as_void() {
+        let mut spec = StatementSpec::new();
+        spec.sql("INSERT INTO t VALUES (?, ?)");
+        spec.param(1, TypedValue::Int32(1))
+            .unwrap()
+            .param(2, TypedValue::Int64(10))
+            .unwrap()
+            .add_parameter_set();
+        spec.param(1, TypedValue::Int32(2))
+            .unwrap()
+            .param(2, TypedValue::Null)
+            .unwrap()
+            .add_parameter_set();
+        let (_, params) = build_execute_params(&spec, None).unwrap();
+        let null = &params.parameter_sets[1].parameters[1];
+        assert_eq!(
+            (null.param_type.as_str(), null.value.as_deref()),
+            ("VOID", None)
+        );
+
+        spec.sql("INSERT INTO t VALUES (:id)");
+        spec.param_named("id", TypedValue::Null)
+            .unwrap()
+            .add_parameter_set();
+        let (_, params) = build_execute_params(&spec, None).unwrap();
+        assert_eq!(params.parameter_sets[0].parameters[0].param_type, "VOID");
+
+        // Ordinary statements keep the STRING NULL.
+        spec.sql("SELECT ?");
+        spec.param(1, TypedValue::Null).unwrap();
+        let (_, params) = build_execute_params(&spec, None).unwrap();
+        assert_eq!(params.scalar.parameters[0].param_type, "STRING");
     }
 }
