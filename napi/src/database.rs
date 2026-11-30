@@ -159,8 +159,9 @@ pub struct ConnectionOptions {
     /// `https`, 80 for `http`) changes nothing. Any other port is folded
     /// into the host by the kernel, so the connection goes to `host:port`.
     /// The host must not carry credentials, a path, a query or a fragment,
-    /// and a port already in the host wins over this one. A value that is
-    /// not an integer in `0..=65535` is an `InvalidArgument` error.
+    /// an IPv6 address needs brackets, and a non-default port already in the
+    /// host wins over this one. A value that is not an integer in
+    /// `0..=65535` is an `InvalidArgument` error.
     pub port: Option<f64>,
     /// Authentication mode. Omitted ⇒ [`AuthMode::Pat`] (back-compat:
     /// existing PAT callers pass only `token`).
@@ -1420,16 +1421,6 @@ mod tests {
         let c = build_connection(&o).unwrap();
         assert_eq!(c.host, "https://adb-1.azuredatabricks.net:8443");
         assert_eq!(c.warehouse_id, "abc");
-    }
-
-    #[test]
-    fn build_connection_rejects_credentials_with_a_port_without_leaking_them() {
-        let mut o = base();
-        o.host_name = "https://u:s3cret@adb-1.azuredatabricks.net".to_owned();
-        o.port = Some(8443.0);
-        let err = build_connection(&o).unwrap_err();
-        assert_eq!(err.status, napi::Status::InvalidArg);
-        assert!(!err.reason.contains("s3cret"), "leaked: {}", err.reason);
     }
 
     #[test]

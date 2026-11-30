@@ -381,28 +381,32 @@ pub unsafe extern "C" fn kernel_session_config_set_http_path(
 /// [`kernel_session_open`]. The rules are those of
 /// `ConnectionConfig::with_port`:
 ///
+/// - `port` is a signed 64-bit integer so a caller can pass its own integer
+///   type as is; the kernel rejects a value outside `0..=65535` with
+///   `InvalidArgument` (`config::port_from_value`).
 /// - `0` means unset (the default). The scheme default (`443` for `https`,
 ///   `80` for `http`) is accepted and changes nothing.
 /// - Any other port is written into the host, so the kernel connects to it.
-///   The host must have no userinfo, no path, query or fragment, and no
-///   other port. If it already carries a port, that port wins, and the
-///   kernel logs a warning when the two differ.
+///   The host must have no credentials and no path, query or fragment. If it
+///   already carries a non-default port, that port wins, and the kernel logs
+///   a warning when the two differ.
 ///
 /// Validation is eager. The port is checked against the host set so far, and
 /// each later [`kernel_session_config_set_warehouse`] or
 /// [`kernel_session_config_set_http_path`] call checks it against its own
-/// host. A bad combination returns `InvalidArgument` at that call, and the
-/// config is left unchanged. The `port` may be set before or after the host.
-/// Last call wins, and setting `0` clears a port.
+/// host. A bad value or combination returns `InvalidArgument` at that call,
+/// and the config is left unchanged. The `port` may be set before or after
+/// the host. Last call wins, and setting `0` clears a port.
 ///
 /// # Safety
 /// `config` must be a live config handle.
 #[no_mangle]
 pub unsafe extern "C" fn kernel_session_config_set_port(
     config: *mut KernelSessionConfig,
-    port: u16,
+    port: i64,
 ) -> KernelStatusCode {
     set_on_config(config, |c| {
+        let port = crate::config::port_from_value(Some(crate::config::PortValue::Integer(port)))?;
         if let Some(spec) = &c.connection {
             check_port_fits_host(spec_host(spec), port)?;
         }
@@ -2236,7 +2240,7 @@ mod tests {
             let error = out.assume_init();
             let message = std::ffi::CStr::from_ptr(error.message).to_str().unwrap();
             assert!(!message.contains("s3cret"), "password leaked: {message}");
-            assert!(message.contains("<redacted>@"), "not redacted: {message}");
+            assert!(message.contains("credentials"), "{message}");
 
             // Port set, then a host with a path: rejected at set_http_path.
             let path_host = CString::new("https://h/path").unwrap();

@@ -46,25 +46,31 @@ no longer build the port into the host string themselves.
 | The scheme default (`443` for `https`, `80` for `http`) | Unchanged, with no validation. |
 | Any other port | Folded into the host. |
 
-A non-default port is rejected with `InvalidArgument` when:
+The host is parsed with the same URL parser the transport uses. A non-default
+port is rejected with `InvalidArgument` when:
 
-- the host has userinfo (`user:pw@host`); error text shows `<redacted>@host`;
-- the host is empty, or has a path, query or fragment;
-- the host already has an embedded port that is not `1` to `65535`.
+- the host has credentials (`user:pw@host`);
+- the host has a path, query or fragment;
+- the parser rejects the host: an empty host, a bad embedded port, or an IPv6
+  address without brackets (write `[2001:db8::1]`, not `2001:db8::1`).
 
-A port already embedded in the host (`host:N` or `[v6]:N`) is kept and wins
-over the requested port. The kernel logs a `WARN` when a non-default requested
-port differs from it; a requested port equal to the scheme default is treated
-as unset, so it never warns. A bare
-IPv6 literal is bracketed, so `2001:db8::1` becomes `[2001:db8::1]:port`. Only
-`http` and `https` hosts are accepted. The applied port is reported as
-`host_info.port` in connection telemetry.
+Error text never repeats the host, so credentials or tokens in it stay out of
+errors and logs.
+
+A non-default port already in the host (`host:N` or `[v6]:N`) is kept and
+wins over the requested port, and the kernel logs a `WARN` when they differ. A
+default port written in the host (`host:443`) counts as no port, so the
+requested port is used. A requested port equal to the scheme default is
+treated as unset, so it never warns. Only `http` and `https` hosts are
+accepted. The applied port is reported as `host_info.port` in connection
+telemetry.
 
 The C ABI validates eagerly. A bad host/port combination returns
 `InvalidArgument` from whichever of `kernel_session_config_set_port`,
 `kernel_session_config_set_warehouse` or `kernel_session_config_set_http_path`
-is called second, and the config is unchanged. The bindings validate the port
-value at construction or open, before any network I/O.
+is called second, and the config is unchanged. The port number itself is
+checked once, in the kernel (`config::port_from_value`), for every binding,
+before any network I/O.
 
 ## `AuthConfig` — authentication (required)
 

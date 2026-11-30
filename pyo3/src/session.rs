@@ -316,9 +316,9 @@ impl Session {
     /// `None`). A non-default port is folded into the host by the kernel,
     /// so the connection goes to `host:port`. Port `0` and the scheme
     /// default (443 for `https`, 80 for `http`) change nothing. The host
-    /// must not carry credentials, a path, a query, or a fragment. A port
-    /// already in `host` wins over `port`, and the kernel logs a warning
-    /// when they differ. A bad host/port combination raises `KernelError`
+    /// must not carry credentials, a path, a query, or a fragment, and an
+    /// IPv6 address needs brackets. A non-default port already in `host`
+    /// wins over `port`, and the kernel logs a warning when they differ. A bad host/port combination raises `KernelError`
     /// (`InvalidArgument`). A value outside `0..=65535`, or a non-int, raises
     /// `ValueError`.
     ///
@@ -807,27 +807,6 @@ mod send_sync_tests {
     fn runtime_arc_is_send_sync() {
         assert_send_sync::<Arc<KernelRuntime>>();
         assert_send_sync::<SessionInner>();
-    }
-
-    #[test]
-    fn connection_config_folds_port_and_keeps_credentials_out_of_errors() {
-        let folded = connection_config(
-            "workspace.databricks.com".into(),
-            "/sql/1.0/warehouses/abc",
-            8443,
-        )
-        .expect("fold");
-        assert_eq!(folded.host, "https://workspace.databricks.com:8443");
-
-        // Port 0 is the unset case: the host is exactly what the caller passed.
-        let unset =
-            connection_config("https://h".into(), "/sql/1.0/warehouses/abc", 0).expect("unset");
-        assert_eq!(unset.host, "https://h");
-
-        match connection_config("https://u:s3cret@h".into(), "/sql/1.0/warehouses/abc", 8443) {
-            Ok(_) => panic!("credentials with a port must be rejected"),
-            Err(err) => assert!(!err.message.contains("s3cret"), "{}", err.message),
-        }
     }
 
     #[test]

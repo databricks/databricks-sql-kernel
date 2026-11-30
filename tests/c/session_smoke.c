@@ -184,6 +184,10 @@ static void test_port_setter(void) {
 
   rc = kernel_session_config_set_port(NULL, 8443);
   CHECK(rc == KernelStatusCode_InvalidArgument, "set_port(NULL cfg) → InvalidArgument");
+  rc = kernel_session_config_set_port(config, 70000);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_port(70000) → InvalidArgument");
+  rc = kernel_session_config_set_port(config, -1);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_port(-1) → InvalidArgument");
 
   kernel_session_config_free(config);
 }
