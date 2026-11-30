@@ -356,6 +356,10 @@ impl ExecutedStatementHandle for ExecutedStatement {
         // `ExecutedStatementHandle` trait bound.
         async {
             self.valid.check()?;
+            // A closed statement has nothing left to cancel on the server.
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(());
+            }
             self.session
                 .transport()
                 .cancel_statement(&self.statement_id)

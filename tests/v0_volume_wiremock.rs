@@ -509,6 +509,42 @@ async fn async_cancel_stops_a_transfer_after_the_parent_statement_is_dropped() {
 }
 
 #[tokio::test]
+async fn cancel_on_a_closed_volume_result_sends_no_request() {
+    let server = MockServer::start().await;
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("download");
+    let session = session(
+        &server,
+        response(&server, true, destination.to_str().unwrap()),
+    )
+    .await;
+    let mut statement = session.statement();
+    statement.spec().sql("operation");
+    let mut executed = statement.execute().await.unwrap();
+    executed.cancel().await.unwrap();
+    assert_eq!(
+        executed
+            .result_stream_mut()
+            .complete_volume_operation(
+                &VolumeOptions::new(vec![directory.path().to_owned()], false),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Cancelled
+    );
+    assert!(!server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|request| request.url.path().ends_with("/cancel")));
+    executed.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn cancellation_and_session_close_interrupt_instruction_or_storage_after_sql_closed() {
     for (instruction_page, close_session) in
         [(false, false), (false, true), (true, false), (true, true)]
