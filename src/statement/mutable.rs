@@ -681,15 +681,17 @@ impl Statement {
                     result_stream.attach_telemetry(telemetry_for_body.clone());
                     let mut status = result.status;
                     let parameter_set_count = exec_params.parameter_sets.len();
+                    // Optional count reads must not turn a successful write into an execute error.
                     if parameter_set_count != 0 {
-                        status.num_modified_rows =
-                            crate::statement::dml_count::read_batch_affected_rows(
-                                &mut result_stream,
-                                parameter_set_count,
-                            )
-                            .await?;
+                        if let Ok(count) = crate::statement::dml_count::read_batch_affected_rows(
+                            &mut result_stream,
+                            parameter_set_count,
+                        )
+                        .await
+                        {
+                            status.num_modified_rows = count;
+                        }
                     } else if status.num_modified_rows.is_none() {
-                        // Optional count reads must not turn a successful write into an execute error.
                         if let Ok(count) =
                             crate::statement::dml_count::read_dml_affected_rows(&mut result_stream)
                                 .await
