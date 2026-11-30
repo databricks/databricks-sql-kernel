@@ -729,6 +729,10 @@ impl ResultStream {
         result
     }
 
+    pub(crate) fn volume_state(&self) -> Option<Arc<crate::volume::VolumeState>> {
+        self.volume.clone()
+    }
+
     pub(crate) fn cancel_volume(&self) {
         if let Some(state) = &self.volume {
             state.cancel();
