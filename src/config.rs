@@ -278,14 +278,16 @@ pub(crate) fn fold_host_port(
         )),
         Some(embedded) => Ok((host.to_owned(), (embedded != port).then_some(embedded))),
         // The port is appended to the host as written; the parser's own output would also
-        // lowercase and normalise the host. An empty or default port the parser dropped
-        // (`h:`, `h:443`) is removed first.
+        // lowercase and normalise the host. Trailing spaces and control characters, which the
+        // parser ignores, are trimmed first, then an empty or default port it dropped (`h:`,
+        // `h:443`).
         None => {
+            let scheme = &host[..host.len() - rest.len()];
+            let rest = rest.trim_end_matches(|c: char| c <= ' ');
             let authority = match rest.rfind(':') {
                 Some(i) if !rest[i..].contains(']') => &rest[..i],
                 _ => rest,
             };
-            let scheme = &host[..host.len() - rest.len()];
             Ok((format!("{scheme}{authority}:{port}"), None))
         }
     }
@@ -2331,6 +2333,9 @@ mod tests {
                 8443,
                 "https://[2001:db8::1]:8443",
             ),
+            // Trailing whitespace, which the parser ignores, is not carried into the result.
+            ("https://h ", 8443, "https://h:8443"),
+            ("https://h:443\t\n", 8443, "https://h:8443"),
         ];
         for &(host, port, want) in cases {
             assert_eq!(
