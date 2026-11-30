@@ -152,7 +152,10 @@ impl ConnectionConfig {
     /// Error text never includes credentials.
     pub fn with_port(mut self, port: u16) -> crate::kernel_error::Result<Self> {
         let host = host_with_port(&self.host, port)?;
-        self.applied_port = (port != 0).then(|| effective_port(&host));
+        // Port 0 changes nothing, so it keeps a port an earlier call already applied to the host.
+        if port != 0 {
+            self.applied_port = Some(effective_port(&host));
+        }
         self.host = host;
         Ok(self)
     }
@@ -312,14 +315,24 @@ fn effective_port(host: &str) -> u16 {
     })
 }
 
-/// Redact credentials for error and log text: everything up to the last
-/// `@` becomes `<redacted>`, so `user:p/w@h` shows as `<redacted>@h`.
-/// Splitting at the last `@` (not parsing an authority) is deliberate,
-/// because a password may contain `/`, `?` or `#`.
+/// Redact a host for error and log text, showing only its scheme and
+/// authority. Everything up to the last `@` becomes `<redacted>`, so
+/// `user:p/w@h` shows as `<redacted>@h`; splitting at the last `@` (not
+/// parsing an authority) is deliberate, because a password may contain `/`,
+/// `?` or `#`. A path, query or fragment can carry a token too
+/// (`h?access_token=...`), so everything from the first `/`, `?`, `#` or `\`
+/// after the authority also becomes `<redacted>`.
 fn redact_host(host: &str) -> String {
-    match host.rfind('@') {
-        Some(at) => format!("<redacted>{}", &host[at..]),
-        None => host.to_owned(),
+    let (head, tail) = match host.rfind('@') {
+        Some(at) => ("<redacted>@".to_owned(), &host[at + 1..]),
+        None => match host.split_once("://") {
+            Some((scheme, rest)) => (format!("{scheme}://"), rest),
+            None => (String::new(), host),
+        },
+    };
+    match tail.find(['/', '?', '#', '\\']) {
+        Some(end) => format!("{head}{}<redacted>", &tail[..end]),
+        None => format!("{head}{tail}"),
     }
 }
 
@@ -2435,6 +2448,44 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn host_with_port_error_text_never_has_a_path_query_or_fragment() {
+        for host in [
+            "https://h?access_token=s3cret",
+            "https://h/sql/x?token=s3cret",
+            "https://h#s3cret",
+            "https://h\\s3cret",
+            "https://u@h/p?s3cret",
+        ] {
+            let err = host_with_port(host, 8443).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "host={host}");
+            assert!(!err.message.contains("s3cret"), "leaked: {}", err.message);
+            assert!(err.message.contains("h<redacted>"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn redact_host_keeps_only_scheme_and_authority() {
+        assert_eq!(redact_host("https://h:8443"), "https://h:8443");
+        assert_eq!(redact_host("https://h/x?t=1"), "https://h<redacted>");
+        assert_eq!(
+            redact_host("https://u:p/w@h:1/x"),
+            "<redacted>@h:1<redacted>"
+        );
+        assert_eq!(redact_host("h?t=1"), "h<redacted>");
+    }
+
+    #[test]
+    fn with_port_zero_keeps_an_applied_port() {
+        let c = ConnectionConfig::new("https://h", "abc")
+            .with_port(8443)
+            .expect("applied")
+            .with_port(0)
+            .expect("noop");
+        assert_eq!(c.host, "https://h:8443");
+        assert_eq!(c.applied_port, Some(8443));
     }
 
     #[derive(Clone, Default)]
