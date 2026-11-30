@@ -79,6 +79,8 @@ Set `adbc.databricks.statement.staging_allowed_local_paths` to a JSON array of
 local directories to run the file transfer for Volume `PUT`, `GET` and `REMOVE`
 before results are returned. The result rows stay readable. Without the option
 no file moves and the result is only the server's instruction row.
+`execute_update` returns no rows, so without the option it fails with
+`InvalidState` for a Volume statement.
 The option remains enabled for the statement until set to JSON `null`; an empty
 array still permits REMOVE while denying file PUT and GET. Local `..` components collapse
 before symlink resolution. REMOVE of a missing object succeeds. Input-stream PUT is unsupported.

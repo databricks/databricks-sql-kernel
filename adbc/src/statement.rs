@@ -897,6 +897,7 @@ impl adbc_core::Statement for Statement {
         let Some(binding) = self.binding.take() else {
             if !self.enable_direct_results {
                 let (executed, stream) = self.execute_async_inner()?;
+                require_staging_option(stream.is_volume_operation(), self.volume_options.as_ref())?;
                 let count = executed.num_modified_rows();
                 drop(stream);
                 self.runtime
@@ -905,6 +906,10 @@ impl adbc_core::Statement for Statement {
                 return Ok(count);
             }
             let executed = self.execute_inner()?;
+            require_staging_option(
+                executed.result_stream().is_volume_operation(),
+                self.volume_options.as_ref(),
+            )?;
             let count = executed.num_modified_rows();
             self.runtime
                 .block_on_safe(executed.close())
@@ -935,7 +940,14 @@ impl adbc_core::Statement for Statement {
                 self.parameter_style,
                 self.client_timeout,
                 self.volume_options.as_ref(),
-            ) {
+            )
+            .and_then(|executed| {
+                require_staging_option(
+                    executed.result_stream().is_volume_operation(),
+                    self.volume_options.as_ref(),
+                )?;
+                Ok(executed)
+            }) {
                 Ok(executed) => executed,
                 Err(mut error) => {
                     row_index += 1;
@@ -1220,6 +1232,20 @@ pub(crate) fn execute_bound_row(
     drop(inner);
     complete_volume(runtime, executed.result_stream_mut(), volume_options)?;
     Ok(executed)
+}
+
+/// `execute_update` returns no rows, so an uncompleted Volume statement would read as success.
+fn require_staging_option(marked: bool, options: Option<&kernel::VolumeOptions>) -> Result<()> {
+    if marked && options.is_none() {
+        return Err(adbc_error(
+            format!(
+                "execute_update on a Volume PUT, GET or REMOVE requires the \
+                 {STAGING_ALLOWED_PATHS_OPTION} option; [] is enough for REMOVE"
+            ),
+            Status::InvalidState,
+        ));
+    }
+    Ok(())
 }
 
 fn complete_volume(
@@ -1704,6 +1730,33 @@ mod tests {
                     .count(),
                 transfers,
                 "{mode}"
+            );
+        }
+        for path in ["direct", "async", "bound"] {
+            let mut statement = Statement::new(
+                session.statement(),
+                session.metadata(),
+                Arc::clone(&runtime),
+                Arc::new(CancellationRegistry::default()),
+                false,
+            );
+            statement.set_sql_query("operation ?, ?").unwrap();
+            if path == "async" {
+                statement
+                    .set_option(
+                        OptionStatement::Other(ENABLE_DIRECT_RESULTS_OPTION.into()),
+                        "false".into(),
+                    )
+                    .unwrap();
+            }
+            if path == "bound" {
+                statement.bind(batch(2)).unwrap();
+            }
+            let error = statement.execute_update().unwrap_err();
+            assert_eq!(error.status, Status::InvalidState, "{path}");
+            assert!(
+                error.message.contains(STAGING_ALLOWED_PATHS_OPTION),
+                "{path}"
             );
         }
         assert_eq!(transfers, 7);
