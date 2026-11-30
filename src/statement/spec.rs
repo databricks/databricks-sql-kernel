@@ -277,6 +277,8 @@ impl StatementSpec {
     /// the scalar bindings. Execute sends all sets in one request. The caller
     /// selects eligible SQL; the server validates completeness and consistency.
     /// Scalar bindings left after the last snapshot are rejected at execution.
+    /// A [`TypedValue::Null`] in a set is sent as VOID, so it takes the type the
+    /// other sets bind for that column.
     ///
     /// Errors reading the batch's affected-row count are non-retryable because
     /// the rows may already be committed.
