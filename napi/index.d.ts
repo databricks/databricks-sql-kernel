@@ -603,15 +603,10 @@ export interface ConnectionOptions {
    */
   proxy?: ProxyInput
   /**
-   * Per-connection socket read timeout, in milliseconds. Caps how
-   * long a single HTTP round-trip may block waiting on the server
-   * before the request errors out. Maps onto the kernel
-   * [`HttpConfig::request_timeout`] (the internal reqwest
-   * `Client::timeout`).
-   *
-   * Omitted ⇒ kernel default (120 000 ms / 120 s). Napi-rs
-   * serialises `u32` as JS `number`; the largest representable value
-   * (~49.7 days) far exceeds any sensible socket timeout.
+   * Timeout for SQL HTTP requests, in milliseconds. A positive value also
+   * sets the idle limit for Volume file transfers. Omitted keeps the SQL
+   * default of 120 seconds and the Volume idle default of 15 minutes.
+   * Zero disables the Volume idle limit and keeps the SQL request default.
    */
   socketTimeoutMs?: number
 }
@@ -854,9 +849,8 @@ export declare class AsyncStatement {
    * re-attempting the wire call. The kernel's own `Drop`
    * fire-and-forget retry runs once in the background.
    *
-   * Also invalidates the handles `awaitResult()` returned: their
-   * `fetchNextBatch()` then rejects with `InvalidStatementHandle`,
-   * unless a fetch was in progress when `close()` ran.
+   * Also invalidates the handles `awaitResult()` returned. An operation
+   * already in flight may finish before its handle is cleared.
    */
   close(): Promise<void>
 }
@@ -878,6 +872,14 @@ export declare class AsyncStatement {
  * post-close contract.
  */
 export declare class AsyncResultHandle {
+  get isVolumeOperation(): boolean
+  /**
+   * Runs the file transfer for a Volume PUT, GET or REMOVE result. Call before
+   * fetching; the rows stay readable afterwards.
+   * Keep the parent `AsyncStatement` alive until the transfer finishes; closing or
+   * collecting it stops the transfer.
+   */
+  completeVolumeOperation(allowedPaths: Array<string>, removeNotFoundIsSuccess: boolean): Promise<VolumeCompletion>
   /**
    * Server-issued statement id. Cached at construction; readable
    * for log correlation. Matches the parent `AsyncStatement`'s
@@ -960,7 +962,8 @@ export declare class CancellableExecution {
    * behind it. No-op (returns `Ok`) if `result()` already finished
    * successfully, or if no statement id has been observed yet (query still
    * in its initial submit round-trip), and idempotent against a server
-   * already in a terminal state.
+   * already in a terminal state. It still stops a Volume transfer in progress
+   * after `result()` has finished.
    */
   cancel(): Promise<void>
 }
@@ -1172,6 +1175,12 @@ export declare class Connection {
  * disposed statement can still read them.
  */
 export declare class Statement {
+  get isVolumeOperation(): boolean
+  /**
+   * Runs the file transfer for a Volume PUT, GET or REMOVE result. Call before
+   * fetching; the rows stay readable afterwards.
+   */
+  completeVolumeOperation(allowedPaths: Array<string>, removeNotFoundIsSuccess: boolean): Promise<VolumeCompletion>
   /**
    * Server-issued statement id. Cached at construction; readable
    * even after `close()` so JS-side log lines can correlate against
@@ -1293,4 +1302,10 @@ export declare class Statement {
    * resource to release).
    */
   close(): Promise<void>
+}
+
+export const enum VolumeCompletion {
+  NotVolume = 'not_volume',
+  NeedsInputStream = 'needs_input_stream',
+  Completed = 'completed'
 }
