@@ -222,10 +222,16 @@ fn worse(a: Status, b: Status) -> Status {
 /// the certificates above one, so the elements below the first anchor are read on their own. The
 /// chain-level bits are dropped then, because they combine the anchor and the certificates above
 /// it. Without a custom CA on the chain, the chain-level and element bits are read as before.
+///
+/// The leaf is never an anchor, even when it is in the custom-CA bundle: webpki matches anchors
+/// only as issuers, so the search starts above the leaf. A self-signed leaf is a one-element chain,
+/// which the caller's EXCLUDE_ROOT handling already covers.
 fn status_from_chain(chain_bits: u32, elements: &[(&[u8], u32)], custom_cas: &[&[u8]]) -> Status {
     match elements
         .iter()
+        .skip(1)
         .position(|(der, _)| custom_cas.contains(der))
+        .map(|i| i + 1)
     {
         Some(anchor) => {
             let bits: Vec<u32> = elements[..anchor].iter().map(|(_, bits)| *bits).collect();

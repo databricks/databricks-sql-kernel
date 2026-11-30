@@ -631,13 +631,25 @@ fn status_from_chain_stops_at_a_custom_anchor() {
     );
     assert_eq!(status_from_chain(0, &[], &cas), Status::Good);
 
-    // A leaf that is itself the custom CA is an anchor, so nothing below it is checked.
+    // A leaf that is also in the custom-CA bundle is not an anchor: webpki anchors at its issuer,
+    // so a revoked leaf stays revoked.
+    assert_eq!(
+        status_from_chain(0, &[(anchor, CERT_TRUST_IS_REVOKED), (issuer, 0)], &cas),
+        Status::Revoked
+    );
+    // A full-chain export (leaf, intermediate, root) used as the trusted PEM: the anchor is the
+    // intermediate, and the revoked leaf below it is still checked.
+    let full_chain: [&[u8]; 3] = [leaf, other, anchor];
     assert_eq!(
         status_from_chain(
-            CERT_TRUST_IS_REVOKED,
-            &[(anchor, CERT_TRUST_IS_REVOKED), (issuer, 0)],
-            &cas
+            0,
+            &[(leaf, CERT_TRUST_IS_REVOKED), (other, 0), (anchor, 0)],
+            &full_chain
         ),
+        Status::Revoked
+    );
+    assert_eq!(
+        status_from_chain(0, &[(leaf, 0), (other, 0), (anchor, 0)], &full_chain),
         Status::Good
     );
 }
