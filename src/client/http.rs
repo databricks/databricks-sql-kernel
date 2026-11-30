@@ -401,7 +401,10 @@ impl StorageClient {
                 DatabricksHttpClient::build_reqwest_client(
                     &self.config,
                     reqwest::redirect::Policy::custom(|attempt| {
-                        if attempt.url().scheme() == "http"
+                        if attempt.status() == reqwest::StatusCode::SEE_OTHER {
+                            // A 303 turns PUT and DELETE into GET, and the policy cannot see the method.
+                            attempt.stop()
+                        } else if attempt.url().scheme() == "http"
                             && attempt
                                 .previous()
                                 .last()

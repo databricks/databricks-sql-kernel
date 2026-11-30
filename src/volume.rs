@@ -2086,6 +2086,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn see_other_redirect_is_not_followed() {
+        for operation in ["PUT", "REMOVE", "GET"] {
+            let server = MockServer::start().await;
+            Mock::given(path("/original"))
+                .respond_with(ResponseTemplate::new(303).insert_header("location", "/target"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path("/target"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let directory = tempfile::tempdir().unwrap();
+            let local = directory.path().join("file");
+            if operation == "PUT" {
+                std::fs::write(&local, b"payload").unwrap();
+            }
+            let batch = instruction(operation, &format!("{}/original", server.uri()), &local);
+            let error = transfer_state(0)
+                .complete(async { Ok(batch) }, &options(directory.path()), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.error_code.as_deref(),
+                Some("VOLUME_STORAGE_HTTP_ERROR"),
+                "{operation}"
+            );
+            assert_eq!(error.http_status, Some(303), "{operation}");
+        }
+    }
+
+    #[tokio::test]
     async fn get_decodes_gzip_content_encoding() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
