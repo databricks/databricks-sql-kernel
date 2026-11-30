@@ -2181,7 +2181,7 @@ async fn foreign_keys_reshaped_to_jdbc_columns() {
 #[tokio::test]
 async fn foreign_keys_preserves_rules_for_show_and_native_responses() {
     for native in [false, true] {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         mount_create_session(&server).await;
         mount_delete_session(&server).await;
 
