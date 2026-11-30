@@ -20,8 +20,13 @@ changes go in their respective binding's NEXT_CHANGELOG.
   `kernel_session_config_set_port` connect to `host:port`, so bindings no longer
   build it into the host. A non-default port is rejected with `InvalidArgument`
   if the host has credentials, a path, query or fragment.
+- `ProxyConfig.url`, the Rust ADBC driver's `adbc.databricks.proxy.url`,
+  `HTTPS_PROXY` and `ALL_PROXY` accept SOCKS4 and SOCKS5 proxy URLs.
 
 ### Changed
+
+- Proxy credentials are redacted from proxy URLs in errors, logs and `Debug`
+  output.
 
 ### Updated
 

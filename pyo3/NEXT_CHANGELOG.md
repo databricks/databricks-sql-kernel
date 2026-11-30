@@ -21,6 +21,8 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Updated
 
+- Bundle the kernel's SOCKS proxy support.
+
 ### Fixed
 
 - Session runtime threads now block SIGPIPE. A TLS write after a peer reset no longer kills a Python process that restored the default action (`signal.signal(signal.SIGPIPE, signal.SIG_DFL)`); the write fails with `EPIPE` instead.
