@@ -313,7 +313,7 @@ impl VolumeState {
             changed,
         )
         .await?;
-        if matches!(response.status().as_u16(), 307 | 308) {
+        if matches!(response.status().as_u16(), 301 | 302 | 307 | 308) {
             let bytes = match (input, source) {
                 (Some(bytes), _) => Some(bytes.clone()),
                 (None, Some((file, length))) => {
@@ -1995,7 +1995,13 @@ mod tests {
 
     #[tokio::test]
     async fn redirected_put_replays_full_bytes() {
-        for (stream, status) in [(true, 307), (false, 307), (false, 308)] {
+        for (stream, status) in [
+            (true, 307),
+            (false, 301),
+            (false, 302),
+            (false, 307),
+            (false, 308),
+        ] {
             let server = MockServer::start().await;
             let payload = vec![b'x'; 512 * 1024 + 1];
             let directory = tempfile::tempdir().unwrap();

@@ -658,7 +658,7 @@ impl ResultStream {
     /// so a failed download leaves an existing file unchanged.
     /// A failure during that copy can leave the destination partly written.
     /// A PUT source must be a regular file that reports its size.
-    /// A file PUT that storage redirects with 307 or 308 is resent from memory,
+    /// A file PUT that storage redirects with 301, 302, 307 or 308 is resent from memory,
     /// so that upload needs memory equal to the file size.
     /// Cancelling does not undo work already done: a PUT or REMOVE may already
     /// have reached storage, and a copy that has started runs to the end.
