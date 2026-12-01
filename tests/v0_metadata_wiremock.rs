@@ -55,7 +55,8 @@ mod c_abi_operation {
         kernel_metadata_operation_close, kernel_metadata_operation_get_result_stream,
         kernel_metadata_operation_status, kernel_metadata_operation_t,
         kernel_metadata_submit_current_catalog, kernel_metadata_submit_list_catalogs,
-        kernel_metadata_submit_list_schemas, kernel_metadata_submit_primary_keys,
+        kernel_metadata_submit_list_schemas, kernel_metadata_submit_list_tables,
+        kernel_metadata_submit_primary_keys,
     };
     use databricks_sql_kernel::c_abi::result::{
         kernel_result_stream_close, kernel_result_stream_next_batch, kernel_result_stream_t,
@@ -524,6 +525,63 @@ mod c_abi_operation {
     }
 
     #[test]
+    fn submit_list_tables_applies_the_table_types_filter() {
+        let raw = string_batch(vec![
+            ("namespace", vec![Some("d"), Some("d")]),
+            ("tableName", vec![Some("t1"), Some("v1")]),
+            ("catalogName", vec![Some("main"), Some("main")]),
+            ("tableType", vec![Some("TABLE"), Some("VIEW")]),
+        ]);
+        let (_rt, server) = server(
+            "SHOW TABLES IN ALL CATALOGS",
+            ResponseTemplate::new(200).set_body_string(closed_inline_response_body(&raw)),
+        );
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_tables(
+                    session,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    c"VIEW".as_ptr(),
+                    &mut op,
+                ),
+                Code::Success
+            );
+            assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
+            let mut stream = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::Success
+            );
+            let batch = next_batch(stream);
+            assert_eq!(batch.num_rows(), 1);
+            for (column, expected) in [
+                ("TABLE_CAT", "main"),
+                ("TABLE_SCHEM", "d"),
+                ("TABLE_NAME", "v1"),
+                ("TABLE_TYPE", "VIEW"),
+            ] {
+                let values = batch.column_by_name(column).unwrap().as_string::<i32>();
+                assert!(!values.is_null(0));
+                assert_eq!(values.value(0), expected);
+            }
+            let mut array = FFI_ArrowArray::empty();
+            let mut schema = FFI_ArrowSchema::empty();
+            assert_eq!(
+                kernel_result_stream_next_batch(stream, &mut array, &mut schema),
+                Code::Success
+            );
+            assert!(array.is_released());
+            assert_eq!(kernel_result_stream_close(stream), Code::Success);
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
     fn terminal_failure_republishes_the_server_error_on_each_polling_thread() {
         let (_rt, server) = server(
             "SHOW CATALOGS",
@@ -537,17 +595,31 @@ mod c_abi_operation {
                 kernel_metadata_submit_list_catalogs(session, &mut op),
                 Code::Success
             );
+            let getter_error = |op, code| {
+                let mut stream = ptr::dangling_mut();
+                let getter_code = kernel_metadata_operation_get_result_stream(op, &mut stream);
+                let getter_error = last_error();
+                assert_eq!(getter_code, code);
+                assert!(stream.is_null());
+                getter_error
+            };
             let addr = op as usize;
             let first = std::thread::spawn(move || {
-                let status = await_terminal(addr as *mut kernel_metadata_operation_t);
+                let op = addr as *mut kernel_metadata_operation_t;
+                let status = await_terminal(op);
+                let error = last_error();
                 assert_eq!(status.0, Status::Failed);
                 assert_ne!(status.1, Code::Success);
-                (status, last_error())
+                assert_eq!(getter_error(op, status.1), error);
+                (status, error)
             })
             .join()
             .unwrap();
-            assert_eq!(poll(op), first.0);
-            assert_eq!(last_error(), first.1);
+            let status = poll(op);
+            let error = last_error();
+            assert_eq!(status, first.0);
+            assert_eq!(error, first.1);
+            assert_eq!(getter_error(op, status.1), error);
             assert_eq!(first.1 .1.as_deref(), Some("42501"));
             assert!(first.1 .2.contains("metadata denied"));
             assert_eq!(kernel_metadata_operation_close(op), Code::Success);
@@ -579,8 +651,16 @@ mod c_abi_operation {
                     Code::Success
                 );
             });
-            assert_eq!(await_terminal(op), (Status::Cancelled, Code::Cancelled));
-            assert_eq!(last_error().1.as_deref(), Some("HY008"));
+            let status = await_terminal(op);
+            let error = last_error();
+            assert_eq!(status, (Status::Cancelled, Code::Cancelled));
+            assert_eq!(error.1.as_deref(), Some("HY008"));
+            let mut stream = ptr::dangling_mut();
+            let getter_code = kernel_metadata_operation_get_result_stream(op, &mut stream);
+            let getter_error = last_error();
+            assert_eq!(getter_code, status.1);
+            assert!(stream.is_null());
+            assert_eq!(getter_error, error);
             cancel.join().unwrap();
             assert_eq!(kernel_metadata_operation_cancel(op), Code::Success);
             assert_eq!(kernel_metadata_operation_close(op), Code::Success);

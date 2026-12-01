@@ -1195,8 +1195,11 @@ KernelStatusCode kernel_metadata_submit_procedure_columns(kernel_session_t* sess
  * error. Cancelled uses SQLSTATE HY008. */
 KernelStatusCode kernel_metadata_operation_status(kernel_metadata_operation_t* op,
                                                   KernelStatementStatusKind* out);
-/* Take the result stream once after success. The caller owns the returned
- * stream and may use it after closing the operation. Fetching remains lazy. */
+/* Poll status for readiness. Succeeded transfers the lazy result stream once;
+ * the caller owns it and may use it after closing the operation. Pending or an
+ * already-taken stream returns InvalidArgument. Failed and Cancelled return
+ * the same code and last error as status (HY008 for Cancelled). A writable
+ * out is set to NULL before checking the operation and stays NULL on error. */
 KernelStatusCode kernel_metadata_operation_get_result_stream(kernel_metadata_operation_t* op,
                                                              kernel_result_stream_t** out);
 /* Cancel a pending operation. Safe to call concurrently with status polling.

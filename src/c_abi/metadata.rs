@@ -173,6 +173,12 @@ where
     })
 }
 
+fn metadata_cancelled_error() -> Error {
+    Error::cancelled()
+        .message("Metadata operation canceled")
+        .with_sql_state("HY008")
+}
+
 /// Poll a metadata request without waiting for it to finish. Failures are
 /// copied to this thread's last-error data on every poll.
 ///
@@ -207,11 +213,7 @@ pub unsafe extern "C" fn kernel_metadata_operation_status(
             ),
             MetadataState::Cancelled => (
                 KernelStatementStatusKind::Cancelled,
-                store_and_code(
-                    Error::cancelled()
-                        .message("Metadata operation canceled")
-                        .with_sql_state("HY008"),
-                ),
+                store_and_code(metadata_cancelled_error()),
             ),
         };
         ptr::write(out, kind);
@@ -219,8 +221,9 @@ pub unsafe extern "C" fn kernel_metadata_operation_status(
     })
 }
 
-/// Take the owned result stream from a successful operation. It can be taken
-/// once and remains usable after closing the operation.
+/// Take the owned result stream once after status reports Succeeded. The stream
+/// remains usable after closing the operation. Failed and cancelled operations
+/// return their terminal error.
 ///
 /// # Safety
 /// `op` must be a live metadata operation; `out` must be writable.
@@ -240,12 +243,20 @@ pub unsafe extern "C" fn kernel_metadata_operation_get_result_stream(
         let stream = {
             let mut state = op.state.lock().expect("metadata state lock poisoned");
             match &mut *state {
-                MetadataState::Succeeded(stream) => stream.take(),
-                _ => None,
+                MetadataState::Pending => {
+                    return store_invalid_arg(
+                        "metadata operation is pending; poll kernel_metadata_operation_status",
+                    )
+                }
+                MetadataState::Succeeded(stream) => {
+                    let Some(stream) = stream.take() else {
+                        return store_invalid_arg("metadata result stream was already taken");
+                    };
+                    stream
+                }
+                MetadataState::Failed(error) => return store_and_code(error.clone()),
+                MetadataState::Cancelled => return store_and_code(metadata_cancelled_error()),
             }
-        };
-        let Some(stream) = stream else {
-            return store_invalid_arg("metadata result stream is not available");
         };
         ptr::write(out, into_raw_result_stream(stream.schema(), stream));
         KernelStatusCode::Success
