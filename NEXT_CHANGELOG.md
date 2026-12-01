@@ -11,6 +11,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- Opt-in TLS certificate revocation checking (off by default) on Windows with
+  `tls-rustls`, set with `TlsConfig::check_certificate_revocation` and
+  `accept_undetermined_certificate_revocation` or
+  `kernel_session_config_set_tls_certificate_revocation`. Requesting it anywhere
+  else fails session open with `InvalidArgument`.
 - A connection port option: `ConnectionConfig::with_port` and the C ABI
   `kernel_session_config_set_port` connect to `host:port`, so bindings no longer
   build it into the host. A non-default port is rejected with `InvalidArgument`
