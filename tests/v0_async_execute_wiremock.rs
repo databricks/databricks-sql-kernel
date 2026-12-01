@@ -38,6 +38,165 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // ─── Helpers ────────────────────────────────────────────────────────
 
+#[tokio::test]
+async fn same_session_status_waits_for_background_close_and_survives_failure() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    for realtime in [false, true] {
+        for outcome in ["success", "failure", "timeout"] {
+            let server = MockServer::start().await;
+            let session_path = if realtime {
+                "/api/2.0/sql/warehouses/test_wh/sessions/sess-test"
+            } else {
+                "/api/2.0/sql/sessions/sess-test"
+            };
+            let statement_path = if realtime {
+                format!("{session_path}/statements")
+            } else {
+                "/api/2.0/sql/statements".into()
+            };
+            let mut created =
+                ResponseTemplate::new(200).set_body_json(json!({"session_id": "sess-test"}));
+            if realtime {
+                created = created.insert_header("x-databricks-rt-session", "true");
+            }
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/warehouses/test_wh/sessions"))
+                .respond_with(created)
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(path(session_path))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(&statement_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "statement_id": "stmt-wait", "status": {"state": "PENDING"}
+                })))
+                .mount(&server)
+                .await;
+            let closed_at = Arc::new(Mutex::new(None::<Instant>));
+            let state = Arc::clone(&closed_at);
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path_regex("/stmt-wait$"))
+                .respond_with(move |_: &wiremock::Request| {
+                    let closed = state
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|time| Instant::now() >= time);
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "statement_id": "stmt-wait",
+                        "status": {"state": if closed { "CLOSED" } else { "SUCCEEDED" }},
+                        "manifest": {
+                            "format": "ARROW_STREAM", "schema": {"column_count": 0, "columns": []},
+                            "total_chunk_count": 0, "total_row_count": 0
+                        }
+                    }))
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/2.0/sql/statements/unrelated"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "statement_id": "unrelated", "status": {"state": "SUCCEEDED"}
+                })))
+                .mount(&server)
+                .await;
+            let state = Arc::clone(&closed_at);
+            let delay = if outcome == "timeout" {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(400)
+            };
+            Mock::given(method("DELETE"))
+                .and(path(format!("{statement_path}/stmt-wait")))
+                .respond_with(move |_: &wiremock::Request| {
+                    if outcome == "success" {
+                        *state.lock().unwrap() = Some(Instant::now() + delay);
+                    }
+                    ResponseTemplate::new(if outcome == "failure" { 400 } else { 200 })
+                        .set_body_json(json!({"error_code": "BAD_REQUEST", "message": "rejected"}))
+                        .set_delay(delay)
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut http = databricks_sql_kernel::HttpConfig::default();
+            http.overall_timeout = if outcome == "timeout" {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_secs(2)
+            };
+            http.retry_max_retries = 0;
+            let session = Session::builder()
+                .http_path(server.uri(), "/sql/1.0/warehouses/test_wh")
+                .auth(AuthConfig::Pat {
+                    token: "dapi_test_token".into(),
+                    identity_federation_client_id: None,
+                })
+                .http(http)
+                .open()
+                .await
+                .unwrap();
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT 1");
+            let mut owner = statement.submit().await.unwrap();
+            let observer = session.attach_async_statement("stmt-wait").await.unwrap();
+            let mut stream = owner.await_result().await.unwrap();
+            assert!(stream.next_batch().await.unwrap().is_none());
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                databricks_sql_kernel::ExecutedAsyncStatement::close(&mut owner),
+            )
+            .await
+            .expect("drained close must not wait for DELETE")
+            .unwrap();
+            let unrelated = tokio::time::timeout(
+                Duration::from_millis(100),
+                session.attach_async_statement("unrelated"),
+            )
+            .await
+            .expect("an unrelated id must not wait")
+            .unwrap();
+            assert!(matches!(
+                unrelated.status().await.unwrap(),
+                StatementStatus::Succeeded
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), observer.status())
+                    .await
+                    .is_err(),
+                "an attached status must wait; cancelling the wait must not cancel DELETE"
+            );
+            let (existing, attached) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(
+                    observer.status(),
+                    session.attach_async_statement("stmt-wait")
+                )
+            })
+            .await
+            .expect("failed or hung cleanup must not fail or hang status");
+            let attached = attached.unwrap();
+            for status in [existing.unwrap(), attached.status().await.unwrap()] {
+                if outcome == "success" {
+                    assert!(matches!(status, StatementStatus::Closed), "{status:?}");
+                } else {
+                    assert!(matches!(status, StatementStatus::Succeeded), "{status:?}");
+                }
+            }
+            tokio::time::timeout(Duration::from_millis(100), observer.status())
+                .await
+                .expect("completed cleanup must be removed")
+                .unwrap();
+            session.close().await.unwrap();
+            server.verify().await;
+        }
+    }
+}
+
 async fn open_session(server: &MockServer) -> Session {
     Session::builder()
         .connection(

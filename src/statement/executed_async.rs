@@ -623,6 +623,11 @@ impl ExecutedAsyncStatement {
         let result = async {
             self.check_read_validity()?;
             self.clear_pending_result();
+            if !self.owning {
+                self.session
+                    .wait_for_statement_close(&self.statement_id)
+                    .await;
+            }
             // The client deadline governs only the pre-terminal window
             // ("initial submit through observed terminal status"). Once
             // this handle has observed a terminal state, `status()`
@@ -1197,9 +1202,9 @@ impl ExecutedAsyncStatement {
     /// read. Ownership is released before returning; cleanup errors are not returned
     /// and do not trigger a Drop retry. Without a successful drain, close awaits
     /// cleanup. Background cleanup is best-effort if the runtime shuts down.
-    /// After a drained close returns, the server may still report `SUCCEEDED`
-    /// until background `CloseStatement` lands; callers must not rely on
-    /// server-side `CLOSED` immediately.
+    /// After a drained close, same-session attach/status waits for background
+    /// `CloseStatement` before reading server state (`CLOSED` on success);
+    /// independent sessions may still observe `SUCCEEDED` until cleanup finishes.
     pub async fn close(&mut self) -> Result<()> {
         self.statement_telemetry.finalize(None);
         self.close_server_statement().await
@@ -1260,15 +1265,27 @@ impl ExecutedAsyncStatement {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        let close_initiated = self.session.close_initiated_flag();
+        if close_initiated.load(Ordering::Acquire) {
+            return;
+        }
+        let pending_close = self.session.register_statement_close(&self.statement_id);
+        let budget = self.session.statement_close_budget();
         let transport = Arc::clone(self.session.transport());
         let runtime = self.session.runtime_handle().clone();
         let stmt_id = self.statement_id.clone();
-        let session_closed = self.session.closed_flag();
         runtime.spawn(
             async move {
-                if drained_close {
-                    if let Err(error) = transport.close_statement_in_background(&stmt_id).await {
-                        if session_closed.load(Ordering::Acquire) {
+                let _pending_close = pending_close;
+                let result = tokio::time::timeout(
+                    budget,
+                    transport.close_statement_in_background(&stmt_id),
+                )
+                .await
+                .unwrap_or_else(|_| Err(Error::timeout().message("background statement close timed out")));
+                if let Err(error) = result {
+                    if drained_close {
+                        if close_initiated.load(Ordering::Acquire) {
                             debug!(
                                 statement_id = %stmt_id,
                                 error = %error,
@@ -1281,14 +1298,20 @@ impl ExecutedAsyncStatement {
                                 "background close_statement after drained async close failed; no Drop retry will run"
                             );
                         }
+                    } else if close_initiated.load(Ordering::Acquire) {
+                        debug!(
+                            statement_id = %stmt_id,
+                            error = %error,
+                            "fire-and-forget close_statement on ExecutedAsyncStatement::Drop failed during session closure"
+                        );
+                    } else {
+                        warn!(
+                            statement_id = %stmt_id,
+                            error = %error,
+                            "fire-and-forget close_statement on ExecutedAsyncStatement::Drop failed; \
+                             server-side resource reclaimed when the session closes"
+                        );
                     }
-                } else if let Err(e) = transport.close_statement(&stmt_id).await {
-                    warn!(
-                        statement_id = %stmt_id,
-                        error = %e,
-                        "fire-and-forget close_statement on ExecutedAsyncStatement::Drop failed; \
-                         server-side resource reclaimed when the session closes"
-                    );
                 }
             }
             .instrument(self.session.log_span().clone()),

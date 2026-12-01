@@ -73,7 +73,8 @@ use crate::statement::mutable::Statement;
 use crate::statement::timeout::TimeoutCleanupManager;
 use crate::telemetry::{DriverSystemConfiguration, OperationType, TelemetryRuntime};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info_span, Instrument, Span};
 
@@ -82,6 +83,71 @@ const TELEMETRY_ENABLED_FEATURE_FLAG: &str =
 
 fn telemetry_enabled(config: &TelemetryConfig, feature_flag: Option<bool>) -> bool {
     config.enabled.or(feature_flag).unwrap_or(false)
+}
+
+#[derive(Default)]
+struct PendingStatementCloses {
+    pending: AtomicBool,
+    entries: Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>,
+}
+
+impl PendingStatementCloses {
+    fn register(self: &Arc<Self>, statement_id: &str) -> PendingStatementClose {
+        let (completion, _) = tokio::sync::watch::channel(());
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        entries.insert(statement_id.to_owned(), completion);
+        self.pending.store(true, Ordering::Release);
+        PendingStatementClose {
+            registry: Arc::clone(self),
+            statement_id: statement_id.to_owned(),
+        }
+    }
+
+    async fn wait(&self, statement_id: &str, budget: Duration) {
+        if !self.pending.load(Ordering::Acquire) {
+            return;
+        }
+        let completion = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(statement_id)
+            .map(tokio::sync::watch::Sender::subscribe);
+        if let Some(mut completion) = completion {
+            let _ = tokio::time::timeout(budget, completion.changed()).await;
+        }
+    }
+
+    fn clear(&self) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        entries.clear();
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) struct PendingStatementClose {
+    registry: Arc<PendingStatementCloses>,
+    statement_id: String,
+}
+
+impl Drop for PendingStatementClose {
+    fn drop(&mut self) {
+        let mut entries = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        entries.remove(&self.statement_id);
+        self.registry
+            .pending
+            .store(!entries.is_empty(), Ordering::Release);
+    }
 }
 
 /// Crate-internal session state. Wrapped in `Arc` and shared with
@@ -138,6 +204,10 @@ pub(crate) struct SessionInner {
     /// side session.
     closed: Arc<std::sync::atomic::AtomicBool>,
 
+    close_initiated: Arc<AtomicBool>,
+
+    pending_statement_closes: Arc<PendingStatementCloses>,
+
     /// Client-tracked autocommit state. `true` (the default) means every
     /// statement auto-commits at the server; `false` means statements run
     /// inside an explicit transaction until [`Session::commit`] /
@@ -170,8 +240,27 @@ impl SessionInner {
         &self.session_id
     }
 
-    pub(crate) fn closed_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        Arc::clone(&self.closed)
+    pub(crate) fn close_initiated_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.close_initiated)
+    }
+
+    pub(crate) fn register_statement_close(&self, statement_id: &str) -> PendingStatementClose {
+        self.pending_statement_closes.register(statement_id)
+    }
+
+    pub(crate) fn statement_close_budget(&self) -> Duration {
+        self.config.http.overall_timeout
+    }
+
+    pub(crate) async fn wait_for_statement_close(&self, statement_id: &str) {
+        self.pending_statement_closes
+            .wait(statement_id, self.statement_close_budget())
+            .await;
+    }
+
+    fn mark_close_initiated(&self) {
+        self.close_initiated.store(true, Ordering::Release);
+        self.pending_statement_closes.clear();
     }
 
     /// Typed feature-flag reader for kernel-internal consumers such as
@@ -230,6 +319,7 @@ impl SessionInner {
     /// explicit close genuinely *initiates* the delete rather than
     /// deferring it to an idle-timeout.
     pub(crate) fn initiate_delete(&self) {
+        self.mark_close_initiated();
         if self
             .closed
             .compare_exchange(
@@ -494,6 +584,8 @@ impl Session {
                 telemetry,
                 feature_flags,
                 closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                close_initiated: Arc::new(AtomicBool::new(false)),
+                pending_statement_closes: Arc::default(),
                 // Autocommit defaults to on (every statement commits); a
                 // caller opts into explicit transactions via set_autocommit.
                 autocommit: std::sync::atomic::AtomicBool::new(true),
@@ -730,6 +822,7 @@ impl Session {
         let statement_id = statement_id.into();
         let span = self.inner.log_span().clone();
         async {
+            self.inner.wait_for_statement_close(&statement_id).await;
             // Seed initial_status from the wire — the same RPC
             // `ExecutedAsyncStatement::status` makes. Surfaces NotFound
             // here (rather than on the caller's first poll) for an
@@ -792,6 +885,7 @@ impl Session {
     ///   race): flag stays false, [`Drop`] picks up the slack.
     /// - On `Ok`: flag flips, [`Drop`] is a no-op.
     pub async fn close(self) -> Result<()> {
+        self.inner.mark_close_initiated();
         // Bail early if a concurrent caller already finished a
         // successful close — no point hitting the wire twice.
         if self.inner.closed.load(std::sync::atomic::Ordering::Acquire) {
@@ -2186,6 +2280,40 @@ mod retry_config_tests {
 #[cfg(test)]
 mod is_open_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_statement_closes_release_waiters_on_abort_and_session_close() {
+        let registry = Arc::new(PendingStatementCloses::default());
+        for abort_cleanup in [true, false] {
+            let pending = registry.register("statement");
+            assert!(registry.pending.load(Ordering::Acquire));
+            let waiting = Arc::clone(&registry);
+            let waiter = tokio::spawn(async move {
+                waiting.wait("statement", Duration::from_secs(5)).await;
+            });
+            let cleanup = tokio::spawn(async move {
+                let _pending = pending;
+                std::future::pending::<()>().await;
+            });
+            tokio::task::yield_now().await;
+            assert!(!waiter.is_finished());
+            if abort_cleanup {
+                cleanup.abort();
+                assert!(cleanup.await.unwrap_err().is_cancelled());
+            } else {
+                registry.clear();
+                assert!(!cleanup.is_finished());
+                cleanup.abort();
+                assert!(cleanup.await.unwrap_err().is_cancelled());
+            }
+            tokio::time::timeout(Duration::from_millis(100), waiter)
+                .await
+                .expect("completion or session close must wake status waiters")
+                .unwrap();
+            assert!(!registry.pending.load(Ordering::Acquire));
+            assert!(registry.entries.lock().unwrap().is_empty());
+        }
+    }
     use crate::telemetry::test_support::CapturingTelemetryExporter;
     use crate::telemetry::{TelemetryExportResult, TelemetryExporter, TelemetryRequest};
     use crate::ResultBatch;

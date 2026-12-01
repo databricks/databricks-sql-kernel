@@ -1014,9 +1014,9 @@ KernelStatusCode kernel_executed_async_statement_canceller_free(
  * consumed even when close returns an error. Once any result stream of this
  * execution reaches successful EOF, cleanup runs in the background, even if
  * another stream is unread or partly read. Background cleanup errors are not
- * returned and do not trigger a Drop retry. After a drained close returns,
- * the server may still report SUCCEEDED until background CloseStatement lands;
- * callers must not rely on server-side CLOSED immediately. */
+ * returned and do not trigger a Drop retry. Same-session attach/status waits for
+ * background CloseStatement before reading server state (CLOSED on success);
+ * independent sessions may still observe SUCCEEDED until cleanup finishes. */
 KernelStatusCode kernel_executed_async_statement_close(
     kernel_executed_async_statement_t* exec);
 
