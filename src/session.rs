@@ -170,6 +170,10 @@ impl SessionInner {
         self.storage.transfer_state()
     }
 
+    pub(crate) fn refused_volume_state(&self) -> Arc<crate::volume::VolumeState> {
+        self.storage.refused_state()
+    }
+
     /// Crate-internal accessor for the server-issued session ID.
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id

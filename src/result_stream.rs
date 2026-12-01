@@ -673,7 +673,9 @@ impl ResultStream {
     /// Call before reading rows; the instruction row stays readable. A GET
     /// replaces the destination only after the download succeeds; a failure
     /// while copying into an existing file can leave it partly written. A
-    /// call abandoned mid-transfer makes later calls return `Cancelled`. A PUT of
+    /// call abandoned mid-transfer makes later calls return `Cancelled`. A result
+    /// from [`Session::attach_async_statement`](crate::Session::attach_async_statement)
+    /// cannot transfer and returns an error. A PUT of
     /// caller-supplied bytes returns `NeedsInputStream` until called with
     /// `input_bytes`. Cancelling stops the transfer but cannot undo a PUT or
     /// REMOVE that storage already applied.

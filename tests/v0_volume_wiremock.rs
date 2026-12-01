@@ -233,6 +233,15 @@ async fn async_result_streams_share_one_transfer() {
             VolumeCompletion::Completed
         );
     }
+    // A handle that only observes the statement must not transfer.
+    let attached = session.attach_async_statement("stmt-volume").await.unwrap();
+    let mut observed = attached.fetch_result().await.unwrap();
+    assert!(observed.is_volume_operation());
+    let error = observed
+        .complete_volume_operation(&options, None)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("statement that submitted them"));
 }
 
 #[tokio::test]

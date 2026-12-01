@@ -386,6 +386,7 @@ impl ExecutedAsyncStatement {
         statement_id: String,
         initial_status: crate::types::sea::StatementStatus,
     ) -> Self {
+        let volume = session.refused_volume_state();
         Self::new_read_only(
             session,
             statement_id,
@@ -394,6 +395,7 @@ impl ExecutedAsyncStatement {
             SessionAttribution::Detached,
             initial_status,
         )
+        .with_volume(Some(volume))
     }
 
     fn new_read_only(

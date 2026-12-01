@@ -110,6 +110,15 @@ impl Storage {
         })
     }
 
+    /// State for a handle that only observes another handle's statement, so a
+    /// marked result reports the refusal instead of transferring.
+    pub(crate) fn refused_state(self: &Arc<Self>) -> Arc<VolumeState> {
+        let state = self.transfer_state();
+        let _ = state.outcome.set(Err(Error::invalid_state()
+            .message("Volume transfers run only on the statement that submitted them")));
+        state
+    }
+
     /// Stops every transfer of the session.
     pub(crate) fn cancel_all(&self) {
         self.cancellation.cancel();
@@ -244,16 +253,19 @@ impl VolumeState {
         let mut headers = instruction.headers.clone();
         for _ in 0..=MAX_REDIRECTS {
             let (progress, mut progressed) = watch::channel(());
+            let mut request_headers = headers.clone();
+            let mut body = None;
+            if let Some((chunks, length)) = local.upload() {
+                request_headers.insert(CONTENT_LENGTH, length.into());
+                body = Some(reqwest::Body::wrap_stream(chunks.inspect_ok(move |_| {
+                    progress.send_replace(());
+                })));
+            }
             let mut request = client
                 .request(method.clone(), url.clone())
-                .headers(headers.clone());
-            if let Some((chunks, length)) = local.upload() {
-                let chunks = chunks.inspect_ok(move |_| {
-                    progress.send_replace(());
-                });
-                request = request
-                    .header(CONTENT_LENGTH, length)
-                    .body(reqwest::Body::wrap_stream(chunks));
+                .headers(request_headers);
+            if let Some(body) = body {
+                request = request.body(body);
             }
             let response = self
                 .idle_bounded(&mut progressed, async {
@@ -265,7 +277,7 @@ impl VolumeState {
             if let Some(next) = redirect_target(response.status(), location, &url, &method)
                 .map_err(|e| (e, None))?
             {
-                if next.host_str() != url.host_str() {
+                if next.origin() != url.origin() {
                     for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
                         headers.remove(name);
                     }
@@ -510,12 +522,14 @@ enum Upload {
     Bytes(Bytes),
 }
 
-/// A GET downloads to `temp` and copies it to `path` only after success, so a
-/// failed download leaves an existing file unchanged.
+/// A GET downloads to `temp` and copies it to the destination only after
+/// success, so a failed download leaves an existing file unchanged. A new
+/// destination is checked against the allowed roots again when it is created.
 struct Download {
     temp: std::fs::File,
     existing: Option<std::fs::File>,
-    path: PathBuf,
+    requested: PathBuf,
+    roots: Vec<PathBuf>,
     name: String,
 }
 
@@ -571,7 +585,8 @@ async fn prepare(
             Ok(Local::Download(Download {
                 temp,
                 existing,
-                path,
+                requested,
+                roots,
                 name,
             }))
         }
@@ -612,7 +627,8 @@ impl Local {
         let Local::Download(Download {
             mut temp,
             existing,
-            path,
+            requested,
+            roots,
             name,
         }) = self
         else {
@@ -625,7 +641,7 @@ impl Local {
                 None => std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(&path)
+                    .open(allowed_path(&requested, &roots)?)
                     .map_err(local_error)?,
             };
             temp.rewind().map_err(local_error)?;
@@ -849,16 +865,22 @@ mod tests {
     }
 
     fn instruction(operation: &str, url: &str, local: &Path) -> RecordBatch {
+        instruction_with_headers(operation, url, local, r#"{"x-test":"yes"}"#)
+    }
+
+    fn instruction_with_headers(
+        operation: &str,
+        url: &str,
+        local: &Path,
+        headers: &str,
+    ) -> RecordBatch {
         RecordBatch::try_from_iter([
             (
                 "operation",
                 Arc::new(StringArray::from(vec![operation])) as ArrayRef,
             ),
             ("presignedUrl", Arc::new(StringArray::from(vec![url])) as _),
-            (
-                "headers",
-                Arc::new(StringArray::from(vec![r#"{"x-test":"yes"}"#])) as _,
-            ),
+            ("headers", Arc::new(StringArray::from(vec![headers])) as _),
             (
                 "localFile",
                 Arc::new(StringArray::from(vec![local.to_str().unwrap()])) as _,
@@ -909,7 +931,13 @@ mod tests {
         std::fs::write(&destination, b"an older and longer file").unwrap();
         let url = |name: &str| format!("{}/{name}", server.uri());
 
-        let put = instruction("PUT", &url("put"), &source);
+        // The upload's own length replaces one in the instruction headers.
+        let put = instruction_with_headers(
+            "PUT",
+            &url("put"),
+            &source,
+            r#"{"x-test":"yes","Content-Length":"1"}"#,
+        );
         assert_eq!(
             run(&state(0, None), put, dir.path(), None).await.unwrap(),
             VolumeCompletion::Completed
@@ -1060,6 +1088,32 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.http_status, Some(303));
+
+        // A redirect to another origin drops credentials.
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::header_exists("authorization"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&other)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&other)
+            .await;
+        Mock::given(path("/cross-origin"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/object", other.uri())),
+            )
+            .mount(&server)
+            .await;
+        let put = instruction_with_headers(
+            "PUT",
+            &format!("{}/cross-origin", server.uri()),
+            &source,
+            r#"{"Authorization":"secret"}"#,
+        );
+        run(&state(0, None), put, dir.path(), None).await.unwrap();
     }
 
     #[tokio::test]
@@ -1189,6 +1243,40 @@ mod tests {
                 ErrorCode::NotFound
             );
         }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_new_destination_is_checked_again_when_it_is_created() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("data")
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let get = instruction("GET", &server.uri(), &root.join("sub/file"));
+        let swap = async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            std::fs::remove_dir(root.join("sub")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        };
+        let state = state(0, None);
+        let (result, ()) = tokio::join!(run(&state, get, &root, None), swap);
+        assert_eq!(
+            result.unwrap_err().error_code.as_deref(),
+            Some("VOLUME_PATH_NOT_ALLOWED")
+        );
+        assert!(!outside.join("file").exists());
     }
 
     #[tokio::test]
