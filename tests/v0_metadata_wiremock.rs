@@ -54,9 +54,9 @@ mod c_abi_operation {
         kernel_metadata_list_schemas, kernel_metadata_operation_cancel,
         kernel_metadata_operation_close, kernel_metadata_operation_get_result_stream,
         kernel_metadata_operation_status, kernel_metadata_operation_t,
-        kernel_metadata_submit_current_catalog, kernel_metadata_submit_list_catalogs,
-        kernel_metadata_submit_list_schemas, kernel_metadata_submit_list_tables,
-        kernel_metadata_submit_primary_keys,
+        kernel_metadata_submit_current_catalog, kernel_metadata_submit_foreign_keys,
+        kernel_metadata_submit_list_catalogs, kernel_metadata_submit_list_schemas,
+        kernel_metadata_submit_list_tables, kernel_metadata_submit_primary_keys,
     };
     use databricks_sql_kernel::c_abi::result::{
         kernel_result_stream_close, kernel_result_stream_next_batch, kernel_result_stream_t,
@@ -563,6 +563,78 @@ mod c_abi_operation {
                 ("TABLE_SCHEM", "d"),
                 ("TABLE_NAME", "v1"),
                 ("TABLE_TYPE", "VIEW"),
+            ] {
+                let values = batch.column_by_name(column).unwrap().as_string::<i32>();
+                assert!(!values.is_null(0));
+                assert_eq!(values.value(0), expected);
+            }
+            let mut array = FFI_ArrowArray::empty();
+            let mut schema = FFI_ArrowSchema::empty();
+            assert_eq!(
+                kernel_result_stream_next_batch(stream, &mut array, &mut schema),
+                Code::Success
+            );
+            assert!(array.is_released());
+            assert_eq!(kernel_result_stream_close(stream), Code::Success);
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
+    fn submit_foreign_keys_routes_all_six_identifiers() {
+        let (pk_cat, pk_db, pk_tbl) = (Some("pk_cat"), Some("pk_db"), Some("pk_tbl"));
+        let other = Some("other");
+        let raw = string_batch(vec![
+            ("catalogName", vec![Some("fk_cat"); 4]),
+            ("namespace", vec![Some("fk_db"); 4]),
+            ("tableName", vec![Some("fk_tbl"); 4]),
+            ("col_name", vec![Some("parent_id"); 4]),
+            ("constraintName", vec![Some("fk_child"); 4]),
+            ("parentCatalogName", vec![pk_cat, other, pk_cat, pk_cat]),
+            ("parentNamespace", vec![pk_db, pk_db, other, pk_db]),
+            ("parentTableName", vec![pk_tbl, pk_tbl, pk_tbl, other]),
+            ("parentColName", vec![Some("id"); 4]),
+        ]);
+        let (_rt, server) = server(
+            "\"statement\":\"SHOW FOREIGN KEYS IN CATALOG `fk_cat` \
+             IN SCHEMA `fk_db` IN TABLE `fk_tbl`\"",
+            ResponseTemplate::new(200).set_body_string(closed_inline_response_body(&raw)),
+        );
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_foreign_keys(
+                    session,
+                    c"pk_cat".as_ptr(),
+                    c"pk_db".as_ptr(),
+                    c"pk_tbl".as_ptr(),
+                    c"fk_cat".as_ptr(),
+                    c"fk_db".as_ptr(),
+                    c"fk_tbl".as_ptr(),
+                    &mut op,
+                ),
+                Code::Success
+            );
+            assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
+            let mut stream = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::Success
+            );
+            let batch = next_batch(stream);
+            assert_eq!(batch.num_rows(), 1);
+            for (column, expected) in [
+                ("PKTABLE_CAT", "pk_cat"),
+                ("PKTABLE_SCHEM", "pk_db"),
+                ("PKTABLE_NAME", "pk_tbl"),
+                ("PKCOLUMN_NAME", "id"),
+                ("FKTABLE_CAT", "fk_cat"),
+                ("FKTABLE_SCHEM", "fk_db"),
+                ("FKTABLE_NAME", "fk_tbl"),
+                ("FKCOLUMN_NAME", "parent_id"),
+                ("FK_NAME", "fk_child"),
             ] {
                 let values = batch.column_by_name(column).unwrap().as_string::<i32>();
                 assert!(!values.is_null(0));
