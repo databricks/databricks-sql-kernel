@@ -1153,6 +1153,8 @@ KernelStatusCode kernel_metadata_procedure_columns(kernel_session_t* session, co
  * The session handle must be valid throughout submit. Before
  * `kernel_session_close`, close every successfully submitted operation
  * (including after failure or cancellation) and any transferred stream.
+ * Cancel and close do not wait for the task to stop or for background statement
+ * cleanup. Cleanup is best effort and may race a subsequent session close.
  * Argument validation failures may be reported through the operation's status. */
 /* Succeeded means the current catalog value has been read and the lookup
  * statement's close attempt has finished. The result is an in-memory single

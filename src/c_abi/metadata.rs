@@ -265,6 +265,9 @@ pub unsafe extern "C" fn kernel_metadata_operation_get_result_stream(
 
 /// Cancel a pending operation. Safe to call concurrently with status polls.
 ///
+/// Does not wait for the task to stop or for background statement cleanup.
+/// Cleanup is best effort and may race a subsequent session close.
+///
 /// # Safety
 /// `op` must be a live metadata operation. Close must not run concurrently.
 #[no_mangle]
@@ -284,7 +287,10 @@ pub unsafe extern "C" fn kernel_metadata_operation_cancel(
     })
 }
 
-/// Close and consume the operation, aborting it if still pending.
+/// Close and consume the operation, requesting abort of any pending task.
+///
+/// Does not wait for the task to stop or for background statement cleanup.
+/// Cleanup is best effort and may race a subsequent session close.
 ///
 /// # Safety
 /// `op` must be live and must not be in use by any other call.

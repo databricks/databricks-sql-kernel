@@ -506,7 +506,6 @@ mod c_abi_operation {
                 Code::InvalidArgument
             );
             assert!(stream.is_null());
-            assert_eq!(kernel_session_close(session), Code::Success);
             assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
             assert_eq!(
                 kernel_metadata_operation_get_result_stream(op, &mut stream),
@@ -521,6 +520,7 @@ mod c_abi_operation {
             assert_eq!(kernel_metadata_operation_close(op), Code::Success);
             assert_eq!(next_batch(stream), expected);
             assert_eq!(kernel_result_stream_close(stream), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
         }
     }
 
