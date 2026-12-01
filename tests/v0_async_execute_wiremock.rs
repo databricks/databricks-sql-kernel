@@ -44,7 +44,7 @@ async fn same_session_status_waits_for_background_close_and_survives_failure() {
     use std::time::{Duration, Instant};
 
     for realtime in [false, true] {
-        for outcome in ["success", "failure", "timeout"] {
+        for outcome in ["success", "failure", "timeout", "session-close"] {
             let server = MockServer::start().await;
             let session_path = if realtime {
                 "/api/2.0/sql/warehouses/test_wh/sessions/sess-test"
@@ -106,7 +106,7 @@ async fn same_session_status_waits_for_background_close_and_survives_failure() {
                 .mount(&server)
                 .await;
             let state = Arc::clone(&closed_at);
-            let delay = if outcome == "timeout" {
+            let delay = if matches!(outcome, "timeout" | "session-close") {
                 Duration::from_secs(2)
             } else {
                 Duration::from_millis(400)
@@ -171,6 +171,20 @@ async fn same_session_status_waits_for_background_close_and_survives_failure() {
                     .is_err(),
                 "an attached status must wait; cancelling the wait must not cancel DELETE"
             );
+            if outcome == "session-close" {
+                let waiting = tokio::spawn(async move { observer.status().await });
+                tokio::task::yield_now().await;
+                assert!(!waiting.is_finished());
+                session.close().await.unwrap();
+                let status = tokio::time::timeout(Duration::from_millis(100), waiting)
+                    .await
+                    .expect("session close must clear pending cleanup waits")
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(status, StatementStatus::Succeeded));
+                server.verify().await;
+                continue;
+            }
             let (existing, attached) = tokio::time::timeout(Duration::from_secs(1), async {
                 tokio::join!(
                     observer.status(),
