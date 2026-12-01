@@ -264,7 +264,7 @@ impl SeaRestTransport {
                 crate::klog::warn!(
                     statement_id = %statement_id,
                     error = %error,
-                    "close_statement failed after HTTP retries; surfacing to caller (Drop fallback close will run)"
+                    "close_statement failed after HTTP retries; surfacing to caller"
                 );
             }
             return Err(error);
@@ -1259,7 +1259,7 @@ impl Transport for SeaRestTransport {
         })
     }
 
-    async fn delete_session(&self) -> Result<()> {
+    async fn delete_session(&self) -> Result<bool> {
         let route = self.session_route.get().ok_or_else(|| {
             Error::invalid_state().message("SQL transport has not created a session")
         })?;
@@ -1297,11 +1297,11 @@ impl Transport for SeaRestTransport {
                 error = %e,
                 "delete_session failed after HTTP retries; server-side session will be reclaimed by idle timeout"
             );
+            Ok(false)
         } else {
             debug!("Deleted session at {}", url);
+            Ok(true)
         }
-
-        Ok(())
     }
 
     async fn execute_statement(

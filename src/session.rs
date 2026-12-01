@@ -202,10 +202,15 @@ pub(crate) struct SessionInner {
     /// `false`, so [`Drop`] retries via its fire-and-forget path —
     /// transient `delete_session` failures don't leak the server-
     /// side session.
-    closed: Arc<std::sync::atomic::AtomicBool>,
+    closed: AtomicBool,
 
+    /// Selects quieter background-cleanup logging once session close starts.
     close_initiated: Arc<AtomicBool>,
 
+    /// Records successful server deletion before statement cleanup can be skipped.
+    delete_succeeded: Arc<AtomicBool>,
+
+    /// Completion signals for statement closes still running in the background.
     pending_statement_closes: Arc<PendingStatementCloses>,
 
     /// Client-tracked autocommit state. `true` (the default) means every
@@ -244,12 +249,20 @@ impl SessionInner {
         Arc::clone(&self.close_initiated)
     }
 
+    pub(crate) fn is_deleted(&self) -> bool {
+        self.delete_succeeded.load(Ordering::Acquire)
+    }
+
     pub(crate) fn register_statement_close(&self, statement_id: &str) -> PendingStatementClose {
         self.pending_statement_closes.register(statement_id)
     }
 
     pub(crate) fn statement_close_budget(&self) -> Duration {
-        self.config.http.overall_timeout
+        self.config
+            .http
+            .overall_timeout
+            .max(self.config.http.request_timeout)
+            .max(Duration::from_millis(1))
     }
 
     pub(crate) async fn wait_for_statement_close(&self, statement_id: &str) {
@@ -333,8 +346,13 @@ impl SessionInner {
             return; // already closed / closing
         }
         let transport = Arc::clone(&self.transport);
+        let delete_succeeded = Arc::clone(&self.delete_succeeded);
+        let pending_statement_closes = Arc::clone(&self.pending_statement_closes);
         self.runtime_handle.spawn(async move {
-            let _ = transport.delete_session().await;
+            if matches!(transport.delete_session().await, Ok(true)) {
+                delete_succeeded.store(true, Ordering::Release);
+                pending_statement_closes.clear();
+            }
         });
     }
 }
@@ -583,8 +601,9 @@ impl Session {
                 log_span,
                 telemetry,
                 feature_flags,
-                closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                closed: AtomicBool::new(false),
                 close_initiated: Arc::new(AtomicBool::new(false)),
+                delete_succeeded: Arc::new(AtomicBool::new(false)),
                 pending_statement_closes: Arc::default(),
                 // Autocommit defaults to on (every statement commits); a
                 // caller opts into explicit transactions via set_autocommit.
@@ -895,14 +914,21 @@ impl Session {
         async {
             let telemetry = self.inner.telemetry.connection();
             let delete_started = Instant::now();
-            if let Err(error) = self.inner.transport.delete_session().await {
-                telemetry.emit_operation(
-                    OperationType::DeleteSession,
-                    delete_started.elapsed(),
-                    Some(&error),
-                );
-                telemetry.finish().await;
-                return Err(error);
+            match self.inner.transport.delete_session().await {
+                Ok(true) => {
+                    self.inner.delete_succeeded.store(true, Ordering::Release);
+                    self.inner.pending_statement_closes.clear();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    telemetry.emit_operation(
+                        OperationType::DeleteSession,
+                        delete_started.elapsed(),
+                        Some(&error),
+                    );
+                    telemetry.finish().await;
+                    return Err(error);
+                }
             }
             telemetry.emit_operation(OperationType::DeleteSession, delete_started.elapsed(), None);
             telemetry.finish().await;
@@ -2280,6 +2306,18 @@ mod retry_config_tests {
 #[cfg(test)]
 mod is_open_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_statement_close_wait_timeout_keeps_cleanup_registered() {
+        let registry = Arc::new(PendingStatementCloses::default());
+        let pending = registry.register("statement");
+        registry.wait("statement", Duration::from_millis(5)).await;
+        assert!(registry.pending.load(Ordering::Acquire));
+        assert_eq!(registry.entries.lock().unwrap().len(), 1);
+        drop(pending);
+        assert!(!registry.pending.load(Ordering::Acquire));
+        assert!(registry.entries.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn pending_statement_closes_release_waiters_on_abort_and_session_close() {

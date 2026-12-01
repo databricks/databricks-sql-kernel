@@ -1960,7 +1960,7 @@ mod tests {
         ) -> Result<SessionInfo> {
             unreachable!("PanickingTransport: not used by these tests")
         }
-        async fn delete_session(&self) -> Result<()> {
+        async fn delete_session(&self) -> Result<bool> {
             unreachable!()
         }
         async fn execute_statement(

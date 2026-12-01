@@ -18,10 +18,20 @@ use std::time::Duration;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+static LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn close_log_path() -> std::path::PathBuf {
+    static DIRECTORY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIRECTORY
+        .get_or_init(|| tempfile::tempdir().unwrap())
+        .path()
+        .join("close.log")
+}
+
 #[tokio::test]
 async fn background_close_failures_preserve_origin_and_session_lifecycle() {
-    let directory = tempfile::tempdir().unwrap();
-    let log_path = directory.path().join("close.log");
+    let _guard = LOG_TEST_LOCK.lock().await;
+    let log_path = close_log_path();
     for (index, (drained, close_session, realtime)) in [
         (true, false, false),
         (true, true, false),
@@ -207,9 +217,10 @@ async fn background_close_failures_preserve_origin_and_session_lifecycle() {
 }
 
 #[tokio::test]
-async fn dropping_async_owner_does_not_spawn_cleanup_after_session_close_starts() {
+async fn dropping_async_owner_does_not_spawn_cleanup_after_session_delete_succeeds() {
     use databricks_sql_kernel::ErrorCode;
 
+    let _guard = LOG_TEST_LOCK.lock().await;
     for realtime in [false, true] {
         for drained in [false, true] {
             let server = MockServer::start().await;
@@ -299,7 +310,8 @@ async fn dropping_async_owner_does_not_spawn_cleanup_after_session_close_starts(
                 }
             })
             .await
-            .expect("session DELETE must be in flight before owner Drop");
+            .expect("session DELETE must be in flight");
+            closing.await.unwrap().unwrap();
             let runtime = tokio::runtime::Handle::current();
             let tasks_before_drop = runtime.metrics().num_alive_tasks();
             drop(owner);
@@ -314,8 +326,193 @@ async fn dropping_async_owner_does_not_spawn_cleanup_after_session_close_starts(
             );
             drop(reader);
             drop(statement);
-            closing.await.unwrap().unwrap();
             server.verify().await;
         }
+    }
+}
+
+mod retry_budget_regressions {
+    use databricks_sql_kernel::{
+        AuthConfig, ExecutedAsyncStatement, LoggingConfig, Session, StatementStatus,
+    };
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn awaited_close_failure_does_not_promise_a_drop_retry() {
+        let _guard = super::LOG_TEST_LOCK.lock().await;
+        let log_path = super::close_log_path();
+        let offset = std::fs::read(&log_path).map_or(0, |contents| contents.len());
+        let server = MockServer::start().await;
+        for (request_method, request_path, response) in [
+            (
+                "POST",
+                "/api/2.0/sql/warehouses/test_wh/sessions",
+                ResponseTemplate::new(200).set_body_json(json!({"session_id": "sess-test"})),
+            ),
+            (
+                "DELETE",
+                "/api/2.0/sql/sessions/sess-test",
+                ResponseTemplate::new(200),
+            ),
+            (
+                "POST",
+                "/api/2.0/sql/statements",
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "statement_id": "stmt-awaited", "status": {"state": "PENDING"}
+                })),
+            ),
+            (
+                "DELETE",
+                "/api/2.0/sql/statements/stmt-awaited",
+                ResponseTemplate::new(400).set_body_json(json!({"message": "rejected"})),
+            ),
+        ] {
+            Mock::given(method(request_method))
+                .and(path(request_path))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+        }
+        let mut logging = LoggingConfig::default();
+        logging.filter = Some("databricks::sql::kernel=debug".into());
+        logging.file = Some(log_path.clone());
+        let session = Session::builder()
+            .http_path(server.uri(), "/sql/1.0/warehouses/test_wh")
+            .auth(AuthConfig::Pat {
+                token: "dapi_test_token".into(),
+                identity_federation_client_id: None,
+            })
+            .logging(logging)
+            .open()
+            .await
+            .unwrap();
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT 1");
+        let mut owner = statement.submit().await.unwrap();
+        assert!(ExecutedAsyncStatement::close(&mut owner).await.is_err());
+        let captured = std::fs::read_to_string(log_path).unwrap();
+        let captured = &captured[offset..];
+        assert!(captured.contains("close_statement failed after HTTP retries; surfacing to caller"));
+        assert!(
+            !captured.contains("Drop fallback close will run"),
+            "{captured}"
+        );
+        session.close().await.unwrap();
+        drop(owner);
+    }
+
+    #[tokio::test]
+    async fn reviewer_small_retry_budget_still_closes_drained_statement() {
+        let _guard = super::LOG_TEST_LOCK.lock().await;
+        let log_path = super::close_log_path();
+        let mut failures = Vec::new();
+        for (budget, delete_delay) in [
+            (Duration::ZERO, Duration::from_millis(50)),
+            (Duration::from_secs(1), Duration::from_millis(1500)),
+        ] {
+            let offset = std::fs::read(&log_path).map_or(0, |contents| contents.len());
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/warehouses/test_wh/sessions"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"session_id": "sess-test"})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(path("/api/2.0/sql/sessions/sess-test"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({"statement_id": "stmt-b", "status": {"state": "PENDING"}}),
+                ))
+                .mount(&server)
+                .await;
+            let closed_at: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
+            let state = Arc::clone(&closed_at);
+            Mock::given(method("GET"))
+                .and(path_regex("^/api/2.0/sql/statements/stmt-b$"))
+                .respond_with(move |_: &wiremock::Request| {
+                    let closed = state.lock().unwrap().get("stmt-b").is_some_and(|closed_at| Instant::now() >= *closed_at);
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "statement_id": "stmt-b",
+                        "status": {"state": if closed { "CLOSED" } else { "SUCCEEDED" }},
+                        "manifest": {"format": "ARROW_STREAM", "schema": {"column_count": 0, "columns": []},
+                                     "total_chunk_count": 0, "total_row_count": 0}
+                    }))
+                })
+                .mount(&server)
+                .await;
+            let state = Arc::clone(&closed_at);
+            Mock::given(method("DELETE"))
+                .and(path("/api/2.0/sql/statements/stmt-b"))
+                .respond_with(move |_: &wiremock::Request| {
+                    state
+                        .lock()
+                        .unwrap()
+                        .insert("stmt-b".into(), Instant::now() + delete_delay);
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({}))
+                        .set_delay(delete_delay)
+                })
+                .mount(&server)
+                .await;
+            let mut http = databricks_sql_kernel::HttpConfig::default();
+            http.overall_timeout = budget;
+            let mut logging = LoggingConfig::default();
+            logging.filter = Some("databricks::sql::kernel=debug".into());
+            logging.file = Some(log_path.clone());
+            let session = Session::builder()
+                .http_path(server.uri(), "/sql/1.0/warehouses/test_wh")
+                .auth(AuthConfig::Pat {
+                    token: "dapi_test_token".into(),
+                    identity_federation_client_id: None,
+                })
+                .http(http)
+                .logging(logging)
+                .open()
+                .await
+                .unwrap();
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT 1");
+            let mut owner = statement.submit().await.unwrap();
+            let mut stream = owner.await_result().await.unwrap();
+            assert!(stream.next_batch().await.unwrap().is_none());
+            let close = ExecutedAsyncStatement::close(&mut owner).await;
+            drop(stream);
+            drop(owner);
+            drop(statement);
+            let attached = tokio::time::timeout(
+                delete_delay + Duration::from_secs(1),
+                session.attach_async_statement("stmt-b"),
+            )
+            .await
+            .expect("attach must wait for DELETE, not stop at the retry budget")
+            .unwrap();
+            let after = attached.status().await.unwrap();
+            let contents = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let warns: Vec<_> = contents[offset..]
+                .lines()
+                .filter(|line| line.contains(" WARN "))
+                .map(str::to_owned)
+                .collect();
+            eprintln!("REVIEWER budget={budget:?} delete_delay={delete_delay:?}: close={close:?} status_after={after:?} warns={warns:#?}");
+            session.close().await.unwrap();
+            if !matches!(after, StatementStatus::Closed) || !warns.is_empty() {
+                failures.push(format!(
+                    "budget={budget:?}: status_after={after:?}, {} WARN line(s)",
+                    warns.len()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

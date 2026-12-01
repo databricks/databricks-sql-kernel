@@ -125,11 +125,10 @@ async fn same_session_status_waits_for_background_close_and_survives_failure() {
                 .mount(&server)
                 .await;
             let mut http = databricks_sql_kernel::HttpConfig::default();
-            http.overall_timeout = if outcome == "timeout" {
-                Duration::from_millis(150)
-            } else {
-                Duration::from_secs(2)
-            };
+            http.overall_timeout = Duration::from_secs(2);
+            if outcome == "timeout" {
+                http.request_timeout = Duration::from_millis(150);
+            }
             http.retry_max_retries = 0;
             let session = Session::builder()
                 .http_path(server.uri(), "/sql/1.0/warehouses/test_wh")
@@ -165,6 +164,15 @@ async fn same_session_status_waits_for_background_close_and_survives_failure() {
                 unrelated.status().await.unwrap(),
                 StatementStatus::Succeeded
             ));
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(20),
+                    session.attach_async_statement("stmt-wait")
+                )
+                .await
+                .is_err(),
+                "attach itself must wait for background DELETE before seeding status"
+            );
             assert!(
                 tokio::time::timeout(Duration::from_millis(20), observer.status())
                     .await
@@ -2791,5 +2799,227 @@ async fn partial_async_close_still_awaits() {
         drop(statement);
         session.close().await.unwrap();
         server.verify().await;
+    }
+}
+
+mod close_regressions {
+    use databricks_sql_kernel::{AuthConfig, ExecutedAsyncStatement, Session, StatementStatus};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const SESSION_PATH: &str = "/api/2.0/sql/sessions/sess-test";
+
+    async fn base_server(delete_session_status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/warehouses/test_wh/sessions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"session_id": "sess-test"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(SESSION_PATH))
+            .respond_with(
+                ResponseTemplate::new(delete_session_status)
+                    .set_body_json(json!({"error_code": "BAD_REQUEST", "message": "nope"})),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn open(server: &MockServer) -> Session {
+        let mut http = databricks_sql_kernel::HttpConfig::default();
+        http.retry_max_retries = 0;
+        Session::builder()
+            .http_path(server.uri(), "/sql/1.0/warehouses/test_wh")
+            .auth(AuthConfig::Pat {
+                token: "dapi_test_token".into(),
+                identity_federation_client_id: None,
+            })
+            .http(http)
+            .open()
+            .await
+            .unwrap()
+    }
+
+    async fn mount_stateful_statements(
+        server: &MockServer,
+        delete_delay: Duration,
+    ) -> Arc<AtomicUsize> {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let closed_at: Arc<Mutex<std::collections::HashMap<String, Instant>>> = Arc::default();
+        let submit_counter = Arc::clone(&counter);
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .respond_with(move |_: &wiremock::Request| {
+                let next_id = submit_counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"statement_id": format!("stmt-{next_id}"), "status": {"state": "PENDING"}}),
+                )
+            })
+            .mount(server)
+            .await;
+        let state = Arc::clone(&closed_at);
+        Mock::given(method("GET"))
+            .and(path_regex("^/api/2.0/sql/statements/stmt-[0-9]+$"))
+            .respond_with(move |request: &wiremock::Request| {
+                let id = request.url.path().rsplit('/').next().unwrap().to_owned();
+                let closed = state.lock().unwrap().get(&id).is_some_and(|closed_at| Instant::now() >= *closed_at);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "statement_id": id,
+                    "status": {"state": if closed { "CLOSED" } else { "SUCCEEDED" }},
+                    "manifest": {"format": "ARROW_STREAM", "schema": {"column_count": 0, "columns": []},
+                                 "total_chunk_count": 0, "total_row_count": 0}
+                }))
+            })
+            .mount(server)
+            .await;
+        let state = Arc::clone(&closed_at);
+        Mock::given(method("DELETE"))
+            .and(path_regex("^/api/2.0/sql/statements/stmt-[0-9]+$"))
+            .respond_with(move |request: &wiremock::Request| {
+                let id = request.url.path().rsplit('/').next().unwrap().to_owned();
+                state
+                    .lock()
+                    .unwrap()
+                    .insert(id, Instant::now() + delete_delay);
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({}))
+                    .set_delay(delete_delay)
+            })
+            .mount(server)
+            .await;
+        counter
+    }
+
+    async fn statement_deletes(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method.as_str() == "DELETE" && request.url.path().contains("/statements/")
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn reviewer_owner_status_after_drained_close_reports_closed() {
+        let server = base_server(200).await;
+        mount_stateful_statements(&server, Duration::from_millis(400)).await;
+        let session = open(&server).await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT 1");
+        let mut owner = statement.submit().await.unwrap();
+        let mut stream = owner.await_result().await.unwrap();
+        assert!(stream.next_batch().await.unwrap().is_none());
+        let close_started = Instant::now();
+        ExecutedAsyncStatement::close(&mut owner).await.unwrap();
+        let close_ms = close_started.elapsed().as_millis();
+        let status = owner.status().await;
+        eprintln!("REVIEWER owner close_ms={close_ms} owner.status() after close = {status:?}");
+        assert!(
+            matches!(status, Ok(StatementStatus::Closed)),
+            "owner status after close: {status:?}"
+        );
+        drop(stream);
+        drop(owner);
+        drop(statement);
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reviewer_failed_session_close_still_closes_later_statements() {
+        let server = base_server(400).await;
+        mount_stateful_statements(&server, Duration::from_millis(50)).await;
+        let session = open(&server).await;
+        let mut statement = session.statement();
+        let close_result = session.close().await;
+        eprintln!("REVIEWER session.close() = {close_result:?}");
+        for drained in [true, false] {
+            let before = statement_deletes(&server).await;
+            statement.spec().sql("SELECT 1");
+            let mut owner = statement.submit().await.unwrap();
+            if drained {
+                let mut stream = owner.await_result().await.unwrap();
+                assert!(stream.next_batch().await.unwrap().is_none());
+                ExecutedAsyncStatement::close(&mut owner).await.unwrap();
+            } else {
+                drop(owner); // Drop fallback path
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let after = statement_deletes(&server).await;
+            eprintln!(
+                "REVIEWER drained={drained} statement DELETEs sent: {}",
+                after - before
+            );
+            assert_eq!(
+                after - before,
+                1,
+                "drained={drained}: statement DELETE must still be sent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_session_close_still_closes_later_statements() {
+        let server = base_server(200).await;
+        Mock::given(method("DELETE"))
+            .and(path(SESSION_PATH))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_stateful_statements(&server, Duration::from_millis(50)).await;
+        let session = open(&server).await;
+        let mut statement = session.statement();
+        let closing = tokio::spawn(session.close());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|request| {
+                        request.method.as_str() == "DELETE" && request.url.path() == SESSION_PATH
+                    })
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("session DELETE must start");
+        closing.abort();
+        assert!(closing.await.unwrap_err().is_cancelled());
+        for drained in [true, false] {
+            let before = statement_deletes(&server).await;
+            statement.spec().sql("SELECT 1");
+            let mut owner = statement.submit().await.unwrap();
+            if drained {
+                let mut stream = owner.await_result().await.unwrap();
+                assert!(stream.next_batch().await.unwrap().is_none());
+                ExecutedAsyncStatement::close(&mut owner).await.unwrap();
+            } else {
+                drop(owner);
+            }
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while statement_deletes(&server).await == before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("cancelled session close must not skip statement cleanup");
+            assert_eq!(statement_deletes(&server).await - before, 1);
+        }
     }
 }

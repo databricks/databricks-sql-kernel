@@ -623,7 +623,7 @@ impl ExecutedAsyncStatement {
         let result = async {
             self.check_read_validity()?;
             self.clear_pending_result();
-            if !self.owning {
+            if !self.owning || self.owner_released.load(Ordering::Acquire) {
                 self.session
                     .wait_for_statement_close(&self.statement_id)
                     .await;
@@ -1266,23 +1266,17 @@ impl ExecutedAsyncStatement {
             return;
         }
         let close_initiated = self.session.close_initiated_flag();
-        if close_initiated.load(Ordering::Acquire) {
+        if self.session.is_deleted() {
             return;
         }
         let pending_close = self.session.register_statement_close(&self.statement_id);
-        let budget = self.session.statement_close_budget();
         let transport = Arc::clone(self.session.transport());
         let runtime = self.session.runtime_handle().clone();
         let stmt_id = self.statement_id.clone();
         runtime.spawn(
             async move {
                 let _pending_close = pending_close;
-                let result = tokio::time::timeout(
-                    budget,
-                    transport.close_statement_in_background(&stmt_id),
-                )
-                .await
-                .unwrap_or_else(|_| Err(Error::timeout().message("background statement close timed out")));
+                let result = transport.close_statement_in_background(&stmt_id).await;
                 if let Err(error) = result {
                     if drained_close {
                         if close_initiated.load(Ordering::Acquire) {

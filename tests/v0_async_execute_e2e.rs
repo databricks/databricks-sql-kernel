@@ -73,6 +73,17 @@ async fn drained_async_close_releases_owner_and_server_statement() {
             databricks_sql_kernel::ExecutedAsyncStatement::close(&mut owner)
                 .await
                 .expect("close");
+            let attached = session
+                .attach_async_statement(&statement_id)
+                .await
+                .expect("same-session attach after close");
+            assert!(matches!(
+                attached
+                    .status()
+                    .await
+                    .expect("same-session status after close"),
+                StatementStatus::Closed
+            ));
             assert_eq!(
                 reader.status().await.unwrap_err().code,
                 ErrorCode::InvalidStatementHandle
