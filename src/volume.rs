@@ -49,10 +49,10 @@ const UPLOAD_CHUNK: usize = 256 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct VolumeOptions {
     /// Directories a PUT may read from and a GET may write to. The local path,
-    /// with symlinks resolved, must be inside one of them. On Unix the opened
-    /// file must also be the one the path still resolves to. Elsewhere the check
-    /// runs only before the file is opened, so nothing else may swap files or
-    /// links in these directories during a transfer.
+    /// with symlinks resolved, must be inside one of them, and on Unix the
+    /// opened file must also be the one the path still resolves to. The checks
+    /// assume nothing else swaps files or links in these directories during a
+    /// transfer.
     pub allowed_paths: Vec<PathBuf>,
     /// Report success when REMOVE targets an object that does not exist.
     pub remove_not_found_is_success: bool,
