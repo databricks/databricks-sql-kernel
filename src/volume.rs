@@ -81,6 +81,7 @@ pub enum VolumeCompletion {
 /// Storage access shared by a session's Volume transfers.
 pub(crate) struct Storage {
     config: HttpClientConfig,
+    revocation: Option<bool>,
     client: OnceCell<Client>,
     retry: RetryConfig,
     idle_limit: Option<Duration>,
@@ -90,11 +91,13 @@ pub(crate) struct Storage {
 impl Storage {
     pub(crate) fn new(
         config: HttpClientConfig,
+        revocation: Option<bool>,
         retry: RetryConfig,
         idle_limit: Option<Duration>,
     ) -> Self {
         Self {
             config,
+            revocation,
             client: OnceCell::new(),
             retry,
             idle_limit: idle_limit.filter(|limit| !limit.is_zero()),
@@ -128,7 +131,9 @@ impl Storage {
 
     async fn client(&self) -> Result<&Client> {
         self.client
-            .get_or_try_init(|| async { DatabricksHttpClient::storage_client(&self.config) })
+            .get_or_try_init(|| async {
+                DatabricksHttpClient::storage_client(&self.config, self.revocation)
+            })
             .await
     }
 }
@@ -886,7 +891,13 @@ mod tests {
             max_wait: Duration::ZERO,
             ..Default::default()
         };
-        Arc::new(Storage::new(HttpClientConfig::default(), retry, idle_limit)).transfer_state()
+        Arc::new(Storage::new(
+            HttpClientConfig::default(),
+            None,
+            retry,
+            idle_limit,
+        ))
+        .transfer_state()
     }
 
     fn instruction(operation: &str, url: &str, local: &Path) -> RecordBatch {
@@ -1139,6 +1150,24 @@ mod tests {
             r#"{"Authorization":"secret"}"#,
         );
         run(&state(0, None), put, dir.path(), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn storage_connections_apply_the_session_revocation_policy() {
+        let storage = Storage::new(
+            HttpClientConfig::default(),
+            Some(false),
+            RetryConfig::default(),
+            None,
+        );
+        let unsupported = crate::client::http::revocation_unsupported_message(
+            cfg!(windows),
+            cfg!(feature = "tls-rustls"),
+        );
+        assert_eq!(
+            storage.client().await.err().map(|error| error.message),
+            unsupported.map(String::from)
+        );
     }
 
     #[tokio::test]

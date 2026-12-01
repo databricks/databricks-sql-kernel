@@ -394,6 +394,7 @@ impl Session {
         );
         let storage = Arc::new(crate::volume::Storage::new(
             http_client.config().clone(),
+            http_client.revocation(),
             storage_retry,
             config.http.storage_read_timeout,
         ));

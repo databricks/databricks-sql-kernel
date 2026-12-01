@@ -390,6 +390,7 @@ mod tests {
             .unwrap();
         let storage = Arc::new(crate::volume::Storage::new(
             Default::default(),
+            None,
             Default::default(),
             None,
         ));
