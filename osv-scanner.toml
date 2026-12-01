@@ -82,6 +82,13 @@ ignoreUntil = 2027-02-28
 reason = "chrono is marked unmaintained, not vulnerable. It is part of the kernel's public API and the Arrow dependency graph; reassess replacement with the API/Arrow migration by expiry."
 
 [[IgnoredVulns]]
+id = "RUSTSEC-2026-0555"
+# Maintenance-only advisory; no reported vulnerability. Arrow's named
+# timezone support needs chrono-tz, including in Arrow 60.2.0.
+ignoreUntil = 2027-02-28
+reason = "chrono-tz is unmaintained, with no reported vulnerability. Required by Arrow for ADBC named timezones; Arrow 60.2.0 still depends on it. Reassess the Arrow timezone backend by expiry."
+
+[[IgnoredVulns]]
 id = "RUSTSEC-2026-0592"
 # The vulnerable path is `url::Url::origin()` on an attacker-controlled,
 # deeply nested `blob:` URL. The kernel never calls `Url::origin()` and does
