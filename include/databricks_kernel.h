@@ -61,15 +61,14 @@
  *   If close fails, the kernel still schedules best-effort cleanup when the
  *   consumed session handle is dropped, but the status code reports the
  *   awaited close failure to the caller.
- * - **Close the session LAST.** Because close initiates the server-side
- *   delete, any handle still open against that session — a statement /
- *   executed handle, or a metadata result stream (which holds its own
- *   session reference and remains drivable) — must be drained and closed
- *   BEFORE `kernel_session_close`. Driving such a handle afterwards issues
- *   RPCs against a session whose delete has already been initiated and
- *   will surface server errors. Order teardown: result streams → executed
- *   handles → statements → session. (Statement cancellers are not in this
- *   chain — freeing one drives no RPC; see the next bullet.)
+ * - **Close the session LAST.** `kernel_session_close` initiates server-side
+ *   deletion even if handles retain client-side session state. For statements,
+ *   drain and close result streams, then close executed handles, then
+ *   statements. Close metadata operations and metadata result streams,
+ *   whether returned directly or transferred from an operation, before
+ *   closing the session. RPCs issued after session close will surface
+ *   server errors. (Freeing a statement canceller drives no RPC. See the
+ *   next bullet.)
  * - **Free statement cancellers too.** A `kernel_statement_canceller_t`
  *   holds its own session reference, so a leaked canceller pins the
  *   client-side session (and its connection pool) past
@@ -1150,9 +1149,10 @@ KernelStatusCode kernel_metadata_procedure_columns(kernel_session_t* session, co
                                                    kernel_result_stream_t** out);
 
 /* Submit pollable versions of the metadata calls above. Inputs are copied
- * during submit, and the operation owns the session state it needs. The session
- * handle must be valid throughout submit. A successfully submitted operation
- * must be closed even if it fails or is canceled.
+ * during submit, and the operation owns the client-side session state it needs.
+ * The session handle must be valid throughout submit. Before
+ * `kernel_session_close`, close every successfully submitted operation
+ * (including after failure or cancellation) and any transferred stream.
  * Argument validation failures may be reported through the operation's status. */
 /* Succeeded means the current catalog value has been read and the lookup
  * statement's close attempt has finished. The result is an in-memory single
