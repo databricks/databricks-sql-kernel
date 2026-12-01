@@ -33,7 +33,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::runtime::Builder;
 
 /// Python-facing session handle.
 ///
@@ -650,20 +649,8 @@ impl Session {
             None
         };
 
-        // One tokio runtime per session. Multi-thread so CloudFetch
-        // chunk downloads can overlap with the main poll loop. Worker
-        // count left to tokio's default (logical CPU count).
-        let runtime = Arc::new(KernelRuntime::new(
-            Builder::new_multi_thread()
-                .enable_all()
-                .thread_name("dbx-sql-kernel")
-                .build()
-                .map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "failed to build tokio runtime: {e}"
-                    ))
-                })?,
-        ));
+        // One tokio runtime per session.
+        let runtime = Arc::new(KernelRuntime::build()?);
 
         // `Session::open` is async and grabs the current tokio handle.
         // Drive it on the runtime; the macro detaches the GIL for the
