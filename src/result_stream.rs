@@ -675,7 +675,10 @@ impl ResultStream {
     /// while copying into an existing file can leave it partly written. A
     /// call abandoned mid-transfer makes later calls return `Cancelled`. A result
     /// from [`Session::attach_async_statement`](crate::Session::attach_async_statement)
-    /// cannot transfer and returns an error. A PUT of
+    /// cannot transfer and returns an error. Keep an
+    /// [`ExecutedAsyncStatement`](crate::ExecutedAsyncStatement) open until its
+    /// transfer finishes: cancelling, closing or dropping it stops the transfer.
+    /// A PUT of
     /// caller-supplied bytes returns `NeedsInputStream` until called with
     /// `input_bytes`. Cancelling stops the transfer but cannot undo a PUT or
     /// REMOVE that storage already applied.

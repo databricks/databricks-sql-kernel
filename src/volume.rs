@@ -49,7 +49,9 @@ const UPLOAD_CHUNK: usize = 256 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct VolumeOptions {
     /// Directories a PUT may read from and a GET may write to. The local path,
-    /// with symlinks resolved, must be inside one of them.
+    /// with symlinks resolved, must be inside one of them. The check runs before
+    /// the file is opened, so nothing else may swap files or links in these
+    /// directories during a transfer.
     pub allowed_paths: Vec<PathBuf>,
     /// Report success when REMOVE targets an object that does not exist.
     pub remove_not_found_is_success: bool,
@@ -1125,7 +1127,7 @@ mod tests {
         // (operation, scheme, bytes the peer trickles before stalling, expected to finish).
         // The peer never answers a TLS handshake, so the https row stalls connection setup.
         for (operation, scheme, sent, finishes) in [
-            ("GET", "http", 5, true),
+            ("GET", "http", 15, true),
             ("GET", "http", 1, false),
             ("PUT", "http", 0, false),
             ("GET", "https", 0, false),
@@ -1137,7 +1139,7 @@ mod tests {
                 if sent > 0 {
                     assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
                     socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n")
                         .await
                         .unwrap();
                     for _ in 0..sent {
@@ -1164,7 +1166,7 @@ mod tests {
             peer.abort();
             if finishes {
                 result.unwrap();
-                assert_eq!(std::fs::read(&destination).unwrap(), b"xxxxx");
+                assert_eq!(std::fs::read(&destination).unwrap(), vec![b'x'; 15]);
             } else {
                 let error = result.unwrap_err();
                 assert_eq!(
