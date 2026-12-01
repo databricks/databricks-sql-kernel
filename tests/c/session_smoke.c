@@ -443,23 +443,37 @@ static void test_metadata_operation_symbols(void) {
   KernelStatementStatusKind status = KernelStatementStatusKind_Succeeded;
   CHECK(kernel_metadata_submit_list_catalogs(NULL, &op) == KernelStatusCode_InvalidArgument && op == NULL,
         "catalogs submit rejects a null session and clears output");
-  CHECK(kernel_metadata_submit_current_catalog(NULL, &op) == KernelStatusCode_InvalidArgument,
-        "current catalog submit rejects a null session");
-  CHECK(kernel_metadata_submit_list_schemas(NULL, NULL, NULL, &op) == KernelStatusCode_InvalidArgument,
-        "schemas submit rejects a null session");
-  CHECK(kernel_metadata_submit_list_tables(NULL, NULL, NULL, NULL, NULL, &op) == KernelStatusCode_InvalidArgument,
-        "tables submit rejects a null session");
-  CHECK(kernel_metadata_submit_list_columns(NULL, NULL, NULL, NULL, NULL, &op) == KernelStatusCode_InvalidArgument,
-        "columns submit rejects a null session");
-  CHECK(kernel_metadata_submit_primary_keys(NULL, NULL, NULL, NULL, &op) == KernelStatusCode_InvalidArgument,
-        "primary keys submit rejects a null session");
+  op = (kernel_metadata_operation_t*)0x1;
+  CHECK(kernel_metadata_submit_current_catalog(NULL, &op) == KernelStatusCode_InvalidArgument && op == NULL,
+        "current catalog submit rejects a null session and clears output");
+  op = (kernel_metadata_operation_t*)0x1;
+  CHECK(kernel_metadata_submit_list_schemas(NULL, NULL, NULL, &op) ==
+            KernelStatusCode_InvalidArgument && op == NULL,
+        "schemas submit rejects a null session and clears output");
+  op = (kernel_metadata_operation_t*)0x1;
+  CHECK(kernel_metadata_submit_list_tables(NULL, NULL, NULL, NULL, NULL, &op) ==
+            KernelStatusCode_InvalidArgument && op == NULL,
+        "tables submit rejects a null session and clears output");
+  op = (kernel_metadata_operation_t*)0x1;
+  CHECK(kernel_metadata_submit_list_columns(NULL, NULL, NULL, NULL, NULL, &op) ==
+            KernelStatusCode_InvalidArgument && op == NULL,
+        "columns submit rejects a null session and clears output");
+  op = (kernel_metadata_operation_t*)0x1;
+  CHECK(kernel_metadata_submit_primary_keys(NULL, NULL, NULL, NULL, &op) ==
+            KernelStatusCode_InvalidArgument && op == NULL,
+        "primary keys submit rejects a null session and clears output");
+  op = (kernel_metadata_operation_t*)0x1;
   CHECK(kernel_metadata_submit_foreign_keys(NULL, NULL, NULL, NULL, NULL, NULL, NULL, &op) ==
-            KernelStatusCode_InvalidArgument,
-        "foreign keys submit rejects a null session");
-  CHECK(kernel_metadata_submit_procedures(NULL, NULL, NULL, NULL, &op) == KernelStatusCode_InvalidArgument,
-        "procedures submit rejects a null session");
-  CHECK(kernel_metadata_submit_procedure_columns(NULL, NULL, NULL, NULL, NULL, &op) == KernelStatusCode_InvalidArgument,
-        "procedure columns submit rejects a null session");
+            KernelStatusCode_InvalidArgument && op == NULL,
+        "foreign keys submit rejects a null session and clears output");
+  op = (kernel_metadata_operation_t*)0x1;
+  CHECK(kernel_metadata_submit_procedures(NULL, NULL, NULL, NULL, &op) ==
+            KernelStatusCode_InvalidArgument && op == NULL,
+        "procedures submit rejects a null session and clears output");
+  op = (kernel_metadata_operation_t*)0x1;
+  CHECK(kernel_metadata_submit_procedure_columns(NULL, NULL, NULL, NULL, NULL, &op) ==
+            KernelStatusCode_InvalidArgument && op == NULL,
+        "procedure columns submit rejects a null session and clears output");
   CHECK(kernel_metadata_operation_status(NULL, &status) == KernelStatusCode_InvalidArgument,
         "metadata status rejects a null operation");
   CHECK(kernel_metadata_operation_get_result_stream(NULL, &stream) == KernelStatusCode_InvalidArgument && stream == NULL,
