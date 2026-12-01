@@ -49,9 +49,10 @@ const UPLOAD_CHUNK: usize = 256 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct VolumeOptions {
     /// Directories a PUT may read from and a GET may write to. The local path,
-    /// with symlinks resolved, must be inside one of them. The check runs before
-    /// the file is opened, so nothing else may swap files or links in these
-    /// directories during a transfer.
+    /// with symlinks resolved, must be inside one of them. On Unix the opened
+    /// file must also be the one the path still resolves to. Elsewhere the check
+    /// runs only before the file is opened, so nothing else may swap files or
+    /// links in these directories during a transfer.
     pub allowed_paths: Vec<PathBuf>,
     /// Report success when REMOVE targets an object that does not exist.
     pub remove_not_found_is_success: bool,
@@ -97,7 +98,7 @@ impl Storage {
             config,
             client: OnceCell::new(),
             retry,
-            idle_limit,
+            idle_limit: idle_limit.filter(|limit| !limit.is_zero()),
             cancellation: CancellationToken::new(),
         }
     }
@@ -549,6 +550,7 @@ async fn prepare(
             let name = requested.to_string_lossy().into_owned();
             let local_error = |e| local_error(e, &name);
             let mut file = std::fs::File::open(&path).map_err(local_error)?;
+            confirm_opened(&file, &requested, &roots)?;
             let metadata = file.metadata().map_err(local_error)?;
             if metadata.is_file() && metadata.len() > 0 {
                 return Ok(Local::Upload(Upload::File {
@@ -567,7 +569,10 @@ async fn prepare(
             let name = requested.to_string_lossy().into_owned();
             let local_error = |e| local_error(e, &name);
             let existing = match std::fs::OpenOptions::new().write(true).open(&path) {
-                Ok(file) => Some(file),
+                Ok(file) => {
+                    confirm_opened(&file, &requested, &roots)?;
+                    Some(file)
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(local_error(error)),
             };
@@ -640,11 +645,15 @@ impl Local {
             let local_error = |e| local_error(e, &name);
             let mut file = match existing {
                 Some(file) => file,
-                None => std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(allowed_path(&requested, &roots)?)
-                    .map_err(local_error)?,
+                None => {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(allowed_path(&requested, &roots)?)
+                        .map_err(local_error)?;
+                    confirm_opened(&file, &requested, &roots)?;
+                    file
+                }
             };
             temp.rewind().map_err(local_error)?;
             let length = std::io::copy(&mut temp, &mut file).map_err(local_error)?;
@@ -751,12 +760,37 @@ fn allowed_path(requested: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
     {
         Ok(path)
     } else {
-        Err(Error::invalid_argument()
-            .with_error_code("VOLUME_PATH_NOT_ALLOWED")
-            .message(format!(
-                "Local file path is outside the configured allowed roots: {name}"
-            )))
+        Err(path_not_allowed(&name))
     }
+}
+
+fn path_not_allowed(name: &str) -> Error {
+    Error::invalid_argument()
+        .with_error_code("VOLUME_PATH_NOT_ALLOWED")
+        .message(format!(
+            "Local file path is outside the configured allowed roots: {name}"
+        ))
+}
+
+/// Fails unless `file` is the file `requested` resolves to now, inside the
+/// allowed roots, so a link swapped in after the check cannot redirect the open.
+#[cfg(unix)]
+fn confirm_opened(file: &std::fs::File, requested: &Path, roots: &[PathBuf]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let name = requested.to_string_lossy();
+    let current =
+        std::fs::metadata(allowed_path(requested, roots)?).map_err(|e| local_error(e, &name))?;
+    let opened = file.metadata().map_err(|e| local_error(e, &name))?;
+    if (opened.dev(), opened.ino()) == (current.dev(), current.ino()) {
+        Ok(())
+    } else {
+        Err(path_not_allowed(&name))
+    }
+}
+
+#[cfg(not(unix))]
+fn confirm_opened(_: &std::fs::File, _: &Path, _: &[PathBuf]) -> Result<()> {
+    Ok(())
 }
 
 /// `path` made absolute with symlinks resolved. Trailing components that do
@@ -1124,13 +1158,15 @@ mod tests {
         let source = dir.path().join("source");
         std::fs::write(&source, vec![b'x'; 16 * 1024 * 1024]).unwrap();
         let destination = dir.path().join("destination");
-        // (operation, scheme, bytes the peer trickles before stalling, expected to finish).
-        // The peer never answers a TLS handshake, so the https row stalls connection setup.
-        for (operation, scheme, sent, finishes) in [
-            ("GET", "http", 15, true),
-            ("GET", "http", 1, false),
-            ("PUT", "http", 0, false),
-            ("GET", "https", 0, false),
+        // (operation, scheme, bytes the peer trickles before stalling, idle limit in ms,
+        // expected to finish). Zero sets no limit. The peer never answers a TLS
+        // handshake, so the https row stalls connection setup.
+        for (operation, scheme, sent, limit, finishes) in [
+            ("GET", "http", 15, 500, true),
+            ("GET", "http", 15, 0, true),
+            ("GET", "http", 1, 500, false),
+            ("PUT", "http", 0, 500, false),
+            ("GET", "https", 0, 500, false),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("{scheme}://{}", listener.local_addr().unwrap());
@@ -1157,7 +1193,7 @@ mod tests {
             };
             let transfer = instruction(operation, &url, local);
             let result = run(
-                &state(0, Some(Duration::from_millis(500))),
+                &state(0, Some(Duration::from_millis(limit))),
                 transfer,
                 dir.path(),
                 None,
@@ -1279,6 +1315,33 @@ mod tests {
             Some("VOLUME_PATH_NOT_ALLOWED")
         );
         assert!(!outside.join("file").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_opened_file_must_be_the_one_its_path_still_resolves_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, outside) = (dir.path().join("root"), dir.path().join("outside"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let (file, secret) = (root.join("file"), outside.join("secret"));
+        std::fs::write(&file, b"file").unwrap();
+        std::fs::write(&secret, b"secret").unwrap();
+        let roots = [root];
+        confirm_opened(&std::fs::File::open(&file).unwrap(), &file, &roots).unwrap();
+        let not_allowed = |opened: &std::fs::File| {
+            confirm_opened(opened, &file, &roots)
+                .unwrap_err()
+                .error_code
+                .unwrap()
+        };
+        // The open followed a link to `secret` that was swapped back before the check.
+        let followed = std::fs::File::open(&secret).unwrap();
+        assert_eq!(not_allowed(&followed), "VOLUME_PATH_NOT_ALLOWED");
+        // The link is still in place.
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&secret, &file).unwrap();
+        assert_eq!(not_allowed(&followed), "VOLUME_PATH_NOT_ALLOWED");
     }
 
     #[tokio::test]

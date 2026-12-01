@@ -168,7 +168,7 @@ until implemented) and `External` (a caller-supplied `TokenProvider`).
 | Field | Description | Default |
 |-------|-------------|---------|
 | `request_timeout` | Per-request timeout (connect + body). Does not apply to Volume file transfers. | `120s` |
-| `storage_read_timeout` | Volume file transfers fail after this long without progress; `None` sets no limit. | `Some(900s)` |
+| `storage_read_timeout` | Volume file transfers fail after this long without progress; `None` or zero sets no limit. | `Some(900s)` |
 | `overall_timeout` | Maximum total time across retries for one logical RPC. | `900s` |
 | `pool_max_idle_per_host` | Connection-pool size (max idle warm sockets per host). Raise for bursty concurrent workloads. | `100` |
 | `retry_min_wait` | Minimum backoff between retries; also the floor for a server `Retry-After` and the base of exponential backoff (`min_wait × 2^attempt`). | `1s` |

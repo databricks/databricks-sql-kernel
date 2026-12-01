@@ -690,18 +690,21 @@ impl ResultStream {
         let Some(volume) = self.volume.clone() else {
             return Ok(crate::volume::VolumeCompletion::NotVolume);
         };
-        if let Some(outcome) = volume.outcome() {
-            return outcome;
-        }
-        if self.current.is_some() || self.exhausted {
-            return Err(Error::invalid_state()
-                .message("complete_volume_operation must be called before reading result rows"));
-        }
-        let instruction = self
-            .peek_first_batch()
-            .await
-            .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
-        let result = volume.complete(instruction, options, input_bytes).await;
+        let result = match volume.outcome() {
+            Some(outcome) => outcome,
+            None => {
+                if self.current.is_some() || self.exhausted {
+                    return Err(Error::invalid_state().message(
+                        "complete_volume_operation must be called before reading result rows",
+                    ));
+                }
+                let instruction = self
+                    .peek_first_batch()
+                    .await
+                    .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
+                volume.complete(instruction, options, input_bytes).await
+            }
+        };
         if let Err(error) = &result {
             self.finalize_telemetry(Some(error));
         }

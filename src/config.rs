@@ -944,8 +944,8 @@ pub struct HttpConfig {
     pub request_timeout: Duration,
 
     /// Idle limit for Volume file transfers, which `request_timeout` does not
-    /// bound: a transfer fails after this long without progress. `None` sets
-    /// no limit.
+    /// bound: a transfer fails after this long without progress. `None` or
+    /// zero sets no limit.
     pub storage_read_timeout: Option<Duration>,
 
     /// Maximum total time across retries for a single logical RPC.
