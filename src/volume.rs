@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{watch, OnceCell};
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
@@ -43,6 +43,8 @@ use tokio_util::sync::CancellationToken;
 const MAX_REDIRECTS: usize = 10;
 const ERROR_BODY_LIMIT: usize = 4096;
 const UPLOAD_CHUNK: usize = 256 * 1024;
+#[cfg(unix)]
+const PIPE_READER_POLL: Duration = Duration::from_millis(50);
 
 /// Caller settings for a Volume file transfer.
 #[non_exhaustive]
@@ -313,7 +315,9 @@ impl VolumeState {
         ))
     }
 
-    /// Writes a GET response body to the download's temporary file.
+    /// Writes a GET response body to the download's temporary file, or to its
+    /// pipe or device. Bytes a pipe or device already took cannot be taken
+    /// back, so a failure after the first write is not retried.
     async fn receive(
         &self,
         mut response: Response,
@@ -324,22 +328,103 @@ impl VolumeState {
             return Ok(());
         };
         let local_error = |e| local_error(e, &download.name);
-        let mut file = tokio::fs::File::from_std(download.temp.try_clone().map_err(local_error)?);
-        file.set_len(0).await.map_err(local_error)?;
-        file.rewind().await.map_err(local_error)?;
+        let mut temp_file;
+        #[cfg(unix)]
+        let mut stream;
+        let (sink, rewindable): (&mut (dyn AsyncWrite + Send + Unpin), bool) =
+            match &download.destination {
+                Destination::Existing { temp, .. } | Destination::New { temp, .. } => {
+                    temp_file = tokio::fs::File::from_std(temp.try_clone().map_err(local_error)?);
+                    temp_file.set_len(0).await.map_err(local_error)?;
+                    temp_file.rewind().await.map_err(local_error)?;
+                    (&mut temp_file, true)
+                }
+                #[cfg(unix)]
+                Destination::Stream {
+                    fifo,
+                    requested,
+                    roots,
+                    writer,
+                } => {
+                    stream = writer.lock().await;
+                    if stream.is_none() {
+                        *stream = Some(
+                            self.open_stream(requested, roots, *fifo, &download.name)
+                                .await?,
+                        );
+                    }
+                    (stream.as_mut().expect("opened above").as_mut(), false)
+                }
+            };
         let (_, mut no_progress) = watch::channel(());
-        while let Some(chunk) = self
-            .idle_bounded(&mut no_progress, async {
-                response
-                    .chunk()
-                    .await
-                    .map_err(|e| storage_error(e, strategy))
-            })
-            .await?
-        {
-            file.write_all(&chunk).await.map_err(local_error)?;
+        let mut written = false;
+        let result = async {
+            while let Some(chunk) = self
+                .idle_bounded(&mut no_progress, async {
+                    response
+                        .chunk()
+                        .await
+                        .map_err(|e| storage_error(e, strategy))
+                })
+                .await?
+            {
+                self.idle_bounded(&mut no_progress, async {
+                    sink.write_all(&chunk).await.map_err(local_error)
+                })
+                .await?;
+                written = true;
+            }
+            sink.flush().await.map_err(local_error)
         }
-        file.flush().await.map_err(local_error)
+        .await;
+        result.map_err(|error| {
+            if written && !rewindable {
+                error.with_retryable(false)
+            } else {
+                error
+            }
+        })
+    }
+
+    /// Opens a GET's pipe or device. A pipe refuses a non-blocking open until
+    /// it has a reader, so the open is retried until one appears, the idle
+    /// limit passes or the transfer is cancelled.
+    #[cfg(unix)]
+    async fn open_stream(
+        &self,
+        requested: &Path,
+        roots: &[PathBuf],
+        fifo: bool,
+        name: &str,
+    ) -> Result<Box<dyn AsyncWrite + Send + Unpin>> {
+        let path = allowed_path(requested, roots)?;
+        let local_error = |e| local_error(e, name);
+        if !fifo {
+            let device = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .await
+                .map_err(local_error)?;
+            return Ok(Box::new(device));
+        }
+        let wait_for_reader = async {
+            loop {
+                match tokio::net::unix::pipe::OpenOptions::new().open_sender(&path) {
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                        tokio::time::sleep(PIPE_READER_POLL).await
+                    }
+                    result => return result,
+                }
+            }
+        };
+        let sender = match self.storage.idle_limit {
+            Some(limit) => tokio::time::timeout(limit, wait_for_reader)
+                .await
+                .unwrap_or_else(|_| Err(std::io::Error::from_raw_os_error(libc::ENXIO))),
+            None => wait_for_reader.await,
+        }
+        .map_err(local_error)?;
+        Ok(Box::new(sender))
     }
 
     async fn http_failure(
@@ -531,23 +616,36 @@ enum Upload {
     Bytes(Bytes),
 }
 
-/// A GET downloads to `temp`, so a failed download leaves the destination
-/// unchanged.
 struct Download {
-    temp: std::fs::File,
     destination: Destination,
     name: String,
 }
 
+/// A GET into a file downloads to `temp` first, so a failed download leaves
+/// the file unchanged.
 enum Destination {
-    /// Overwritten with a copy of the download, keeping the file itself.
-    Existing(std::fs::File),
+    /// Overwritten with a copy of `temp`, keeping the file itself.
+    Existing {
+        file: std::fs::File,
+        temp: std::fs::File,
+    },
     /// `temp`, renamed into place after its path is checked against the
     /// allowed roots again.
     New {
-        temp: tempfile::TempPath,
+        temp: std::fs::File,
+        path: tempfile::TempPath,
         requested: PathBuf,
         roots: Vec<PathBuf>,
+    },
+    /// A pipe or character device, written as the download arrives. It is
+    /// opened once, for the first response, and kept open across retries so
+    /// its reader does not see an early end.
+    #[cfg(unix)]
+    Stream {
+        fifo: bool,
+        requested: PathBuf,
+        roots: Vec<PathBuf>,
+        writer: tokio::sync::Mutex<Option<Box<dyn AsyncWrite + Send + Unpin>>>,
     },
 }
 
@@ -566,7 +664,11 @@ async fn prepare(
             let local_error = |e| local_error(e, &name);
             let metadata = std::fs::metadata(&path).map_err(local_error)?;
             if !metadata.is_file() {
-                return Err(not_a_regular_file(&metadata, &name));
+                return Err(unsupported_file(
+                    &metadata,
+                    &name,
+                    "A Volume PUT reads regular files only",
+                ));
             }
             let mut file = std::fs::File::open(&path).map_err(local_error)?;
             if metadata.len() > 0 {
@@ -588,11 +690,8 @@ async fn prepare(
             let parent = path
                 .parent()
                 .ok_or_else(|| invalid("Invalid Volume local file"))?;
-            let (temp, destination) = match std::fs::metadata(&path) {
-                Ok(metadata) if !metadata.is_file() => {
-                    return Err(not_a_regular_file(&metadata, &name))
-                }
-                Ok(_) => {
+            let destination = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {
                     let file = std::fs::OpenOptions::new()
                         .write(true)
                         .open(&path)
@@ -604,7 +703,25 @@ async fn prepare(
                         temp => temp,
                     }
                     .map_err(local_error)?;
-                    (temp, Destination::Existing(file))
+                    Destination::Existing { file, temp }
+                }
+                #[cfg(unix)]
+                Ok(metadata) if is_stream(&metadata) => Destination::Stream {
+                    fifo: std::os::unix::fs::FileTypeExt::is_fifo(&metadata.file_type()),
+                    requested,
+                    roots,
+                    writer: tokio::sync::Mutex::new(None),
+                },
+                Ok(metadata) => {
+                    return Err(unsupported_file(
+                        &metadata,
+                        &name,
+                        if cfg!(unix) {
+                            "A Volume GET writes regular files, pipes and character devices only"
+                        } else {
+                            "A Volume GET writes regular files only"
+                        },
+                    ))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     let mut builder = tempfile::Builder::new();
@@ -615,22 +732,16 @@ async fn prepare(
                         .tempfile_in(parent)
                         .map_err(local_error)?
                         .into_parts();
-                    (
+                    Destination::New {
                         temp,
-                        Destination::New {
-                            temp: path,
-                            requested,
-                            roots,
-                        },
-                    )
+                        path,
+                        requested,
+                        roots,
+                    }
                 }
                 Err(error) => return Err(local_error(error)),
             };
-            Ok(Local::Download(Download {
-                temp,
-                destination,
-                name,
-            }))
+            Ok(Local::Download(Download { destination, name }))
         }
         Operation::Remove => Ok(Local::Remove),
     })
@@ -666,24 +777,20 @@ impl Local {
     }
 
     async fn publish(self) -> Result<()> {
-        let Local::Download(Download {
-            mut temp,
-            destination,
-            name,
-        }) = self
-        else {
+        let Local::Download(Download { destination, name }) = self else {
             return Ok(());
         };
         tokio::task::spawn_blocking(move || {
             let local_error = |e| local_error(e, &name);
             match destination {
-                Destination::Existing(mut file) => {
+                Destination::Existing { mut file, mut temp } => {
                     temp.rewind().map_err(local_error)?;
                     let length = std::io::copy(&mut temp, &mut file).map_err(local_error)?;
                     file.set_len(length).map_err(local_error)
                 }
                 Destination::New {
-                    temp: path,
+                    temp,
+                    path,
                     requested,
                     roots,
                 } => {
@@ -691,6 +798,8 @@ impl Local {
                     path.persist_noclobber(allowed_path(&requested, &roots)?)
                         .map_err(|e| local_error(e.error))
                 }
+                #[cfg(unix)]
+                Destination::Stream { .. } => Ok(()),
             }
         })
         .await
@@ -799,10 +908,10 @@ fn allowed_path(requested: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
     }
 }
 
-/// Transfers use regular files only: a pipe or device has no length to send
-/// and can block the open indefinitely. A directory gets the error the OS
+/// A PUT needs the length a regular file has. A GET also writes into a pipe
+/// or character device (see `is_stream`). A directory gets the error the OS
 /// gives for reading or writing one.
-fn not_a_regular_file(metadata: &std::fs::Metadata, name: &str) -> Error {
+fn unsupported_file(metadata: &std::fs::Metadata, name: &str, allowed: &str) -> Error {
     let error = if metadata.is_dir() {
         #[cfg(unix)]
         let error = std::io::Error::from_raw_os_error(libc::EISDIR);
@@ -810,12 +919,18 @@ fn not_a_regular_file(metadata: &std::fs::Metadata, name: &str) -> Error {
         let error = std::io::Error::from(std::io::ErrorKind::IsADirectory);
         error
     } else {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Volume transfers use regular files only",
-        )
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, allowed)
     };
     local_error(error, name)
+}
+
+/// A pipe or character device, which a GET writes as the download arrives.
+/// Block devices and sockets are refused.
+#[cfg(unix)]
+fn is_stream(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let file_type = metadata.file_type();
+    file_type.is_fifo() || file_type.is_char_device()
 }
 
 /// `path` made absolute with symlinks resolved. Trailing components that do
@@ -1404,33 +1519,133 @@ mod tests {
         }
     }
 
-    #[tokio::test]
     #[cfg(unix)]
-    async fn pipes_are_refused_without_waiting_for_the_other_end() {
-        let server = MockServer::start().await;
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("fifo");
+    fn mkfifo(path: &Path) {
         assert!(std::process::Command::new("mkfifo")
-            .arg(&fifo)
+            .arg(path)
             .status()
             .unwrap()
             .success());
-        for operation in ["PUT", "GET"] {
-            let transfer = instruction(operation, &server.uri(), &fifo);
-            let error = tokio::time::timeout(
-                Duration::from_secs(10),
-                run(&state(0, None), transfer, dir.path(), None),
-            )
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_get_writes_into_pipes_and_devices_but_a_put_reads_only_files() {
+        let payload = b"\0\xffvolume bytes".to_vec();
+        let server = MockServer::start().await;
+        Mock::given(path("/large"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 1 << 20]))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        mkfifo(&fifo);
+
+        // A PUT needs the source's length, so it refuses a pipe without opening it.
+        let put = instruction("PUT", &server.uri(), &fifo);
+        let error = run(&state(0, None), put, dir.path(), None)
             .await
-            .expect("a pipe must not block the open")
             .unwrap_err();
-            assert_eq!(
-                error.error_code.as_deref(),
-                Some("VOLUME_LOCAL_FILE_ERROR"),
-                "{operation}"
-            );
-        }
+        assert_eq!(error.error_code.as_deref(), Some("VOLUME_LOCAL_FILE_ERROR"));
         assert!(server.received_requests().await.unwrap().is_empty());
+
+        // A GET waits for a reader that arrives after the download starts.
+        let reader = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::read(fifo).unwrap()
+            })
+        };
+        let get = instruction("GET", &server.uri(), &fifo);
+        run(&state(0, None), get, dir.path(), None).await.unwrap();
+        assert_eq!(reader.join().unwrap(), payload);
+
+        // With no reader, it stops waiting at the idle limit.
+        let get = instruction("GET", &server.uri(), &fifo);
+        let error = run(
+            &state(0, Some(Duration::from_millis(300))),
+            get,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.local_error.unwrap().raw_os_error, Some(libc::ENXIO));
+
+        // A reader that stops reading also stops the transfer at the idle limit.
+        let stalled = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                let _held = std::fs::File::open(fifo).unwrap();
+                std::thread::sleep(Duration::from_secs(2));
+            })
+        };
+        let get = instruction("GET", &format!("{}/large", server.uri()), &fifo);
+        let error = run(
+            &state(0, Some(Duration::from_millis(300))),
+            get,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message.contains("made no progress"),
+            "{}",
+            error.message
+        );
+        stalled.join().unwrap();
+
+        let get = instruction("GET", &server.uri(), Path::new("/dev/null"));
+        run(&state(0, None), get, Path::new("/dev"), None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_download_cut_off_after_bytes_reach_a_pipe_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        mkfifo(&fifo);
+        // (destination, requests with two retries allowed)
+        for (destination, requests) in [(dir.path().join("file"), 3), (fifo.clone(), 1)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let peer = tokio::spawn({
+                let accepted = Arc::clone(&accepted);
+                async move {
+                    loop {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+                        socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+            let reader = (destination == fifo).then(|| {
+                let fifo = fifo.clone();
+                std::thread::spawn(move || std::fs::read(fifo).unwrap())
+            });
+            let get = instruction("GET", &url, &destination);
+            run(&state(2, None), get, dir.path(), None)
+                .await
+                .unwrap_err();
+            peer.abort();
+            assert_eq!(accepted.load(Ordering::SeqCst), requests, "{destination:?}");
+            if let Some(reader) = reader {
+                assert_eq!(reader.join().unwrap(), b"abc");
+            }
+        }
     }
 
     #[tokio::test]

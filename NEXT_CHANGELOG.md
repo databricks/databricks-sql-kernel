@@ -26,7 +26,8 @@ changes go in their respective binding's NEXT_CHANGELOG.
   runs the file transfer for a result the server marks as a Volume operation.
   Local paths, with symlinks resolved, must be inside the caller's allowed
   directories. `HttpConfig::storage_read_timeout` limits how long a transfer
-  may go without progress (15 minutes by default).
+  may go without progress (15 minutes by default). On Unix a GET can also
+  write into an existing pipe or character device as the download arrives.
 
 ### Changed
 

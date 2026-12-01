@@ -673,15 +673,18 @@ impl ResultStream {
     /// Call before reading rows; the instruction row stays readable. A GET
     /// writes the object's content: a gzip `Content-Encoding` is decoded,
     /// because it marks the stored bytes as a compressed form of that content.
-    /// A GET replaces the destination only after the download succeeds; a
+    /// A GET into a file replaces it only after the download succeeds; a
     /// failure while copying into an existing file can leave it partly written.
+    /// On Unix a GET also writes into an existing pipe or character device as
+    /// the download arrives: a pipe waits for a reader up to the idle limit, and
+    /// a failure after the first bytes reach it is not retried.
     /// A call abandoned mid-transfer makes later calls return `Cancelled`. A
     /// result from [`Session::attach_async_statement`](crate::Session::attach_async_statement)
     /// cannot transfer and returns an error. Keep an
     /// [`ExecutedAsyncStatement`](crate::ExecutedAsyncStatement) open until its
     /// transfer finishes: cancelling, closing or dropping it stops the transfer.
-    /// Local files must be regular files. A PUT of caller-supplied bytes, such
-    /// as a pipe's content, returns `NeedsInputStream` until called with
+    /// A PUT reads a regular file. A PUT of caller-supplied bytes, such as a
+    /// pipe's content, returns `NeedsInputStream` until called with
     /// `input_bytes`. Cancelling stops the transfer but cannot undo a PUT
     /// or REMOVE that storage already applied.
     pub async fn complete_volume_operation(
