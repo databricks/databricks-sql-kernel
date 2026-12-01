@@ -284,7 +284,9 @@ impl VolumeState {
             if let Some(next) = redirect_target(response.status(), location, &url, &method)
                 .map_err(|e| (e, None))?
             {
-                if next.origin() != url.origin() {
+                if (next.scheme(), next.host_str(), next.port_or_known_default())
+                    != (url.scheme(), url.host_str(), url.port_or_known_default())
+                {
                     for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
                         headers.remove(name);
                     }
@@ -529,15 +531,24 @@ enum Upload {
     Bytes(Bytes),
 }
 
-/// A GET downloads to `temp` and copies it to the destination only after
-/// success, so a failed download leaves an existing file unchanged. A new
-/// destination is checked against the allowed roots again when it is created.
+/// A GET downloads to `temp`, so a failed download leaves the destination
+/// unchanged.
 struct Download {
     temp: std::fs::File,
-    existing: Option<std::fs::File>,
-    requested: PathBuf,
-    roots: Vec<PathBuf>,
+    destination: Destination,
     name: String,
+}
+
+enum Destination {
+    /// Overwritten with a copy of the download, keeping the file itself.
+    Existing(std::fs::File),
+    /// `temp`, renamed into place after its path is checked against the
+    /// allowed roots again.
+    New {
+        temp: tempfile::TempPath,
+        requested: PathBuf,
+        roots: Vec<PathBuf>,
+    },
 }
 
 async fn prepare(
@@ -574,37 +585,50 @@ async fn prepare(
             let path = allowed_path(&requested, &roots)?;
             let name = requested.to_string_lossy().into_owned();
             let local_error = |e| local_error(e, &name);
-            let existing = match std::fs::metadata(&path) {
-                Ok(metadata) if !metadata.is_file() => {
-                    return Err(not_a_regular_file(&metadata, &name))
-                }
-                Ok(_) => Some(
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&path)
-                        .map_err(local_error)?,
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(local_error(error)),
-            };
             let parent = path
                 .parent()
                 .ok_or_else(|| invalid("Invalid Volume local file"))?;
-            let temp = match tempfile::tempfile_in(parent) {
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::PermissionDenied
-                        && existing.is_some() =>
-                {
-                    tempfile::tempfile()
+            let (temp, destination) = match std::fs::metadata(&path) {
+                Ok(metadata) if !metadata.is_file() => {
+                    return Err(not_a_regular_file(&metadata, &name))
                 }
-                temp => temp,
-            }
-            .map_err(local_error)?;
+                Ok(_) => {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .map_err(local_error)?;
+                    let temp = match tempfile::tempfile_in(parent) {
+                        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                            tempfile::tempfile()
+                        }
+                        temp => temp,
+                    }
+                    .map_err(local_error)?;
+                    (temp, Destination::Existing(file))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let mut builder = tempfile::Builder::new();
+                    // The mode a newly created file gets, rather than owner-only.
+                    #[cfg(unix)]
+                    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+                    let (temp, path) = builder
+                        .tempfile_in(parent)
+                        .map_err(local_error)?
+                        .into_parts();
+                    (
+                        temp,
+                        Destination::New {
+                            temp: path,
+                            requested,
+                            roots,
+                        },
+                    )
+                }
+                Err(error) => return Err(local_error(error)),
+            };
             Ok(Local::Download(Download {
                 temp,
-                existing,
-                requested,
-                roots,
+                destination,
                 name,
             }))
         }
@@ -644,9 +668,7 @@ impl Local {
     async fn publish(self) -> Result<()> {
         let Local::Download(Download {
             mut temp,
-            existing,
-            requested,
-            roots,
+            destination,
             name,
         }) = self
         else {
@@ -654,18 +676,22 @@ impl Local {
         };
         tokio::task::spawn_blocking(move || {
             let local_error = |e| local_error(e, &name);
-            let mut file = match existing {
-                Some(file) => file,
-                None => std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(allowed_path(&requested, &roots)?)
-                    .map_err(local_error)?,
-            };
-            temp.rewind().map_err(local_error)?;
-            let length = std::io::copy(&mut temp, &mut file).map_err(local_error)?;
-            file.set_len(length).map_err(local_error)?;
-            Ok(())
+            match destination {
+                Destination::Existing(mut file) => {
+                    temp.rewind().map_err(local_error)?;
+                    let length = std::io::copy(&mut temp, &mut file).map_err(local_error)?;
+                    file.set_len(length).map_err(local_error)
+                }
+                Destination::New {
+                    temp: path,
+                    requested,
+                    roots,
+                } => {
+                    drop(temp);
+                    path.persist_noclobber(allowed_path(&requested, &roots)?)
+                        .map_err(|e| local_error(e.error))
+                }
+            }
         })
         .await
         .map_err(|e| Error::internal().message(format!("Volume download copy failed: {e}")))?
@@ -774,17 +800,22 @@ fn allowed_path(requested: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
 }
 
 /// Transfers use regular files only: a pipe or device has no length to send
-/// and can block the open indefinitely.
+/// and can block the open indefinitely. A directory gets the error the OS
+/// gives for reading or writing one.
 fn not_a_regular_file(metadata: &std::fs::Metadata, name: &str) -> Error {
-    let kind = if metadata.is_dir() {
-        std::io::ErrorKind::IsADirectory
+    let error = if metadata.is_dir() {
+        #[cfg(unix)]
+        let error = std::io::Error::from_raw_os_error(libc::EISDIR);
+        #[cfg(not(unix))]
+        let error = std::io::Error::from(std::io::ErrorKind::IsADirectory);
+        error
     } else {
-        std::io::ErrorKind::InvalidInput
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Volume transfers use regular files only",
+        )
     };
-    local_error(
-        std::io::Error::new(kind, "Volume transfers use regular files only"),
-        name,
-    )
+    local_error(error, name)
 }
 
 /// `path` made absolute with symlinks resolved. Trailing components that do
@@ -951,7 +982,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/get"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -995,6 +1026,18 @@ mod tests {
         let get = instruction("GET", &url("get"), &destination);
         run(&state(0, None), get, dir.path(), None).await.unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), payload);
+        // A new destination is the download itself, with a new file's mode.
+        let new = dir.path().join("new");
+        let get = instruction("GET", &url("get"), &new);
+        run(&state(0, None), get, dir.path(), None).await.unwrap();
+        assert_eq!(std::fs::read(&new).unwrap(), payload);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode(&new), mode(&source));
+        }
         let remove = instruction("REMOVE", &url("remove"), Path::new(""));
         run(&state(0, None), remove, dir.path(), None)
             .await
@@ -1323,7 +1366,7 @@ mod tests {
             while server.received_requests().await.unwrap().is_empty() {
                 tokio::task::yield_now().await;
             }
-            std::fs::remove_dir(root.join("sub")).unwrap();
+            std::fs::rename(root.join("sub"), dir.path().join("moved")).unwrap();
             std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
         };
         let state = state(0, None);
@@ -1418,6 +1461,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::NotFound);
+        for operation in ["PUT", "GET"] {
+            let error = run(
+                &state(0, None),
+                instruction(operation, &url, dir.path()),
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            let local = error.local_error.unwrap();
+            assert_eq!(local.kind, std::io::ErrorKind::IsADirectory, "{operation}");
+            #[cfg(unix)]
+            assert_eq!(local.raw_os_error, Some(libc::EISDIR), "{operation}");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
