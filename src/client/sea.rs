@@ -2219,8 +2219,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/api/2.0/sql/statements/stmt-default-timeout"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-            .expect(0)
+            .respond_with(ResponseTemplate::new(200).set_body_json(running))
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -2238,22 +2237,29 @@ mod tests {
                 ..TransportConfig::default()
             },
         );
-        let error = match transport
-            .execute_and_read(
+        let error = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.execute_and_read(
                 "sess-test",
                 "SELECT 1",
                 &ExecutionParams::default(),
                 RequestType::ExecuteStatement,
                 None,
                 ExecutionTimeout::Default,
-            )
-            .await
+            ),
+        )
+        .await
+        .expect("default execution exceeded the test timeout")
         {
             Ok(_) => panic!("default execution must retain the transport poll timeout"),
             Err(error) => error,
         };
 
-        assert_eq!(error.code, crate::kernel_error::ErrorCode::Timeout);
+        assert_eq!(
+            error.code,
+            crate::kernel_error::ErrorCode::Timeout,
+            "{error:?}"
+        );
         assert_eq!(error.message, "Statement execution timed out");
         assert!(error.retryable);
         assert_eq!(error.sql_state, None);
@@ -2322,14 +2328,13 @@ mod tests {
         });
         Mock::given(method("POST"))
             .and(path("/api/2.0/sql/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(running))
+            .respond_with(ResponseTemplate::new(200).set_body_json(running.clone()))
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/2.0/sql/statements/stmt-metadata-timeout"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-            .expect(0)
+            .respond_with(ResponseTemplate::new(200).set_body_json(running))
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -2347,22 +2352,29 @@ mod tests {
                 ..TransportConfig::default()
             },
         );
-        let error = match transport
-            .execute_and_read(
+        let error = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.execute_and_read(
                 "sess-test",
                 "SHOW CATALOGS",
                 &ExecutionParams::default(),
                 RequestType::ExecuteMetadataQuery,
                 Some(MetadataOperation::Catalogs),
                 ExecutionTimeout::Default,
-            )
-            .await
+            ),
+        )
+        .await
+        .expect("metadata execution exceeded the test timeout")
         {
             Ok(_) => panic!("metadata execution must retain its poll timeout"),
             Err(error) => error,
         };
 
-        assert_eq!(error.code, crate::kernel_error::ErrorCode::Timeout);
+        assert_eq!(
+            error.code,
+            crate::kernel_error::ErrorCode::Timeout,
+            "{error:?}"
+        );
         assert_eq!(error.message, "Statement execution timed out");
         server.verify().await;
     }
