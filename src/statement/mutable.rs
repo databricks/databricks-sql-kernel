@@ -973,10 +973,7 @@ impl Statement {
 
 /// Shared state between `Statement::execute` and its `Drop` guard.
 ///
-/// The guard reads `observed_id` on drop. If `defuse` was called
-/// before the drop, the guard is a no-op; otherwise the guard
-/// spawns a fire-and-forget `cancel_statement` against the observed
-/// statement_id (if any).
+/// The in-flight ID remains available to cleanup before an executed handle exists.
 struct MidExecuteCancelState {
     session: Arc<SessionInner>,
     /// Shared with the owning [`Statement::inflight_id`] so an
