@@ -1197,6 +1197,9 @@ impl ExecutedAsyncStatement {
     /// read. Ownership is released before returning; cleanup errors are not returned
     /// and do not trigger a Drop retry. Without a successful drain, close awaits
     /// cleanup. Background cleanup is best-effort if the runtime shuts down.
+    /// After a drained close returns, the server may still report `SUCCEEDED`
+    /// until background `CloseStatement` lands; callers must not rely on
+    /// server-side `CLOSED` immediately.
     pub async fn close(&mut self) -> Result<()> {
         self.statement_telemetry.finalize(None);
         self.close_server_statement().await

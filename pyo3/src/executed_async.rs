@@ -134,7 +134,12 @@ impl ExecutedAsyncStatement {
         Ok(())
     }
 
-    /// Close the statement (server-side `CloseStatement`). Idempotent.
+    /// Idempotent close: after successful EOF on any stream, cleanup runs in the
+    /// background even if another stream is unread or partly read, without
+    /// returning cleanup errors or retrying them on Drop; otherwise close awaits
+    /// server cleanup. After a drained close returns, the server may still report
+    /// `SUCCEEDED` until background `CloseStatement` lands; callers must not rely
+    /// on server-side `CLOSED` immediately.
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
         let Some(inner) = self.inner.as_mut() else {
             return Ok(());

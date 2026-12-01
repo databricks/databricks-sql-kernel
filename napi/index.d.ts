@@ -867,6 +867,9 @@ export declare class AsyncStatement {
    * EOF, close schedules background cleanup instead: cleanup errors are
    * not returned and do not trigger a `Drop` retry, even if another
    * stream is unread or partly read.
+   * After a drained close returns, the server may still report `SUCCEEDED`
+   * until background `CloseStatement` lands; callers must not rely on
+   * server-side `CLOSED` immediately.
    *
    * Also invalidates the handles `awaitResult()` returned: their
    * `fetchNextBatch()` then rejects with `InvalidStatementHandle`,

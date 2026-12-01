@@ -62,6 +62,14 @@ async fn drained_async_close_releases_owner_and_server_statement() {
                     .map(|value| (Some(value), (value % 2 != 0).then_some(value)))
                     .collect::<Vec<_>>()
             );
+            let observed = observer
+                .attach_async_statement(&statement_id)
+                .await
+                .expect("observer must see the statement before close");
+            assert!(matches!(
+                observed.status().await.expect("status before close"),
+                StatementStatus::Succeeded
+            ));
             databricks_sql_kernel::ExecutedAsyncStatement::close(&mut owner)
                 .await
                 .expect("close");

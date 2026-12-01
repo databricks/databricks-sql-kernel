@@ -436,7 +436,9 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
     /// Close/cleanup a statement (release server resources).
     async fn close_statement(&self, statement_id: &str) -> Result<()>;
 
-    /// Close a statement whose background caller reports cleanup failures.
+    /// Close a statement without logging failures; the background caller reports them.
+    /// Implementations should return errors without logging. The default falls back
+    /// to `close_statement`, which may log failures itself.
     async fn close_statement_in_background(&self, statement_id: &str) -> Result<()> {
         self.close_statement(statement_id).await
     }
