@@ -680,8 +680,9 @@ impl ResultStream {
     /// cannot transfer and returns an error. Keep an
     /// [`ExecutedAsyncStatement`](crate::ExecutedAsyncStatement) open until its
     /// transfer finishes: cancelling, closing or dropping it stops the transfer.
-    /// A PUT of caller-supplied bytes returns `NeedsInputStream` until called
-    /// with `input_bytes`. Cancelling stops the transfer but cannot undo a PUT
+    /// Local files must be regular files. A PUT of caller-supplied bytes, such
+    /// as a pipe's content, returns `NeedsInputStream` until called with
+    /// `input_bytes`. Cancelling stops the transfer but cannot undo a PUT
     /// or REMOVE that storage already applied.
     pub async fn complete_volume_operation(
         &mut self,

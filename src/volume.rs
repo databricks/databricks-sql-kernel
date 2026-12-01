@@ -49,10 +49,9 @@ const UPLOAD_CHUNK: usize = 256 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct VolumeOptions {
     /// Directories a PUT may read from and a GET may write to. The local path,
-    /// with symlinks resolved, must be inside one of them, and on Unix the
-    /// opened file must also be the one the path still resolves to. The checks
-    /// assume nothing else swaps files or links in these directories during a
-    /// transfer.
+    /// with symlinks resolved, must be inside one of them when the file is
+    /// opened or created. The check assumes nothing else swaps files or links in
+    /// these directories during a transfer.
     pub allowed_paths: Vec<PathBuf>,
     /// Report success when REMOVE targets an object that does not exist.
     pub remove_not_found_is_success: bool,
@@ -549,17 +548,19 @@ async fn prepare(
             let path = allowed_path(&requested, &roots)?;
             let name = requested.to_string_lossy().into_owned();
             let local_error = |e| local_error(e, &name);
+            let metadata = std::fs::metadata(&path).map_err(local_error)?;
+            if !metadata.is_file() {
+                return Err(not_a_regular_file(&metadata, &name));
+            }
             let mut file = std::fs::File::open(&path).map_err(local_error)?;
-            confirm_opened(&file, &requested, &roots)?;
-            let metadata = file.metadata().map_err(local_error)?;
-            if metadata.is_file() && metadata.len() > 0 {
+            if metadata.len() > 0 {
                 return Ok(Local::Upload(Upload::File {
                     file: Arc::new(file),
                     length: metadata.len(),
                     name,
                 }));
             }
-            // Pipes and files such as procfs entries report no usable size.
+            // Files such as procfs entries report no size.
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).map_err(local_error)?;
             Ok(Local::Upload(Upload::Bytes(bytes.into())))
@@ -568,11 +569,16 @@ async fn prepare(
             let path = allowed_path(&requested, &roots)?;
             let name = requested.to_string_lossy().into_owned();
             let local_error = |e| local_error(e, &name);
-            let existing = match std::fs::OpenOptions::new().write(true).open(&path) {
-                Ok(file) => {
-                    confirm_opened(&file, &requested, &roots)?;
-                    Some(file)
+            let existing = match std::fs::metadata(&path) {
+                Ok(metadata) if !metadata.is_file() => {
+                    return Err(not_a_regular_file(&metadata, &name))
                 }
+                Ok(_) => Some(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .map_err(local_error)?,
+                ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(local_error(error)),
             };
@@ -645,21 +651,15 @@ impl Local {
             let local_error = |e| local_error(e, &name);
             let mut file = match existing {
                 Some(file) => file,
-                None => {
-                    let file = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(allowed_path(&requested, &roots)?)
-                        .map_err(local_error)?;
-                    confirm_opened(&file, &requested, &roots)?;
-                    file
-                }
+                None => std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(allowed_path(&requested, &roots)?)
+                    .map_err(local_error)?,
             };
             temp.rewind().map_err(local_error)?;
             let length = std::io::copy(&mut temp, &mut file).map_err(local_error)?;
-            if file.metadata().map_err(local_error)?.is_file() {
-                file.set_len(length).map_err(local_error)?;
-            }
+            file.set_len(length).map_err(local_error)?;
             Ok(())
         })
         .await
@@ -760,37 +760,26 @@ fn allowed_path(requested: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
     {
         Ok(path)
     } else {
-        Err(path_not_allowed(&name))
+        Err(Error::invalid_argument()
+            .with_error_code("VOLUME_PATH_NOT_ALLOWED")
+            .message(format!(
+                "Local file path is outside the configured allowed roots: {name}"
+            )))
     }
 }
 
-fn path_not_allowed(name: &str) -> Error {
-    Error::invalid_argument()
-        .with_error_code("VOLUME_PATH_NOT_ALLOWED")
-        .message(format!(
-            "Local file path is outside the configured allowed roots: {name}"
-        ))
-}
-
-/// Fails unless `file` is the file `requested` resolves to now, inside the
-/// allowed roots, so a link swapped in after the check cannot redirect the open.
-#[cfg(unix)]
-fn confirm_opened(file: &std::fs::File, requested: &Path, roots: &[PathBuf]) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let name = requested.to_string_lossy();
-    let current =
-        std::fs::metadata(allowed_path(requested, roots)?).map_err(|e| local_error(e, &name))?;
-    let opened = file.metadata().map_err(|e| local_error(e, &name))?;
-    if (opened.dev(), opened.ino()) == (current.dev(), current.ino()) {
-        Ok(())
+/// Transfers use regular files only: a pipe or device has no length to send
+/// and can block the open indefinitely.
+fn not_a_regular_file(metadata: &std::fs::Metadata, name: &str) -> Error {
+    let kind = if metadata.is_dir() {
+        std::io::ErrorKind::IsADirectory
     } else {
-        Err(path_not_allowed(&name))
-    }
-}
-
-#[cfg(not(unix))]
-fn confirm_opened(_: &std::fs::File, _: &Path, _: &[PathBuf]) -> Result<()> {
-    Ok(())
+        std::io::ErrorKind::InvalidInput
+    };
+    local_error(
+        std::io::Error::new(kind, "Volume transfers use regular files only"),
+        name,
+    )
 }
 
 /// `path` made absolute with symlinks resolved. Trailing components that do
@@ -1317,33 +1306,6 @@ mod tests {
         assert!(!outside.join("file").exists());
     }
 
-    #[test]
-    #[cfg(unix)]
-    fn an_opened_file_must_be_the_one_its_path_still_resolves_to() {
-        let dir = tempfile::tempdir().unwrap();
-        let (root, outside) = (dir.path().join("root"), dir.path().join("outside"));
-        std::fs::create_dir(&root).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-        let (file, secret) = (root.join("file"), outside.join("secret"));
-        std::fs::write(&file, b"file").unwrap();
-        std::fs::write(&secret, b"secret").unwrap();
-        let roots = [root];
-        confirm_opened(&std::fs::File::open(&file).unwrap(), &file, &roots).unwrap();
-        let not_allowed = |opened: &std::fs::File| {
-            confirm_opened(opened, &file, &roots)
-                .unwrap_err()
-                .error_code
-                .unwrap()
-        };
-        // The open followed a link to `secret` that was swapped back before the check.
-        let followed = std::fs::File::open(&secret).unwrap();
-        assert_eq!(not_allowed(&followed), "VOLUME_PATH_NOT_ALLOWED");
-        // The link is still in place.
-        std::fs::remove_file(&file).unwrap();
-        std::os::unix::fs::symlink(&secret, &file).unwrap();
-        assert_eq!(not_allowed(&followed), "VOLUME_PATH_NOT_ALLOWED");
-    }
-
     #[tokio::test]
     async fn put_sources_without_a_usable_size_upload_their_content() {
         let server = MockServer::start().await;
@@ -1354,20 +1316,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("empty");
         std::fs::write(&empty, b"").unwrap();
-        #[cfg_attr(not(unix), allow(unused_mut))]
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut sources = vec![(empty, dir.path().to_owned(), Vec::<u8>::new())];
-        #[cfg(unix)]
-        {
-            let fifo = dir.path().join("fifo");
-            assert!(std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success());
-            let writer = fifo.clone();
-            std::thread::spawn(move || std::fs::write(writer, b"piped").unwrap());
-            sources.push((fifo, dir.path().to_owned(), b"piped".to_vec()));
-        }
         #[cfg(target_os = "linux")]
         sources.push((
             PathBuf::from("/proc/self/cmdline"),
@@ -1380,6 +1330,35 @@ mod tests {
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests.last().unwrap().body, expected, "{source:?}");
         }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn pipes_are_refused_without_waiting_for_the_other_end() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        for operation in ["PUT", "GET"] {
+            let transfer = instruction(operation, &server.uri(), &fifo);
+            let error = tokio::time::timeout(
+                Duration::from_secs(10),
+                run(&state(0, None), transfer, dir.path(), None),
+            )
+            .await
+            .expect("a pipe must not block the open")
+            .unwrap_err();
+            assert_eq!(
+                error.error_code.as_deref(),
+                Some("VOLUME_LOCAL_FILE_ERROR"),
+                "{operation}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
