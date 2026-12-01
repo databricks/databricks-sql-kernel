@@ -3504,6 +3504,41 @@ async fn native_batch_preserves_order_and_resets_bindings() {
 }
 
 #[tokio::test]
+async fn native_batch_sends_typed_nulls_as_void() {
+    let server = MockServer::start().await;
+    mount_create_session(&server).await;
+    mount_close_any_statement(&server).await;
+    let counts = native_batch_counts(vec![Some(1)], Some(vec![Some(2)]));
+    mount_execute(&server, succeeded_inline_body("batch-nulls", &counts)).await;
+    let session = open_session(&server).await;
+    let mut stmt = session.statement();
+    stmt.spec().sql("INSERT INTO t VALUES (?, ?)");
+    stmt.spec()
+        .param(1, TypedValue::Int64(1))
+        .unwrap()
+        .param(2, TypedValue::Null)
+        .unwrap()
+        .add_parameter_set();
+    stmt.spec()
+        .param(1, TypedValue::Null)
+        .unwrap()
+        .param(2, TypedValue::Null)
+        .unwrap()
+        .add_parameter_set();
+    let exec = stmt.execute().await.unwrap();
+    assert_eq!(exec.num_modified_rows(), Some(2));
+    let requests = native_batch_requests(&server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]["parameter_sets"],
+        json!([
+            {"parameters": [{"ordinal":0,"type":"BIGINT","value":"1"}, {"ordinal":1,"type":"VOID","value":null}]},
+            {"parameters": [{"ordinal":0,"type":"VOID","value":null}, {"ordinal":1,"type":"VOID","value":null}]}
+        ])
+    );
+}
+
+#[tokio::test]
 async fn native_batch_sends_entire_batch_and_preserves_server_limit_error() {
     let server = MockServer::start().await;
     mount_create_session(&server).await;

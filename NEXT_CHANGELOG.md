@@ -11,6 +11,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- A connection port option: `ConnectionConfig::with_port` and the C ABI
+  `kernel_session_config_set_port` connect to `host:port`, so bindings no longer
+  build it into the host. A non-default port is rejected with `InvalidArgument`
+  if the host has credentials, a path, query or fragment.
+
 ### Changed
 
 ### Updated
