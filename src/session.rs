@@ -88,21 +88,34 @@ fn telemetry_enabled(config: &TelemetryConfig, feature_flag: Option<bool>) -> bo
 #[derive(Default)]
 struct PendingStatementCloses {
     pending: AtomicBool,
-    entries: Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>,
+    entries: Mutex<HashMap<String, PendingStatementCloseEntry>>,
+}
+
+struct PendingStatementCloseEntry {
+    completion: tokio::sync::watch::Sender<()>,
+    remaining: usize,
 }
 
 impl PendingStatementCloses {
     fn register(self: &Arc<Self>, statement_id: &str) -> PendingStatementClose {
-        let (completion, _) = tokio::sync::watch::channel(());
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        entries.insert(statement_id.to_owned(), completion);
+        let entry = entries.entry(statement_id.to_owned()).or_insert_with(|| {
+            let (completion, _) = tokio::sync::watch::channel(());
+            PendingStatementCloseEntry {
+                completion,
+                remaining: 0,
+            }
+        });
+        entry.remaining += 1;
+        let completion = entry.completion.clone();
         self.pending.store(true, Ordering::Release);
         PendingStatementClose {
             registry: Arc::clone(self),
             statement_id: statement_id.to_owned(),
+            completion,
         }
     }
 
@@ -115,7 +128,7 @@ impl PendingStatementCloses {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(statement_id)
-            .map(tokio::sync::watch::Sender::subscribe);
+            .map(|entry| entry.completion.subscribe());
         if let Some(mut completion) = completion {
             let _ = tokio::time::timeout(budget, completion.changed()).await;
         }
@@ -126,6 +139,9 @@ impl PendingStatementCloses {
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        for entry in entries.values() {
+            entry.completion.send_replace(());
+        }
         entries.clear();
         self.pending.store(false, Ordering::Release);
     }
@@ -134,6 +150,7 @@ impl PendingStatementCloses {
 pub(crate) struct PendingStatementClose {
     registry: Arc<PendingStatementCloses>,
     statement_id: String,
+    completion: tokio::sync::watch::Sender<()>,
 }
 
 impl Drop for PendingStatementClose {
@@ -143,7 +160,16 @@ impl Drop for PendingStatementClose {
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        entries.remove(&self.statement_id);
+        let finished = entries.get_mut(&self.statement_id).is_some_and(|entry| {
+            if !entry.completion.same_channel(&self.completion) {
+                return false;
+            }
+            entry.remaining -= 1;
+            entry.remaining == 0
+        });
+        if finished {
+            entries.remove(&self.statement_id);
+        }
         self.registry
             .pending
             .store(!entries.is_empty(), Ordering::Release);
@@ -2306,6 +2332,64 @@ mod retry_config_tests {
 #[cfg(test)]
 mod is_open_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_statement_closes_wait_for_every_registration() {
+        for first_finishes_first in [false, true] {
+            let registry = Arc::new(PendingStatementCloses::default());
+            let first = registry.register("statement");
+            let second = registry.register("statement");
+            let mut waiter = Box::pin(registry.wait("statement", Duration::from_secs(5)));
+            assert!(futures::poll!(&mut waiter).is_pending());
+            let (finishing, remaining) = if first_finishes_first {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            drop(finishing);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut waiter)
+                    .await
+                    .is_err(),
+                "a waiter must wait until every registration finishes"
+            );
+            assert!(registry.pending.load(Ordering::Acquire));
+            drop(remaining);
+            tokio::time::timeout(Duration::from_millis(100), waiter)
+                .await
+                .expect("last registration must release waiters");
+            assert!(registry.entries.lock().unwrap().is_empty());
+            assert!(!registry.pending.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_statement_closes_ignore_old_registrations_after_clear() {
+        let registry = Arc::new(PendingStatementCloses::default());
+        let old = registry.register("statement");
+        let mut waiter = Box::pin(registry.wait("statement", Duration::from_secs(5)));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        registry.clear();
+        tokio::time::timeout(Duration::from_millis(100), waiter)
+            .await
+            .expect("clearing must release waiters while cleanup remains alive");
+        let current = registry.register("statement");
+        let mut waiter = Box::pin(registry.wait("statement", Duration::from_secs(5)));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        drop(old);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut waiter)
+                .await
+                .is_err(),
+            "old cleanup must not remove a new registration after session clear"
+        );
+        assert!(registry.pending.load(Ordering::Acquire));
+        drop(current);
+        tokio::time::timeout(Duration::from_millis(100), waiter)
+            .await
+            .expect("current cleanup must release its own waiters");
+        assert!(registry.entries.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn pending_statement_close_wait_timeout_keeps_cleanup_registered() {

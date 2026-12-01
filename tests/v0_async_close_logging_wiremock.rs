@@ -407,7 +407,7 @@ mod retry_budget_regressions {
     }
 
     #[tokio::test]
-    async fn reviewer_small_retry_budget_still_closes_drained_statement() {
+    async fn small_retry_budget_still_closes_drained_statement() {
         let _guard = super::LOG_TEST_LOCK.lock().await;
         let log_path = super::close_log_path();
         let mut failures = Vec::new();
@@ -486,7 +486,7 @@ mod retry_budget_regressions {
             let mut owner = statement.submit().await.unwrap();
             let mut stream = owner.await_result().await.unwrap();
             assert!(stream.next_batch().await.unwrap().is_none());
-            let close = ExecutedAsyncStatement::close(&mut owner).await;
+            ExecutedAsyncStatement::close(&mut owner).await.unwrap();
             drop(stream);
             drop(owner);
             drop(statement);
@@ -504,7 +504,6 @@ mod retry_budget_regressions {
                 .filter(|line| line.contains(" WARN "))
                 .map(str::to_owned)
                 .collect();
-            eprintln!("REVIEWER budget={budget:?} delete_delay={delete_delay:?}: close={close:?} status_after={after:?} warns={warns:#?}");
             session.close().await.unwrap();
             if !matches!(after, StatementStatus::Closed) || !warns.is_empty() {
                 failures.push(format!(

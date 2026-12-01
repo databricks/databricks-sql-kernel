@@ -2911,7 +2911,7 @@ mod close_regressions {
     }
 
     #[tokio::test]
-    async fn reviewer_owner_status_after_drained_close_reports_closed() {
+    async fn owner_status_after_drained_close_reports_closed() {
         let server = base_server(200).await;
         mount_stateful_statements(&server, Duration::from_millis(400)).await;
         let session = open(&server).await;
@@ -2920,11 +2920,8 @@ mod close_regressions {
         let mut owner = statement.submit().await.unwrap();
         let mut stream = owner.await_result().await.unwrap();
         assert!(stream.next_batch().await.unwrap().is_none());
-        let close_started = Instant::now();
         ExecutedAsyncStatement::close(&mut owner).await.unwrap();
-        let close_ms = close_started.elapsed().as_millis();
         let status = owner.status().await;
-        eprintln!("REVIEWER owner close_ms={close_ms} owner.status() after close = {status:?}");
         assert!(
             matches!(status, Ok(StatementStatus::Closed)),
             "owner status after close: {status:?}"
@@ -2936,13 +2933,12 @@ mod close_regressions {
     }
 
     #[tokio::test]
-    async fn reviewer_failed_session_close_still_closes_later_statements() {
+    async fn failed_session_close_still_closes_later_statements() {
         let server = base_server(400).await;
         mount_stateful_statements(&server, Duration::from_millis(50)).await;
         let session = open(&server).await;
         let mut statement = session.statement();
-        let close_result = session.close().await;
-        eprintln!("REVIEWER session.close() = {close_result:?}");
+        session.close().await.unwrap();
         for drained in [true, false] {
             let before = statement_deletes(&server).await;
             statement.spec().sql("SELECT 1");
@@ -2952,14 +2948,10 @@ mod close_regressions {
                 assert!(stream.next_batch().await.unwrap().is_none());
                 ExecutedAsyncStatement::close(&mut owner).await.unwrap();
             } else {
-                drop(owner); // Drop fallback path
+                drop(owner);
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
             let after = statement_deletes(&server).await;
-            eprintln!(
-                "REVIEWER drained={drained} statement DELETEs sent: {}",
-                after - before
-            );
             assert_eq!(
                 after - before,
                 1,
