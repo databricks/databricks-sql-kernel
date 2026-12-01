@@ -324,6 +324,45 @@ mod c_abi_operation {
     }
 
     #[test]
+    fn cancel_current_catalog_cancels_then_closes_the_known_statement() {
+        let running = ResponseTemplate::new(200)
+            .set_body_json(json!({"statement_id": "stmt-test", "status": {"state": "RUNNING"}}));
+        let (rt, server) = server("SELECT CURRENT_CATALOG()", running.clone());
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path(STATEMENT))
+                .respond_with(running)
+                .mount(&server)
+                .await;
+            mount_cleanup(&server, 1).await;
+        });
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_current_catalog(session, &mut op),
+                Code::Success
+            );
+            rt.block_on(await_request(&server, "GET", STATEMENT));
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            assert_eq!(kernel_metadata_operation_cancel(op), Code::Success);
+            assert_eq!(poll(op), (Status::Cancelled, Code::Cancelled));
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            rt.block_on(await_request(&server, "POST", CANCEL));
+            let requests = rt.block_on(await_request(&server, "DELETE", STATEMENT));
+            let cleanup: Vec<_> = requests
+                .iter()
+                .filter_map(|request| {
+                    let route = (request.method.as_str(), request.url.path());
+                    matches!(route, ("POST", CANCEL) | ("DELETE", STATEMENT)).then_some(route)
+                })
+                .collect();
+            assert_eq!(cleanup, [("POST", CANCEL), ("DELETE", STATEMENT)]);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
     fn close_during_metadata_materialization_closes_the_succeeded_statement() {
         const CHUNK: &str = "/cloud/catalogs.arrow";
         let rt = tokio::runtime::Runtime::new().unwrap();

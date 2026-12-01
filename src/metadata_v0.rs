@@ -538,7 +538,7 @@ impl Metadata {
     async fn current_catalog(&self) -> Result<String> {
         let mut statement = Statement::new(Arc::clone(&self.session));
         statement.spec().sql("SELECT CURRENT_CATALOG()");
-        let mut executed = statement.execute().await?;
+        let mut executed = statement.execute_namespace_lookup().await?;
 
         let catalog = match executed.next_batch().await {
             Ok(Some(ResultBatch::Arrow(batch))) => {
@@ -587,7 +587,7 @@ impl Metadata {
         statement
             .spec()
             .sql("SELECT CURRENT_CATALOG(), CURRENT_SCHEMA()");
-        let mut executed = statement.execute().await?;
+        let mut executed = statement.execute_namespace_lookup().await?;
 
         let namespace = match executed.next_batch().await {
             Ok(Some(ResultBatch::Arrow(batch))) => (|| {

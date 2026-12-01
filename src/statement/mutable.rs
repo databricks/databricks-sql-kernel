@@ -395,6 +395,23 @@ impl Statement {
         &mut self,
         timeout: ExecutionTimeout,
     ) -> Result<ExecutedStatement> {
+        self.execute_with_cleanup(timeout, MidExecuteCleanup::CancelOnly)
+            .await
+    }
+
+    pub(crate) async fn execute_namespace_lookup(&mut self) -> Result<ExecutedStatement> {
+        self.execute_with_cleanup(
+            ExecutionTimeout::Unlimited,
+            MidExecuteCleanup::CancelAndClose,
+        )
+        .await
+    }
+
+    async fn execute_with_cleanup(
+        &mut self,
+        timeout: ExecutionTimeout,
+        cleanup: MidExecuteCleanup,
+    ) -> Result<ExecutedStatement> {
         // `instrument` (rather than `.entered()`) so the resulting
         // future stays `Send` — napi-rs's `execute_tokio_future` and
         // `tokio::spawn` both require `Send`, and `EnteredSpan` is
@@ -416,7 +433,8 @@ impl Statement {
                 Arc::clone(&self.session),
                 Arc::clone(&self.inflight_id),
             );
-            let guard = cancel_state.guard();
+            let mut guard = cancel_state.guard();
+            guard.cleanup = cleanup;
 
             // Publish the server statement id to the shared in-flight
             // slot as soon as the initial POST returns (the transport
@@ -443,7 +461,13 @@ impl Statement {
                         .dispatch_timeout_cleanup(error.query_id.clone());
                     return Err(error);
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if matches!(cleanup, MidExecuteCleanup::CancelAndClose) {
+                        // Transport has finished its foreground orphan-close attempt.
+                        guard.defuse();
+                    }
+                    return Err(error);
+                }
             };
             telemetry_for_body.on_statement_submitted(&result.statement_id);
             telemetry_for_body.on_result_metadata(
@@ -452,7 +476,13 @@ impl Statement {
             );
 
             cancel_state.observe(&result.statement_id);
-            guard.defuse();
+            let mut guard = match cleanup {
+                MidExecuteCleanup::CancelOnly => {
+                    guard.defuse();
+                    None
+                }
+                MidExecuteCleanup::CancelAndClose => Some(guard),
+            };
 
             let valid = ValidityFlag::new();
             // Only `Closed` triggers the short-circuit. `Succeeded` means
@@ -464,6 +494,9 @@ impl Statement {
             // fast path.
             let already_closed = result.status.state == StatementState::Closed;
             let closed = Arc::new(AtomicBool::new(already_closed));
+            if let Some(guard) = &mut guard {
+                guard.closed = Some(Arc::clone(&closed));
+            }
             self.last_statement_id = Some(result.statement_id.clone());
             self.last_valid = Some(valid.clone());
             self.last_closed = Some(Arc::clone(&closed));
@@ -495,6 +528,9 @@ impl Statement {
                 closed,
                 status,
             );
+            if let Some(guard) = guard {
+                guard.defuse();
+            }
             Ok(executed)
         }
         .instrument(span)
@@ -974,14 +1010,23 @@ impl MidExecuteCancelState {
     fn guard(self: &Arc<Self>) -> MidExecuteCancelGuard {
         MidExecuteCancelGuard {
             state: Arc::clone(self),
+            cleanup: MidExecuteCleanup::CancelOnly,
+            closed: None,
         }
     }
 }
 
-/// RAII guard that fires a fire-and-forget `cancel_statement` on
-/// drop unless [`defuse`](MidExecuteCancelGuard::defuse) was called.
+#[derive(Clone, Copy)]
+enum MidExecuteCleanup {
+    CancelOnly,
+    CancelAndClose,
+}
+
+/// Schedules cleanup if execution is dropped before it hands off ownership.
 struct MidExecuteCancelGuard {
     state: Arc<MidExecuteCancelState>,
+    cleanup: MidExecuteCleanup,
+    closed: Option<Arc<AtomicBool>>,
 }
 
 impl MidExecuteCancelGuard {
@@ -1002,13 +1047,29 @@ impl Drop for MidExecuteCancelGuard {
         {
             return;
         }
+        let (cancel, close) = match &self.closed {
+            Some(closed) if closed.swap(true, Ordering::AcqRel) => return,
+            Some(_) => (false, true),
+            None => (
+                true,
+                matches!(self.cleanup, MidExecuteCleanup::CancelAndClose),
+            ),
+        };
         let id = self.state.observed_id.lock().ok().and_then(|g| g.clone());
         let Some(id) = id else {
             return;
         };
+        if close && id.is_empty() {
+            return;
+        }
         let transport = Arc::clone(self.state.session.transport());
         self.state.session.runtime_handle().spawn(async move {
-            let _ = transport.cancel_statement(&id).await;
+            if cancel {
+                let _ = transport.cancel_statement(&id).await;
+            }
+            if close {
+                let _ = transport.close_statement(&id).await;
+            }
         });
     }
 }
