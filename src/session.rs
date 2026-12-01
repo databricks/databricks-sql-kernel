@@ -373,6 +373,7 @@ impl Session {
             config.tls.accept_undetermined_certificate_revocation,
         );
         crate::client::http::check_revocation_support(&http_client_config.tls, revocation)?;
+        validate_revocation_endpoint_scheme(&config, revocation)?;
         let retry_configs = build_retry_configs_for_session(&config);
         let http_client = Arc::new(
             DatabricksHttpClient::with_revocation(http_client_config, retry_configs, revocation)
@@ -1059,7 +1060,24 @@ fn validate_mtls_endpoint_scheme(config: &SessionConfig) -> Result<()> {
     if config.tls.client_cert_pem.is_none() || config.tls.client_key_pem.is_none() {
         return Ok(());
     }
+    require_https_endpoint(config, "mTLS client identity")
+}
 
+/// Reject revocation checking on anything except HTTPS. A plaintext endpoint has no
+/// certificate to check, so the session would otherwise run unchecked without saying so.
+/// `revocation` is the requested mode; `accept_self_signed` turns checking off.
+fn validate_revocation_endpoint_scheme(
+    config: &SessionConfig,
+    revocation: Option<bool>,
+) -> Result<()> {
+    if revocation.is_none() || config.tls.accept_self_signed {
+        return Ok(());
+    }
+    require_https_endpoint(config, "TLS certificate revocation checking")
+}
+
+/// `InvalidArgument` naming `what` unless the session host uses `https`.
+fn require_https_endpoint(config: &SessionConfig, what: &str) -> Result<()> {
     let scheme = config
         .connection
         .host
@@ -1073,7 +1091,7 @@ fn validate_mtls_endpoint_scheme(config: &SessionConfig) -> Result<()> {
         .filter(|scheme| !scheme.is_empty())
         .unwrap_or("<missing>");
     Err(Error::invalid_argument().message(format!(
-        "mTLS client identity requires an HTTPS endpoint; got scheme '{scheme}'"
+        "{what} requires an HTTPS endpoint; got scheme '{scheme}'"
     )))
 }
 
@@ -1629,6 +1647,40 @@ mod mtls_endpoint_tests {
             validate_mtls_endpoint_scheme(&config("http://127.0.0.1:8080", cert, key))
                 .expect("scheme validation must not replace ordinary HTTP or missing-half checks");
         }
+    }
+
+    #[test]
+    fn revocation_checking_requires_https() {
+        let revoking = |host: &str| {
+            let mut c = config(host, false, false);
+            c.tls.check_certificate_revocation = Some(true);
+            c
+        };
+        for accept_undetermined in [false, true] {
+            let mode = Some(accept_undetermined);
+            validate_revocation_endpoint_scheme(
+                &revoking("https://workspace.databricks.com"),
+                mode,
+            )
+            .expect("HTTPS endpoint must be accepted");
+            for host in ["http://127.0.0.1:8080", "HTTP://127.0.0.1:8080"] {
+                let error = validate_revocation_endpoint_scheme(&revoking(host), mode)
+                    .expect_err("revocation over plaintext must be rejected");
+                assert_eq!(error.code, crate::kernel_error::ErrorCode::InvalidArgument);
+                assert!(
+                    error.message.contains("revocation") && error.message.contains("HTTPS"),
+                    "{}",
+                    error.message
+                );
+            }
+        }
+        // Checking off, or turned off by accept_self_signed, leaves plain HTTP available.
+        validate_revocation_endpoint_scheme(&revoking("http://127.0.0.1:8080"), None)
+            .expect("no revocation mode, no scheme requirement");
+        let mut self_signed = revoking("http://127.0.0.1:8080");
+        self_signed.tls.accept_self_signed = true;
+        validate_revocation_endpoint_scheme(&self_signed, Some(false))
+            .expect("accept_self_signed turns revocation off");
     }
 
     #[tokio::test]

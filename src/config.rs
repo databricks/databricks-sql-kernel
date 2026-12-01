@@ -1231,9 +1231,9 @@ pub struct TlsConfig {
     /// Check the revocation status of the server certificate chain with Windows
     /// CryptoAPI. Default off. Revoked certificates are always rejected.
     ///
-    /// Supported only on Windows with the `tls-rustls` backend. Elsewhere, and on
-    /// `tls-native`, opening a session with this on fails with `InvalidArgument`.
-    /// Disabled by [`Self::accept_self_signed`].
+    /// Supported only on Windows with the `tls-rustls` backend. Elsewhere, on
+    /// `tls-native`, or for a host that is not `https`, opening a session with this on
+    /// fails with `InvalidArgument`. Disabled by [`Self::accept_self_signed`].
     ///
     /// Trust, name and signatures are still decided by webpki, as with checking off.
     /// CryptoAPI then checks every certificate in the chain it builds except the root.

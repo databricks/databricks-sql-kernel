@@ -509,7 +509,7 @@ KernelStatusCode kernel_session_config_set_tls_client_certificate(
  *
  * Requesting it on any other platform, or on tls-native, makes opening a session
  * fail with InvalidArgument, and the error names the unsupported platform or
- * backend. */
+ * backend. So does requesting it for a host that is not https. */
 KernelStatusCode kernel_session_config_set_tls_certificate_revocation(
     KernelSessionConfig* config, bool check_revocation, bool accept_undetermined);
 
