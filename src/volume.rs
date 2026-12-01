@@ -24,7 +24,7 @@ use crate::kernel_error::{Error, LocalFileError, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::DataType;
-use futures::TryStreamExt;
+use futures::{Stream, StreamExt, TryStreamExt};
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, COOKIE, LOCATION,
     PROXY_AUTHORIZATION, RETRY_AFTER,
@@ -32,16 +32,17 @@ use reqwest::header::{
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{watch, OnceCell};
 use tokio_util::bytes::Bytes;
-use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
 const MAX_REDIRECTS: usize = 10;
 const ERROR_BODY_LIMIT: usize = 4096;
+const UPLOAD_CHUNK: usize = 256 * 1024;
 
 /// Caller settings for a Volume file transfer.
 #[non_exhaustive]
@@ -105,6 +106,7 @@ impl Storage {
             storage: Arc::clone(self),
             cancellation: self.cancellation.child_token(),
             outcome: OnceCell::new(),
+            started: AtomicBool::new(false),
         })
     }
 
@@ -126,6 +128,9 @@ pub(crate) struct VolumeState {
     storage: Arc<Storage>,
     cancellation: CancellationToken,
     outcome: OnceCell<Result<VolumeCompletion>>,
+    /// Set when a transfer starts. A call abandoned mid-transfer caches
+    /// nothing, and the transfer must not run again.
+    started: AtomicBool,
 }
 
 impl VolumeState {
@@ -154,6 +159,9 @@ impl VolumeState {
                         && input_bytes.is_none()
                     {
                         return Ok(VolumeCompletion::NeedsInputStream);
+                    }
+                    if self.started.swap(true, Ordering::AcqRel) {
+                        return Err(cancelled());
                     }
                     self.transfer(instruction, options, input_bytes).await?;
                     Ok(VolumeCompletion::Completed)
@@ -239,8 +247,13 @@ impl VolumeState {
             let mut request = client
                 .request(method.clone(), url.clone())
                 .headers(headers.clone());
-            if let Some((body, length)) = local.body(progress).await.map_err(|e| (e, None))? {
-                request = request.header(CONTENT_LENGTH, length).body(body);
+            if let Some((chunks, length)) = local.upload() {
+                let chunks = chunks.inspect_ok(move |_| {
+                    progress.send_replace(());
+                });
+                request = request
+                    .header(CONTENT_LENGTH, length)
+                    .body(reqwest::Body::wrap_stream(chunks));
             }
             let response = self
                 .idle_bounded(&mut progressed, async {
@@ -488,9 +501,9 @@ enum Local {
 }
 
 enum Upload {
-    /// Reopened for each request.
+    /// The validated file, read by offset for each request.
     File {
-        path: PathBuf,
+        file: Arc<std::fs::File>,
         length: u64,
         name: String,
     },
@@ -523,7 +536,7 @@ async fn prepare(
             let metadata = file.metadata().map_err(local_error)?;
             if metadata.is_file() && metadata.len() > 0 {
                 return Ok(Local::Upload(Upload::File {
-                    path,
+                    file: Arc::new(file),
                     length: metadata.len(),
                     name,
                 }));
@@ -577,26 +590,22 @@ impl Local {
         }
     }
 
-    async fn body(&self, progress: watch::Sender<()>) -> Result<Option<(reqwest::Body, u64)>> {
-        match self {
-            Local::Upload(Upload::File { path, length, name }) => {
-                let file = tokio::fs::File::open(path)
-                    .await
-                    .map_err(|e| local_error(e, name))?;
-                let name = name.clone();
-                let stream = ReaderStream::new(file)
-                    .inspect_ok(move |_| {
-                        progress.send_replace(());
-                    })
-                    .map_err(move |e| local_error(e, &name));
-                Ok(Some((reqwest::Body::wrap_stream(stream), *length)))
+    /// The upload as chunks, each a separate unit of progress, and its length.
+    fn upload(&self) -> Option<(futures::stream::BoxStream<'static, Result<Bytes>>, u64)> {
+        Some(match self {
+            Local::Upload(Upload::File { file, length, name }) => (
+                file_chunks(Arc::clone(file), *length, name.clone()).boxed(),
+                *length,
+            ),
+            Local::Upload(Upload::Bytes(bytes)) => {
+                let all = bytes.clone();
+                let chunks = (0..bytes.len())
+                    .step_by(UPLOAD_CHUNK)
+                    .map(move |start| Ok(all.slice(start..all.len().min(start + UPLOAD_CHUNK))));
+                (futures::stream::iter(chunks).boxed(), bytes.len() as u64)
             }
-            Local::Upload(Upload::Bytes(bytes)) => Ok(Some((
-                reqwest::Body::from(bytes.clone()),
-                bytes.len() as u64,
-            ))),
-            Local::Download(_) | Local::Remove => Ok(None),
-        }
+            Local::Download(_) | Local::Remove => return None,
+        })
     }
 
     async fn publish(self) -> Result<()> {
@@ -628,6 +637,49 @@ impl Local {
         })
         .await
         .map_err(|e| Error::internal().message(format!("Volume download copy failed: {e}")))?
+    }
+}
+
+/// Reads the first `length` bytes of `file` by offset, so a request never
+/// shares a file position with an earlier one that still holds the handle.
+fn file_chunks(
+    file: Arc<std::fs::File>,
+    length: u64,
+    name: String,
+) -> impl Stream<Item = Result<Bytes>> + Send + 'static {
+    futures::stream::try_unfold(0, move |offset| {
+        let (file, name) = (Arc::clone(&file), name.clone());
+        async move {
+            if offset >= length {
+                return Ok(None);
+            }
+            let size = (length - offset).min(UPLOAD_CHUNK as u64) as usize;
+            let chunk = tokio::task::spawn_blocking(move || {
+                let mut chunk = vec![0; size];
+                let read = read_at(&file, &mut chunk, offset)?;
+                chunk.truncate(read);
+                Ok::<_, std::io::Error>(chunk)
+            })
+            .await
+            .map_err(|e| Error::internal().message(format!("Volume upload read failed: {e}")))?
+            .map_err(|e| local_error(e, &name))?;
+            if chunk.is_empty() {
+                return Err(local_error(std::io::ErrorKind::UnexpectedEof.into(), &name));
+            }
+            let next = offset + chunk.len() as u64;
+            Ok(Some((Bytes::from(chunk), next)))
+        }
+    })
+}
+
+fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_read(file, buf, offset)
     }
 }
 
@@ -1224,36 +1276,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_stops_a_running_transfer_and_is_remembered() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("new")
-                    .set_delay(Duration::from_secs(30)),
-            )
-            .mount(&server)
-            .await;
+    async fn cancelled_or_abandoned_transfers_do_not_run_again() {
+        for abandon in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string("new")
+                        .set_delay(Duration::from_secs(30)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let destination = dir.path().join("destination");
+            std::fs::write(&destination, b"old").unwrap();
+            let get = instruction("GET", &server.uri(), &destination);
+            let state = state(0, None);
+            let requested = async {
+                while server.received_requests().await.unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let transfer = run(&state, get.clone(), dir.path(), None);
+                if abandon {
+                    tokio::select! {
+                        result = transfer => panic!("transfer finished early: {result:?}"),
+                        () = requested => {}
+                    }
+                } else {
+                    let (result, ()) = tokio::join!(transfer, async {
+                        requested.await;
+                        state.cancel();
+                    });
+                    assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+                }
+            })
+            .await
+            .unwrap();
+            let repeated = run(&state, get, dir.path(), None).await.unwrap_err();
+            assert_eq!(repeated.code, ErrorCode::Cancelled, "abandon={abandon}");
+            assert_eq!(std::fs::read(&destination).unwrap(), b"old");
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_are_chunked_and_each_read_covers_the_whole_source() {
+        let payload: Vec<u8> = (0..3 * UPLOAD_CHUNK + 1).map(|i| i as u8).collect();
         let dir = tempfile::tempdir().unwrap();
-        let destination = dir.path().join("destination");
-        std::fs::write(&destination, b"old").unwrap();
-        let get = instruction("GET", &server.uri(), &destination);
-        let state = state(0, None);
-        let cancel = async {
-            while server.received_requests().await.unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-            state.cancel();
+        let source = dir.path().join("source");
+        std::fs::write(&source, &payload).unwrap();
+        let file = Upload::File {
+            file: Arc::new(std::fs::File::open(&source).unwrap()),
+            length: payload.len() as u64,
+            name: "source".into(),
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(run(&state, get.clone(), dir.path(), None), cancel)
-        })
-        .await
-        .unwrap();
-        assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
-        let repeated = run(&state, get, dir.path(), None).await.unwrap_err();
-        assert_eq!(repeated.code, ErrorCode::Cancelled);
-        assert_eq!(std::fs::read(&destination).unwrap(), b"old");
+        let bytes = Upload::Bytes(payload.clone().into());
+        let joined = |chunks: &[Bytes]| chunks.iter().flat_map(|c| c.to_vec()).collect::<Vec<_>>();
+        for upload in [Local::Upload(file), Local::Upload(bytes)] {
+            // A retry or redirect starts a new read while an earlier one may still be open.
+            let (mut first, length) = upload.upload().unwrap();
+            let head = first.try_next().await.unwrap().unwrap();
+            let (second, _) = upload.upload().unwrap();
+            let second: Vec<Bytes> = second.try_collect().await.unwrap();
+            let mut rest: Vec<Bytes> = first.try_collect().await.unwrap();
+            rest.insert(0, head);
+            assert_eq!(length, payload.len() as u64);
+            assert_eq!(second.len(), 4);
+            assert_eq!(joined(&second), payload);
+            assert_eq!(joined(&rest), payload);
+        }
     }
 
     #[test]
