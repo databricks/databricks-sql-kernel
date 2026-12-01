@@ -13,11 +13,17 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Added
 
+- `Session(..., port=None)`: an optional connection port. A value outside
+  `0..=65535` raises `ValueError`; a host the kernel can't combine with the port
+  raises `KernelError` (`InvalidArgument`).
+
 ### Changed
 
 ### Updated
 
 ### Fixed
+
+- Session runtime threads now block SIGPIPE. A TLS write after a peer reset no longer kills a Python process that restored the default action (`signal.signal(signal.SIGPIPE, signal.SIG_DFL)`); the write fails with `EPIPE` instead.
 
 ---
 *Note: When making changes, please add your change under the appropriate

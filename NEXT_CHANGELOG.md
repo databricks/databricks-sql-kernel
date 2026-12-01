@@ -11,6 +11,16 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- Opt-in TLS certificate revocation checking (off by default) on Windows with
+  `tls-rustls`, set with `TlsConfig::check_certificate_revocation` and
+  `accept_undetermined_certificate_revocation` or
+  `kernel_session_config_set_tls_certificate_revocation`. Requesting it anywhere
+  else fails session open with `InvalidArgument`.
+- A connection port option: `ConnectionConfig::with_port` and the C ABI
+  `kernel_session_config_set_port` connect to `host:port`, so bindings no longer
+  build it into the host. A non-default port is rejected with `InvalidArgument`
+  if the host has credentials, a path, query or fragment.
+
 ### Changed
 
 Once any result stream of an asynchronous execution reaches successful EOF, closing the execution releases ownership immediately and cleans up the server statement in the background, without reporting cleanup errors. This also applies when another stream of that execution is unread or partly read; otherwise close still waits for server cleanup.
@@ -18,6 +28,9 @@ Once any result stream of an asynchronous execution reaches successful EOF, clos
 ### Updated
 
 ### Fixed
+
+- The C ABI and shared telemetry runtime threads now block SIGPIPE. A TLS write after a peer reset no longer kills a host that doesn't ignore SIGPIPE, such as a Go program linking the C ABI; the write fails with `EPIPE` and the request reports the connection error instead.
+- The Rust ADBC driver's own runtime threads now block SIGPIPE too, so a Go program loading the driver through a cgo driver manager isn't killed by a write after a peer reset. Caller-injected runtimes are unchanged.
 
 ---
 *Note: When making changes, please add your change under the appropriate
