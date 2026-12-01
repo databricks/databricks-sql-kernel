@@ -1354,6 +1354,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("empty");
         std::fs::write(&empty, b"").unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut sources = vec![(empty, dir.path().to_owned(), Vec::<u8>::new())];
         #[cfg(unix)]
         {
