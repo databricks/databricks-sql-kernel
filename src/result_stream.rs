@@ -493,6 +493,8 @@ pub struct ResultStream {
     close_guard: Option<StatementCloseGuard>,
 
     telemetry: Option<ResultStreamTelemetry>,
+
+    volume: Option<Arc<crate::volume::VolumeState>>,
 }
 
 struct ResultStreamTelemetry {
@@ -608,6 +610,7 @@ impl ResultStream {
             exhausted: false,
             close_guard: None,
             telemetry: None,
+            volume: None,
         })
     }
 
@@ -640,6 +643,62 @@ impl ResultStream {
 
     pub(crate) fn attach_telemetry(&mut self, telemetry: StatementTelemetry) {
         self.telemetry = Some(ResultStreamTelemetry::new(telemetry));
+    }
+
+    pub(crate) fn attach_volume(
+        &mut self,
+        manifest: Option<&crate::types::sea::ResultManifest>,
+        volume: &Arc<crate::volume::VolumeState>,
+    ) {
+        if manifest.is_some_and(|manifest| manifest.is_volume_operation) {
+            self.volume = Some(Arc::clone(volume));
+        }
+    }
+
+    pub(crate) fn cancel_volume(&self) {
+        if let Some(volume) = &self.volume {
+            volume.cancel();
+        }
+    }
+
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    pub fn is_volume_operation(&self) -> bool {
+        self.volume.is_some()
+    }
+
+    /// Runs the file transfer for a Volume PUT, GET or REMOVE result. Later
+    /// calls, including from other result streams of the same execution,
+    /// return the first outcome without transferring again.
+    ///
+    /// Call before reading rows; the instruction row stays readable. A GET
+    /// replaces the destination only after the download succeeds. A PUT of
+    /// caller-supplied bytes returns `NeedsInputStream` until called with
+    /// `input_bytes`. Cancelling stops the transfer but cannot undo a PUT or
+    /// REMOVE that storage already applied.
+    pub async fn complete_volume_operation(
+        &mut self,
+        options: &crate::volume::VolumeOptions,
+        input_bytes: Option<Vec<u8>>,
+    ) -> Result<crate::volume::VolumeCompletion> {
+        let Some(volume) = self.volume.clone() else {
+            return Ok(crate::volume::VolumeCompletion::NotVolume);
+        };
+        if let Some(outcome) = volume.outcome() {
+            return outcome;
+        }
+        if self.current.is_some() {
+            return Err(Error::invalid_state()
+                .message("complete_volume_operation must be called before reading result rows"));
+        }
+        let instruction = self
+            .peek_first_batch()
+            .await
+            .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
+        let result = volume.complete(instruction, options, input_bytes).await;
+        if let Err(error) = &result {
+            self.finalize_telemetry(Some(error));
+        }
+        result
     }
 
     fn reader_metrics(&self) -> Option<ResultReaderMetrics> {
@@ -788,10 +847,8 @@ impl ResultStream {
     ///
     /// Buffers the first batch or error so the caller's next read observes
     /// the same outcome. Returns `None` for an empty
-    /// stream. Only valid before any `next_batch`/`peek_first_batch` has
-    /// run (it no-ops if a batch is already current or buffered), which is
-    /// the only context it's used in: deriving a DML row-count off the
-    /// terminal result at statement-construction time.
+    /// stream. Only valid before any `next_batch` has run (it no-ops if a
+    /// batch is already current or buffered).
     pub(crate) async fn peek_first_batch(&mut self) -> Result<Option<&ResultBatch>> {
         if self.prefetched.is_none() && self.current.is_none() && !self.exhausted {
             let reader = self

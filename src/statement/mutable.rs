@@ -103,6 +103,8 @@ pub enum DirectStatement {
 /// the binding's `block_on` runs the execute future to completion.
 type InflightId = Arc<Mutex<Option<String>>>;
 
+type VolumeSlot = Arc<Mutex<Arc<crate::volume::VolumeState>>>;
+
 /// Resolve the SEA `(wait_timeout, on_wait_timeout)` pair for an execute /
 /// submit dispatch. Pure so the precedence rules are unit-testable without
 /// a live `Session`.
@@ -305,12 +307,16 @@ pub struct Statement {
     /// new `execute()` / `submit()` so a canceller never targets a
     /// stale prior statement.
     inflight_id: InflightId,
+    /// Volume transfer state of the current execution, shared with any
+    /// [`StatementCanceller`]. Replaced at the start of each execution.
+    volume: VolumeSlot,
 }
 
 impl Statement {
     /// Construct a new statement bound to `session`. Crate-private —
     /// wrappers obtain a `Statement` via `Session::statement()`.
     pub(crate) fn new(session: Arc<SessionInner>) -> Self {
+        let volume = Arc::new(Mutex::new(session.new_volume_state()));
         Self {
             session,
             spec: StatementSpec::new(),
@@ -318,6 +324,7 @@ impl Statement {
             last_valid: None,
             last_closed: None,
             inflight_id: Arc::new(Mutex::new(None)),
+            volume,
         }
     }
 
@@ -334,7 +341,7 @@ impl Statement {
     /// once the server issues the statement id mid-execute, the
     /// canceller's [`cancel`](StatementCanceller::cancel) reaches it.
     ///
-    /// Cheap to clone (two `Arc` bumps). If `cancel()` fires before the
+    /// Cheap to clone (three `Arc` bumps). If `cancel()` fires before the
     /// id is observed (query still in the initial submit round-trip) it
     /// is a no-op; the per-call drop guard still covers the
     /// future-dropped case.
@@ -342,6 +349,7 @@ impl Statement {
         StatementCanceller {
             session: Arc::clone(&self.session),
             inflight_id: Arc::clone(&self.inflight_id),
+            volume: Arc::clone(&self.volume),
         }
     }
 
@@ -472,6 +480,7 @@ impl Statement {
 
             let mut result_stream = ResultStream::from_reader(result.reader).await?;
             result_stream.attach_telemetry(telemetry_for_body.clone());
+            result_stream.attach_volume(result.manifest.as_ref(), &self.current_volume());
             // SEA puts no row count on the status envelope; for a DML it
             // returns the count as the result set. If the server didn't
             // already supply `num_modified_rows`, derive it from that
@@ -619,7 +628,8 @@ impl Statement {
                 telemetry_for_body,
                 timeout,
             )
-            .with_parameter_set_count(exec_params.parameter_sets.len()))
+            .with_parameter_set_count(exec_params.parameter_sets.len())
+            .with_volume(Some(self.current_volume())))
         }
         .instrument(span)
         .await;
@@ -717,6 +727,7 @@ impl Statement {
                     self.last_closed = Some(Arc::clone(&closed));
                     let mut result_stream = ResultStream::from_reader(result.reader).await?;
                     result_stream.attach_telemetry(telemetry_for_body.clone());
+                    result_stream.attach_volume(result.manifest.as_ref(), &self.current_volume());
                     let mut status = result.status;
                     let parameter_set_count = exec_params.parameter_sets.len();
                     // Optional count reads must not turn a successful write into an execute error.
@@ -768,7 +779,8 @@ impl Statement {
                             telemetry_for_body,
                             ExecutionTimeout::Default,
                         )
-                        .with_parameter_set_count(exec_params.parameter_sets.len()),
+                        .with_parameter_set_count(exec_params.parameter_sets.len())
+                        .with_volume(Some(self.current_volume())),
                     ))
                 }
             }
@@ -825,6 +837,7 @@ impl Statement {
     /// for callers that forget to call `close()` explicitly, but
     /// the explicit path is the supported one.
     pub async fn close(mut self) -> Result<()> {
+        self.current_volume().cancel();
         let span = self.session.log_span().clone();
         async {
             self.invalidate_prior().await;
@@ -875,10 +888,20 @@ impl Statement {
     /// by [`Statement::close`], where the slot must survive so a detached
     /// canceller can still dispatch against the just-closed statement (its
     /// cloned session `Arc` keeps the client side alive).
+    ///
+    /// Also installs a fresh Volume transfer state, stopping the previous
+    /// execution's transfer.
     fn reset_inflight_slot(&self) {
         if let Ok(mut slot) = self.inflight_id.lock() {
             *slot = None;
         }
+        let mut volume = self.volume.lock().unwrap_or_else(|e| e.into_inner());
+        volume.cancel();
+        *volume = self.session.new_volume_state();
+    }
+
+    fn current_volume(&self) -> Arc<crate::volume::VolumeState> {
+        Arc::clone(&self.volume.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Auto-close any prior executed handle this `Statement` produced.
@@ -1024,14 +1047,23 @@ impl Drop for MidExecuteCancelGuard {
 /// is blocked. The sync-execute analogue of
 /// [`AsyncStatementCanceller`](crate::statement::executed_async::AsyncStatementCanceller).
 ///
-/// Cheap to [`Clone`] (two `Arc` bumps).
+/// Cheap to [`Clone`] (three `Arc` bumps).
 #[derive(Clone)]
 pub struct StatementCanceller {
     session: Arc<SessionInner>,
     inflight_id: InflightId,
+    volume: VolumeSlot,
 }
 
 impl StatementCanceller {
+    /// Stops a running Volume transfer without a server request.
+    pub fn cancel_volume_operation(&self) {
+        self.volume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
+    }
+
     /// Server-side cancel of the in-flight statement via
     /// `cancel_statement(statement_id)`.
     ///
@@ -1054,8 +1086,10 @@ impl StatementCanceller {
     /// Idempotent against a server already in a terminal state (the
     /// kernel's `cancel_statement` is a no-op there). Safe to call
     /// concurrently with the `execute()` it targets — the two share
-    /// only the id slot (behind a `Mutex`), no mutable statement state.
+    /// only the id slot and the Volume state (each behind a `Mutex`), no
+    /// mutable statement state. A running Volume transfer stops too.
     pub async fn cancel(&self) -> Result<bool> {
+        self.cancel_volume_operation();
         let id = self.inflight_id.lock().ok().and_then(|g| g.clone());
         async {
             // Log both outcomes at the decision point so a host debugging a

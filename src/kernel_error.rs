@@ -248,6 +248,33 @@ pub struct Error {
 
     /// Underlying cause. Boxed to keep the struct stack-friendly.
     pub cause: Option<Box<Error>>,
+
+    /// The OS error behind a failed local file operation.
+    pub local_error: Option<Box<LocalFileError>>,
+}
+
+/// The OS error behind a failed local file operation, for mapping to a
+/// host-language file error.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct LocalFileError {
+    pub raw_os_error: Option<i32>,
+    pub kind: std::io::ErrorKind,
+    pub path: String,
+}
+
+impl LocalFileError {
+    pub fn new(
+        raw_os_error: Option<i32>,
+        kind: std::io::ErrorKind,
+        path: impl Into<String>,
+    ) -> Self {
+        Self {
+            raw_os_error,
+            kind,
+            path: path.into(),
+        }
+    }
 }
 
 impl Error {
@@ -270,6 +297,7 @@ impl Error {
             diagnostic_info: None,
             error_details_json: None,
             cause: None,
+            local_error: None,
         }
     }
 
@@ -439,6 +467,11 @@ impl Error {
     /// (e.g. `STATEMENT_NOT_FOUND`, `WAREHOUSE_STOPPED`).
     pub fn with_error_code(mut self, error_code: impl Into<String>) -> Self {
         self.error_code = Some(error_code.into());
+        self
+    }
+
+    pub fn with_local_error(mut self, local_error: LocalFileError) -> Self {
+        self.local_error = Some(Box::new(local_error));
         self
     }
 
