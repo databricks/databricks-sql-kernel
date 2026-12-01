@@ -176,6 +176,19 @@ impl Drop for PendingStatementClose {
     }
 }
 
+struct SessionCloseAttempt {
+    close_initiated: Arc<AtomicBool>,
+    delete_succeeded: Arc<AtomicBool>,
+}
+
+impl Drop for SessionCloseAttempt {
+    fn drop(&mut self) {
+        if !self.delete_succeeded.load(Ordering::Acquire) {
+            self.close_initiated.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// Crate-internal session state. Wrapped in `Arc` and shared with
 /// every child handle (`Statement`, `ExecutedStatement`, …) so the
 /// kernel surface stays `'static`-friendly for foreign-language
@@ -230,7 +243,7 @@ pub(crate) struct SessionInner {
     /// side session.
     closed: AtomicBool,
 
-    /// Selects quieter background-cleanup logging once session close starts.
+    /// Quiets background cleanup while closing or after successful deletion.
     close_initiated: Arc<AtomicBool>,
 
     /// Records successful server deletion before statement cleanup can be skipped.
@@ -297,9 +310,13 @@ impl SessionInner {
             .await;
     }
 
-    fn mark_close_initiated(&self) {
+    fn mark_close_initiated(&self) -> SessionCloseAttempt {
         self.close_initiated.store(true, Ordering::Release);
         self.pending_statement_closes.clear();
+        SessionCloseAttempt {
+            close_initiated: Arc::clone(&self.close_initiated),
+            delete_succeeded: Arc::clone(&self.delete_succeeded),
+        }
     }
 
     /// Typed feature-flag reader for kernel-internal consumers such as
@@ -358,7 +375,6 @@ impl SessionInner {
     /// explicit close genuinely *initiates* the delete rather than
     /// deferring it to an idle-timeout.
     pub(crate) fn initiate_delete(&self) {
-        self.mark_close_initiated();
         if self
             .closed
             .compare_exchange(
@@ -371,10 +387,12 @@ impl SessionInner {
         {
             return; // already closed / closing
         }
+        let close_attempt = self.mark_close_initiated();
         let transport = Arc::clone(&self.transport);
         let delete_succeeded = Arc::clone(&self.delete_succeeded);
         let pending_statement_closes = Arc::clone(&self.pending_statement_closes);
         self.runtime_handle.spawn(async move {
+            let _close_attempt = close_attempt;
             if matches!(transport.delete_session().await, Ok(true)) {
                 delete_succeeded.store(true, Ordering::Release);
                 pending_statement_closes.clear();
@@ -930,12 +948,12 @@ impl Session {
     ///   race): flag stays false, [`Drop`] picks up the slack.
     /// - On `Ok`: flag flips, [`Drop`] is a no-op.
     pub async fn close(self) -> Result<()> {
-        self.inner.mark_close_initiated();
         // Bail early if a concurrent caller already finished a
         // successful close — no point hitting the wire twice.
         if self.inner.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
+        let _close_attempt = self.inner.mark_close_initiated();
         let span = self.inner.log_span.clone();
         async {
             let telemetry = self.inner.telemetry.connection();
