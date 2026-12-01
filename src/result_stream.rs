@@ -693,7 +693,7 @@ impl ResultStream {
         if let Some(outcome) = volume.outcome() {
             return outcome;
         }
-        if self.current.is_some() {
+        if self.current.is_some() || self.exhausted {
             return Err(Error::invalid_state()
                 .message("complete_volume_operation must be called before reading result rows"));
         }

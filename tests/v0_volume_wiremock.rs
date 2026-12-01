@@ -192,12 +192,15 @@ async fn only_marked_results_transfer_and_only_before_rows_are_read() {
         let mut executed = statement.execute().await.unwrap();
         let stream = executed.result_stream_mut();
         if marked {
-            stream.next_batch().await.unwrap();
-            let error = stream
-                .complete_volume_operation(&options, None)
-                .await
-                .unwrap_err();
-            assert!(error.message.contains("before reading result rows"));
+            // First with the instruction row current, then with the stream exhausted.
+            for _ in 0..2 {
+                stream.next_batch().await.unwrap();
+                let error = stream
+                    .complete_volume_operation(&options, None)
+                    .await
+                    .unwrap_err();
+                assert!(error.message.contains("before reading result rows"));
+            }
         } else {
             assert_eq!(
                 stream
