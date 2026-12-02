@@ -375,7 +375,10 @@ impl VolumeState {
                 })
                 .await?;
             }
-            sink.flush().await.map_err(local_error)
+            self.idle_bounded(&mut no_progress, async {
+                sink.flush().await.map_err(local_error)
+            })
+            .await
         }
         .await;
         if result.is_err() && rewindable {
