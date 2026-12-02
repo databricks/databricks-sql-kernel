@@ -3095,22 +3095,31 @@ mod is_open_tests {
         mount_session_create_delete(&server, "sess-telemetry-sync-poll").await;
         mount_close_any_statement(&server).await;
         mount_execute(&server, running_body("stmt-telemetry-sync-poll")).await;
-        // The first poll still sees RUNNING; the second sees the result.
+        // The first poll still sees RUNNING; the second sees the result. Each
+        // poll takes at least 20ms so the recorded latency is observable.
+        let poll_delay = std::time::Duration::from_millis(20);
         Mock::given(method("GET"))
             .and(path("/api/2.0/sql/statements/stmt-telemetry-sync-poll"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_string(running_body("stmt-telemetry-sync-poll")),
+                    .set_body_string(running_body("stmt-telemetry-sync-poll"))
+                    .set_delay(poll_delay),
             )
             .up_to_n_times(1)
             .mount(&server)
             .await;
-        mount_status(
-            &server,
-            "stmt-telemetry-sync-poll",
-            succeeded_inline_body("stmt-telemetry-sync-poll", &int64_batch("n", vec![1])),
-        )
-        .await;
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/sql/statements/stmt-telemetry-sync-poll"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(succeeded_inline_body(
+                        "stmt-telemetry-sync-poll",
+                        &int64_batch("n", vec![1]),
+                    ))
+                    .set_delay(poll_delay),
+            )
+            .mount(&server)
+            .await;
         let exporter = CapturingTelemetryExporter::default();
         let telemetry = TelemetryConfig {
             enabled: Some(true),
@@ -3139,8 +3148,8 @@ mod is_open_tests {
         assert!(
             detail["operation_status_latency_millis"]
                 .as_i64()
-                .is_some_and(|millis| millis >= 0),
-            "{detail}"
+                .is_some_and(|millis| millis >= 40),
+            "latency should cover both delayed polls: {detail}"
         );
     }
 
