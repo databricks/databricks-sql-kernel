@@ -88,6 +88,8 @@ pub(crate) struct Storage {
     retry: RetryConfig,
     idle_limit: Option<Duration>,
     cancellation: CancellationToken,
+    /// The session's runtime, which runs every transfer.
+    runtime: tokio::runtime::Handle,
 }
 
 impl Storage {
@@ -96,6 +98,7 @@ impl Storage {
         revocation: Option<bool>,
         retry: RetryConfig,
         idle_limit: Option<Duration>,
+        runtime: tokio::runtime::Handle,
     ) -> Self {
         Self {
             config,
@@ -104,6 +107,7 @@ impl Storage {
             retry,
             idle_limit: idle_limit.filter(|limit| !limit.is_zero()),
             cancellation: CancellationToken::new(),
+            runtime,
         }
     }
 
@@ -191,11 +195,11 @@ impl VolumeState {
                 if self.started.swap(true, Ordering::AcqRel) {
                     return Err(cancelled());
                 }
-                // On the runtime's own threads, which kernel-owned runtimes set to block
-                // SIGPIPE, a pipe whose reader exits fails the write instead of killing
-                // the host.
+                // On the session runtime's threads, which kernel-owned runtimes set to
+                // block SIGPIPE, a pipe whose reader exits fails the write instead of
+                // killing the host.
                 let (state, options) = (Arc::clone(self), options.clone());
-                let task = tokio::spawn(async move {
+                let task = self.storage.runtime.spawn(async move {
                     state.transfer(instruction, &options, input_bytes).await
                 });
                 let _abort = AbortOnDrop(task.abort_handle());
@@ -1094,6 +1098,7 @@ mod tests {
             None,
             retry,
             idle_limit,
+            tokio::runtime::Handle::current(),
         ))
         .transfer_state()
     }
@@ -1374,6 +1379,7 @@ mod tests {
             Some(false),
             RetryConfig::default(),
             None,
+            tokio::runtime::Handle::current(),
         );
         let unsupported = crate::client::http::revocation_unsupported_message(
             cfg!(windows),

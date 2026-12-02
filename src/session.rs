@@ -399,6 +399,7 @@ impl Session {
             http_client.revocation(),
             storage_retry,
             config.http.storage_read_timeout,
+            runtime_handle.clone(),
         ));
 
         // 2. Auth provider — async because OAuth flows hit the OIDC
