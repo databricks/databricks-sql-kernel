@@ -36,6 +36,10 @@ struct Seen {
     origin_headers: Vec<String>,
     /// `<method> <path>` and header names of each tunnelled request.
     requests: Vec<(String, Vec<String>)>,
+    /// When set, every origin answer waits here until all parties arrive.
+    gate: Option<Arc<tokio::sync::Barrier>>,
+    /// Gate waits that gave up (a request never arrived, or a tunnel was reused).
+    gate_timeouts: usize,
 }
 
 struct StubProxy {
@@ -87,6 +91,15 @@ async fn serve_origin<S: AsyncRead + AsyncWrite + Unpin>(
             let mut seen = seen.lock().unwrap();
             seen.origin_headers.extend(names.clone());
             seen.requests.push((format!("{method} {path}"), names));
+        }
+        let gate = seen.lock().unwrap().gate.clone();
+        if let Some(gate) = gate {
+            if tokio::time::timeout(Duration::from_secs(10), gate.wait())
+                .await
+                .is_err()
+            {
+                seen.lock().unwrap().gate_timeouts += 1;
+            }
         }
         tokio::time::sleep(delay).await;
         if path == "/slowbody" {
@@ -290,9 +303,31 @@ async fn negotiate_token_is_preemptive_and_only_on_connect() {
     assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
 }
 
+/// Number of CONNECTs the proxy has answered with 407 so far.
+fn replays(proxy: &StubProxy) -> usize {
+    let seen = proxy.seen.lock().unwrap();
+    seen.connects.iter().filter(|(_, s)| *s == 407).count()
+}
+
+/// Six concurrent requests on `client`. Each origin answer waits until all six
+/// have reached their tunnels, so no tunnel can serve two of them and the
+/// overlap does not depend on timing.
+async fn gated_wave(proxy: &StubProxy, client: &DatabricksHttpClient, origin: &str) {
+    proxy.seen.lock().unwrap().gate = Some(Arc::new(tokio::sync::Barrier::new(6)));
+    let results = futures::future::join_all((0..6).map(|_| get(client, origin))).await;
+    assert_eq!(
+        proxy.seen.lock().unwrap().gate_timeouts,
+        0,
+        "a wave did not reach the origin together: a request never arrived or a tunnel was reused"
+    );
+    for result in results {
+        assert_eq!(result.unwrap(), 200);
+    }
+}
+
 #[tokio::test]
 async fn negotiate_survives_a_replay_cache_across_tunnels() {
-    let proxy = StubProxy::start(false, Duration::from_millis(200)).await;
+    let proxy = StubProxy::start(false, Duration::ZERO).await;
     let (origin, direct_hits) = direct_origin().await;
     let calls = Arc::new(AtomicUsize::new(0));
 
@@ -304,22 +339,24 @@ async fn negotiate_survives_a_replay_cache_across_tunnels() {
     // Concurrent tunnels within one client: every new tunnel after the first
     // replays the client's token, gets 407 and retries once with a new one.
     let client = client(&proxy, &calls, false).unwrap();
-    let results = futures::future::join_all((0..6).map(|_| get(&client, &origin))).await;
-    for result in results {
-        assert_eq!(result.unwrap(), 200);
-    }
-    // A second wave goes through the promoted rebuilt client the same way.
-    let results = futures::future::join_all((0..6).map(|_| get(&client, &origin))).await;
-    assert!(results.into_iter().all(|r| r.unwrap() == 200));
+    let before = replays(&proxy);
+    gated_wave(&proxy, &client, &origin).await;
+    // The first tunnel takes the client's token; the other five replay it.
+    assert_eq!(replays(&proxy) - before, 5, "first wave");
+    // A second wave goes through the promoted rebuilt client, whose token is
+    // spent. At most one of its requests can reuse the pooled tunnel, so at
+    // least five replay.
+    let before = replays(&proxy);
+    gated_wave(&proxy, &client, &origin).await;
+    assert!(replays(&proxy) - before >= 5, "second wave");
 
     let seen = proxy.seen.lock().unwrap();
     assert_negotiate_only(&seen);
     let rejected = seen.connects.iter().filter(|(_, s)| *s == 407).count();
     let accepted = seen.connects.len() - rejected;
-    // At least 4 concurrent tunnels beyond the 6 sequential sessions, and
-    // every token was used for exactly one accepted tunnel: 7 preemptive
+    // Every token was used for exactly one accepted tunnel: 7 preemptive
     // ones plus one regenerated token per 407 (so at most one 407 each).
-    assert!(accepted >= 6 + 4, "accepted {accepted}");
+    assert!(rejected >= 10, "rejected {rejected}");
     assert_eq!(
         accepted,
         7 + rejected,
@@ -379,8 +416,8 @@ async fn negotiate_token_failure_fails_before_any_io() {
 }
 
 /// A slow first token (session open) or redirect-probe token is created off
-/// the async workers: on a single-threaded runtime an unrelated timer still
-/// fires while the callback blocks, and the failure still fails closed.
+/// the async workers: on a single-threaded runtime an unrelated task still
+/// runs while the callback blocks, and the failure still fails closed.
 #[tokio::test(flavor = "current_thread")]
 async fn negotiate_slow_token_does_not_block_async_workers() {
     // (case, the token call that is slow and then fails)
@@ -388,21 +425,36 @@ async fn negotiate_slow_token_does_not_block_async_workers() {
     for (case, slow_call) in cases {
         let proxy = StubProxy::start(false, Duration::ZERO).await;
         let calls = Arc::new(AtomicUsize::new(0));
-        let ticked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ticked_during_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // The callback announces that it has started blocking; an async task
+        // answers over `signal` only once it runs, which needs the worker free.
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (signal_tx, signal_rx) = std::sync::mpsc::channel::<()>();
+        let signal_rx = Mutex::new(signal_rx);
         let callback = {
-            let (calls, ticked) = (calls.clone(), ticked.clone());
-            let during = ticked_during_token.clone();
+            let (calls, signalled) = (calls.clone(), signalled.clone());
             NegotiateTokenCallback::new(move || {
                 let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
                 if n != slow_call {
                     return Ok(format!("tok-{n}").into_bytes());
                 }
-                std::thread::sleep(Duration::from_millis(500));
-                during.store(ticked.load(Ordering::SeqCst), Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                // Only a free async worker can run the signalling task. If the
+                // token is created on the worker, this expires instead.
+                let arrived = signal_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .is_ok();
+                signalled.store(arrived, Ordering::SeqCst);
                 Err("no Kerberos credentials".to_string())
             })
         };
+        let signaller = tokio::spawn(async move {
+            if entered_rx.recv().await.is_some() {
+                let _ = signal_tx.send(());
+            }
+        });
         let proxy_config = crate::config::ProxyConfig {
             url: Some(proxy.url.clone()),
             auth: ProxyAuth::NegotiateCallback(callback),
@@ -416,13 +468,6 @@ async fn negotiate_slow_token_does_not_block_async_workers() {
             DatabricksHttpClient::with_default_retry(config).unwrap()
         });
 
-        let ticker = {
-            let ticked = ticked.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                ticked.store(true, Ordering::SeqCst);
-            })
-        };
         let err = match probe_client {
             None => crate::session::Session::builder()
                 .connection(crate::config::ConnectionConfig::new(
@@ -443,11 +488,11 @@ async fn negotiate_slow_token_does_not_block_async_workers() {
                 .await
                 .unwrap_err(),
         };
-        ticker.await.unwrap();
+        signaller.abort();
 
         assert!(
-            ticked_during_token.load(Ordering::SeqCst),
-            "{case}: the timer could not fire while the token was created"
+            signalled.load(Ordering::SeqCst),
+            "{case}: no async task ran while the token was created (or the token was never created)"
         );
         assert_eq!(calls.load(Ordering::SeqCst), slow_call, "{case}");
         assert_eq!(
@@ -548,11 +593,18 @@ async fn negotiate_deadline_spans_redirects_token_and_body() {
     // the cross-origin hop's 407, and the final body (as reqwest does for
     // the redirects it follows itself). Each case would succeed if every
     // hop restarted the timeout.
+    // Margins: the case must reach its timeout, with the second hop (and for
+    // the body case, its headers) at the origin before the deadline. The
+    // slack is 600 ms for the redirect case and 400 ms for the body case,
+    // covering the new tunnel, TLS and client rebuild on a loaded runner.
+    // A per-hop restart would let each case finish within about 2x its budget.
     let ms = Duration::from_millis;
     let cases = [
         // (name, path, origin delay, token delay, timeout, origin hops)
-        ("delayed redirect", "/r307", ms(500), ms(0), ms(800), 2),
-        ("delayed body", "/rbody", ms(400), ms(0), ms(1000), 2),
+        // Hop 1 answers at 1000 ms, hop 2 would answer at about 2000 ms.
+        ("delayed redirect", "/r307", ms(1000), ms(0), ms(1600), 2),
+        // Hop 1 answers at 800 ms, headers at about 1600 ms, body at 2400 ms.
+        ("delayed body", "/rbody", ms(800), ms(0), ms(2000), 2),
         ("slow fresh token", "/r307", ms(0), ms(1500), ms(500), 1),
     ];
     for (name, path, delay, slow, timeout, hops) in cases {
@@ -584,7 +636,7 @@ async fn negotiate_deadline_spans_redirects_token_and_body() {
         };
         let elapsed = started.elapsed();
         assert!(outcome.is_err(), "{name}: completed in {elapsed:?}");
-        assert!(elapsed < timeout + ms(300), "{name}: took {elapsed:?}");
+        assert!(elapsed < timeout + ms(1000), "{name}: took {elapsed:?}");
         let seen = proxy.seen.lock().unwrap();
         assert_eq!(seen.requests.len(), hops, "{name}: {:?}", seen.requests);
         assert_eq!(seen.connects[..2], one_replay_407()[..2], "{name}");
