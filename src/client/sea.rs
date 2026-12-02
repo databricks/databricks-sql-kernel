@@ -1300,6 +1300,7 @@ impl Transport for SeaRestTransport {
         } else {
             debug!("Deleted session at {}", url);
         }
+
         Ok(())
     }
 

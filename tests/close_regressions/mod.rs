@@ -186,7 +186,7 @@ async fn background_failure_warns_only_while_session_open() {
                 "{logs}"
             );
             assert!(
-                !logs.contains(" ERROR ") && !logs.contains("Drop fallback close will run"),
+                !logs.contains(" ERROR ") && !logs.contains("surfacing to caller"),
                 "{logs}"
             );
             let origin = if drained {
@@ -254,6 +254,16 @@ async fn attach_and_owner_and_attached_status_wait_for_cleanup() {
         let (fixture, session) = Cleanup::open(Duration::from_secs(3)).await;
         fixture.session_delete(200, Duration::ZERO).await;
         fixture.statement(status, Duration::from_millis(250)).await;
+        mount_status_once(
+            &fixture.server,
+            "stmt-unrelated",
+            running_body("stmt-unrelated"),
+        )
+        .await;
+        let unrelated = session
+            .attach_async_statement("stmt-unrelated")
+            .await
+            .unwrap();
         let (_statement, mut owner) = submit(&session, true).await;
         let observer = session
             .attach_async_statement("stmt-cleanup")
@@ -263,6 +273,18 @@ async fn attach_and_owner_and_attached_status_wait_for_cleanup() {
         ExecutedAsyncStatement::close(&mut owner).await.unwrap();
         ExecutedAsyncStatement::close(&mut duplicate).await.unwrap();
         fixture.wait_for_delete(false).await;
+        tokio::time::timeout(Duration::from_millis(20), async {
+            session
+                .attach_async_statement("stmt-unrelated")
+                .await
+                .unwrap();
+            assert!(matches!(
+                unrelated.status().await.unwrap(),
+                StatementStatus::Running
+            ));
+        })
+        .await
+        .expect("an unrelated id must not wait for DELETE");
         let mut attaching = Box::pin(session.attach_async_statement("stmt-cleanup"));
         let mut owner_status = Box::pin(owner.status());
         let mut observer_status = Box::pin(observer.status());

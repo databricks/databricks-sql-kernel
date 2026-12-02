@@ -781,7 +781,9 @@ impl Session {
     /// Issues a single `GetStatementStatus` to seed the handle's initial
     /// status (mirrors how `submit` seeds it from the submit response),
     /// so the extended-status accessors return useful values before the
-    /// caller drives a poll. **Errors with [`ErrorCode::NotFound`] if
+    /// caller drives a poll.
+    /// First waits, bounded by the cleanup budget, for this session's in-flight close of the same id.
+    /// **Errors with [`ErrorCode::NotFound`] if
     /// the server doesn't recognise the id** (never submitted, or its
     /// result TTL elapsed and the server garbage-collected it) — the SEA
     /// server returns `404 NOT_FOUND` for an unknown-but-well-formed id,
@@ -2280,7 +2282,12 @@ mod is_open_tests {
         assert!(registry.register("statement").is_none());
         let mut waiter = Box::pin(registry.wait("statement", Duration::from_secs(5)));
         assert!(futures::poll!(&mut waiter).is_pending());
-        registry.wait("statement", Duration::from_millis(1)).await;
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            registry.wait("statement", Duration::from_millis(1)),
+        )
+        .await
+        .expect("short-budget wait must return while cleanup is registered");
         assert_eq!(registry.entries.lock().unwrap().len(), 1);
         let cleanup = tokio::spawn(async move {
             let _pending = pending;

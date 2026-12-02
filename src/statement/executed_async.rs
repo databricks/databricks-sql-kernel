@@ -609,10 +609,11 @@ impl ExecutedAsyncStatement {
         }
     }
 
-    /// One-shot status check. Non-blocking. Issues a single
+    /// One-shot status check. Issues a single
     /// GetStatementStatus RPC. Returns `Err(InvalidStatementHandle)`
     /// locally — without hitting the wire — if the parent `Statement`
     /// has already invalidated this handle.
+    /// First waits, bounded by the cleanup budget, for this session's in-flight close of the same id.
     ///
     /// A successful terminal check keeps one complete response, including any
     /// inline rows, on this handle for its next result read. Status-only callers
