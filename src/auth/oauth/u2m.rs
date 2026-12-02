@@ -72,14 +72,16 @@ pub(crate) async fn send_token_request(
     let request = reqwest::Request::try_from(request).map_err(|e| {
         Error::invalid_argument().message(format!("failed to build token request: {e}"))
     })?;
-    let response = http_client
-        .send_once(request)
-        .await?
-        .map_err(|e| Error::network_error().message(format!("token request failed: {e}")))?;
+    let response = http_client.send_once(request).await?.map_err(|e| {
+        Error::network_error().message(format!("token request failed: {}", e.without_url()))
+    })?;
     let status = response.status();
     let headers = response.headers().clone();
     let body = response.bytes().await.map_err(|e| {
-        Error::network_error().message(format!("failed to read token response: {e}"))
+        Error::network_error().message(format!(
+            "failed to read token response: {}",
+            e.without_url()
+        ))
     })?;
     let mut http_response = HttpResponse::new(body.to_vec());
     *http_response.status_mut() = status;
