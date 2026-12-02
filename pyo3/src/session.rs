@@ -25,11 +25,14 @@ use crate::executed_async::ExecutedAsyncStatement;
 use crate::metadata::Metadata;
 use crate::runtime::KernelRuntime;
 use crate::statement::Statement;
-use databricks_sql_kernel::{GeospatialResultRepresentation, Session as KSession};
+use databricks_sql_kernel::config::{port_from_value, PortValue};
+use databricks_sql_kernel::{
+    ConnectionConfig, GeospatialResultRepresentation, Session as KSession,
+};
 use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyInt};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::runtime::Builder;
 
 /// Python-facing session handle.
 ///
@@ -141,6 +144,34 @@ fn build_telemetry_config(
         telemetry.circuit_breaker_timeout = std::time::Duration::from_millis(v);
     }
     Ok(telemetry)
+}
+
+/// Validate the optional `port` argument with the kernel's [`port_from_value`],
+/// which holds the rules. Only Python's types are mapped here: `None` is unset,
+/// an `int` is an integer, and anything else (including `bool`, an `int`
+/// subclass) is unsupported. A bad port raises `ValueError`, like this
+/// binding's other argument checks, with the kernel's message.
+fn parse_port(port: Option<Bound<'_, PyAny>>) -> PyResult<u16> {
+    let value = port.filter(|obj| !obj.is_none()).map(|obj| {
+        if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
+            PortValue::Unsupported
+        } else {
+            obj.extract::<i64>()
+                .map_or(PortValue::Unsupported, PortValue::Integer)
+        }
+    });
+    port_from_value(value).map_err(|err| pyo3::exceptions::PyValueError::new_err(err.message))
+}
+
+/// Build the kernel connection from `host`, `http_path` and the validated
+/// port. Port `0` leaves the host unchanged; a bad host/port combination is
+/// the kernel's `InvalidArgument`.
+fn connection_config(
+    host: String,
+    http_path: &str,
+    port: u16,
+) -> Result<ConnectionConfig, databricks_sql_kernel::Error> {
+    ConnectionConfig::from_http_path(host, http_path)?.with_port(port)
 }
 
 fn geospatial_result_representation(enabled: bool) -> GeospatialResultRepresentation {
@@ -280,6 +311,16 @@ impl Session {
     /// fully-qualified (`https://...`). `http_path` is the SQL
     /// endpoint path.
     ///
+    /// `port` is an optional connection port (`int`, `0..=65535`, default
+    /// `None`). A non-default port is folded into the host by the kernel,
+    /// so the connection goes to `host:port`. Port `0` and the scheme
+    /// default (443 for `https`, 80 for `http`) change nothing. The host
+    /// must not carry credentials, a path, a query, or a fragment, and an
+    /// IPv6 address needs brackets. A non-default port already in `host`
+    /// wins over `port`, and the kernel logs a warning when they differ. A
+    /// bad host/port combination raises `KernelError` (`InvalidArgument`). A
+    /// value outside `0..=65535`, or a non-int, raises `ValueError`.
+    ///
     /// Auth: pass `auth_type` plus the matching credentials.
     ///
     /// - `"pat"` (or omit `auth_type` and pass `access_token`):
@@ -351,6 +392,7 @@ impl Session {
         host,
         http_path,
         *,
+        port=None,
         auth_type=None,
         access_token=None,
         client_id=None,
@@ -416,6 +458,7 @@ impl Session {
         py: Python<'_>,
         host: String,
         http_path: String,
+        port: Option<Bound<'_, PyAny>>,
         auth_type: Option<String>,
         access_token: Option<String>,
         client_id: Option<String>,
@@ -478,6 +521,9 @@ impl Session {
         telemetry_circuit_breaker_threshold: Option<u32>,
         telemetry_circuit_breaker_timeout_ms: Option<u64>,
     ) -> PyResult<Self> {
+        // Range/type check first: a bad port is a plain argument error and
+        // never reaches the kernel.
+        let port = parse_port(port)?;
         // Resolve auth_type. Explicit `auth_type` always wins. When
         // omitted, default to "pat" if `access_token` was passed
         // (back-compat for existing PAT callers). A bare
@@ -603,20 +649,8 @@ impl Session {
             None
         };
 
-        // One tokio runtime per session. Multi-thread so CloudFetch
-        // chunk downloads can overlap with the main poll loop. Worker
-        // count left to tokio's default (logical CPU count).
-        let runtime = Arc::new(KernelRuntime::new(
-            Builder::new_multi_thread()
-                .enable_all()
-                .thread_name("dbx-sql-kernel")
-                .build()
-                .map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "failed to build tokio runtime: {e}"
-                    ))
-                })?,
-        ));
+        // One tokio runtime per session.
+        let runtime = Arc::new(KernelRuntime::build()?);
 
         // `Session::open` is async and grabs the current tokio handle.
         // Drive it on the runtime; the macro detaches the GIL for the
@@ -628,7 +662,7 @@ impl Session {
         let rt = runtime.clone();
         let session = run_kernel!(py, rt, async {
             let mut builder = KSession::builder()
-                .http_path(host, http_path)
+                .connection(connection_config(host, &http_path, port)?)
                 .auth(auth_config);
             if let Some(tls) = tls_config {
                 builder = builder.tls(tls);

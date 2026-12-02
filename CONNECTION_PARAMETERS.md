@@ -32,6 +32,46 @@ warehouse id and org id out of a `/sql/1.0/warehouses/{id}` path).
 | `warehouse_id` | Warehouse id, e.g. `abc123`. Accepts `/sql/1.0/warehouses/{id}` and legacy `/sql/1.0/endpoints/{id}` forms via `from_http_path`. | **(required)** |
 | `org_id` | Workspace organization id for multi-tenant routing; sent as the `x-databricks-org-id` header. Auto-populated from the `?o=` query parameter of the HTTP path. | `None` |
 
+### Connection port
+
+A connection port is an input, not a field: the kernel folds it into `host`
+as `scheme://host:port`, and the transport connects there. Set it with
+`ConnectionConfig::with_port(port)` in Rust, the pyo3 `port=` keyword, the
+napi `port` option, or `kernel_session_config_set_port` in the C ABI. Bindings
+no longer build the port into the host string themselves.
+
+| Port | Effect |
+|------|--------|
+| `0` (or omitted) | Unset. The host is unchanged. |
+| The scheme default (`443` for `https`, `80` for `http`) | Unchanged, with no validation. |
+| Any other port | Appended to the host, which otherwise stays as written. |
+
+The host is parsed with the same URL parser the transport uses. A non-default
+port is rejected with `InvalidArgument` when:
+
+- the host has credentials (`user:pw@host`);
+- the host has a path, query or fragment;
+- the parser rejects the host: an empty host, a bad embedded port, or an IPv6
+  address without brackets (write `[2001:db8::1]`, not `2001:db8::1`).
+
+Error text never repeats the host, so credentials or tokens in it stay out of
+errors and logs.
+
+A non-default port already in the host (`host:N` or `[v6]:N`) is kept and
+wins over the requested port, and the kernel logs a `WARN` when they differ. A
+default port written in the host (`host:443`) counts as no port, so the
+requested port is used. A requested port equal to the scheme default is
+treated as unset, so it never warns. Only `http` and `https` hosts are
+accepted. The applied port is reported as `host_info.port` in connection
+telemetry.
+
+The C ABI validates eagerly. A bad host/port combination returns
+`InvalidArgument` from whichever of `kernel_session_config_set_port`,
+`kernel_session_config_set_warehouse` or `kernel_session_config_set_http_path`
+is called second, and the config is unchanged. The port number itself is
+checked once, in the kernel (`config::port_from_value`), for every binding,
+before any network I/O.
+
 ## `AuthConfig` — authentication (required)
 
 An enum; pick one variant. Use the validating constructors
@@ -69,8 +109,8 @@ bindings just select the flow.
 - **Azure U2M (`AzureOAuthU2M`, `azure-oauth`): planned — not yet in v0.**
   The `AzureOAuthU2M` variant / `AuthConfig::azure_oauth_u2m(...)` constructor and
   the pyo3 `auth_type="azure-oauth"` selector are **not** shipped in this release;
-  the design (PECOBLR-4120) is tracked in
-  `docs/designs/PECOBLR-4141-azure-service-principal-design.md`. When it lands the
+  the design (PECOBLR-4120) is tracked in the
+  [Azure service-principal design](https://github.com/databricks/databricks-sql-kernel/blob/main/docs/designs/PECOBLR-4141-azure-service-principal-design.md). When it lands the
   kernel will pin the workspace **v2.0** endpoints
   (`{host}/oidc/oauth2/v2.0/{authorize,token}`, which the workspace redirects to
   Entra), the Azure app client id (`96eecda7-…`), port `8030`, and the
@@ -87,8 +127,8 @@ bindings just select the flow.
   `azure_tenant_id` (optional — auto-discovered when omitted),
   `azure_workspace_resource_id` (optional — enables the management-token add-on,
   see below), `identity_federation_client_id` (optional WIF). Construct via the
-  `AuthConfig::azure_service_principal(...)` validating constructor. See
-  `docs/designs/PECOBLR-4141-azure-service-principal-design.md`.
+  `AuthConfig::azure_service_principal(...)` validating constructor. See the
+  [Azure service-principal design](https://github.com/databricks/databricks-sql-kernel/blob/main/docs/designs/PECOBLR-4141-azure-service-principal-design.md).
 
   The generic `OAuthM2M` path (Entra `token_url_override` +
   `2ff814a6-…/.default` scope) still works and requires an explicit tenant;

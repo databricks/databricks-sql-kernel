@@ -28,10 +28,16 @@ use crate::kernel_error::Result;
 use crate::reader::ResultReader;
 use crate::telemetry::ExecutionResultFormat;
 use crate::types::cloudfetch::CloudFetchLink;
-use crate::types::sea::{ExecuteParams, ResultManifest, StatementStatus};
+use crate::types::sea::{ExecuteParams, ResultManifest, StatementParameterSet, StatementStatus};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExecutionParams {
+    pub scalar: ExecuteParams,
+    pub parameter_sets: Vec<StatementParameterSet>,
+}
 
 // ─── Transport-shared config ────────────────────────────────────────
 
@@ -190,6 +196,18 @@ pub(crate) struct ExecuteResultData {
     pub(crate) inline_next_chunk_index: Option<i64>,
 }
 
+impl ExecuteResponse {
+    /// Whether this response carries its entire result inline, so reading it
+    /// needs no further requests.
+    pub(crate) fn has_entire_result_inline(&self) -> bool {
+        self.result.as_ref().is_some_and(|result| {
+            let links = result.external_links.as_deref().unwrap_or_default();
+            let inline = result.inline_arrow_data.as_deref().unwrap_or_default();
+            links.is_empty() && !inline.is_empty() && result.inline_next_chunk_index.is_none()
+        })
+    }
+}
+
 /// Result of fetching chunk links.
 #[derive(Debug, Clone)]
 pub(crate) struct ChunkLinkFetchResult {
@@ -297,12 +315,12 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        params: &ExecutionParams,
         timeout: ExecutionTimeout,
     ) -> Result<ExecuteResult>;
 
     /// Execute a SQL statement relying on the server's default inline wait
-    /// (the caller's `ExecuteParams` omit `wait_timeout`/`on_wait_timeout` unless
+    /// (the caller's `ExecutionParams` omit `wait_timeout`/`on_wait_timeout` unless
     /// a `query_timeout_secs` was set), returning WITHOUT the internal poll loop
     /// — the Thrift/JDBC directResults model.
     ///
@@ -314,7 +332,7 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        params: &ExecutionParams,
     ) -> Result<DirectOutcome>;
 
     /// Submit a SQL statement without polling for completion.
@@ -336,7 +354,7 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        params: &ExecutionParams,
     ) -> Result<ExecuteResponse>;
 
     /// Materialise a reader from an observed terminal response.

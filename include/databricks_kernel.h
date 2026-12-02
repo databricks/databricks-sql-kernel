@@ -245,6 +245,24 @@ KernelStatusCode kernel_session_config_set_http_path(KernelSessionConfig* config
                                                      const char* host,
                                                      const char* http_path);
 
+/* Connection port — optional, may be set before or after the host; last call
+ * wins. `port` is a signed 64-bit integer so callers pass their own integer
+ * type as is; a value outside 0..65535 returns KernelStatusCode_InvalidArgument.
+ * `0` (the default) means unset. The scheme default (443 for https, 80 for
+ * http) is accepted and changes nothing. Any other port is folded into the
+ * host at kernel_session_open, so the kernel connects to host:port.
+ *
+ * The host must not carry userinfo (`user:pw@host`), a path, a query or a
+ * fragment, and must be a valid host (an IPv6 address needs brackets). A
+ * non-default port already in the host (`host:N` or `[v6]:N`) is kept and wins
+ * over this one, and the kernel logs a warning when they differ; a default
+ * port written in the host (`host:443`) counts as none. Validation is eager: a
+ * bad combination returns KernelStatusCode_InvalidArgument from whichever of
+ * this call or the host setter came second, and leaves the config unchanged.
+ * Error text never repeats the host. */
+KernelStatusCode kernel_session_config_set_port(KernelSessionConfig* config,
+                                                int64_t port);
+
 /* Authentication — call exactly one; the last one wins. */
 KernelStatusCode kernel_session_config_set_auth_pat(KernelSessionConfig* config,
                                                     const char* token);
@@ -404,7 +422,8 @@ KernelStatusCode kernel_init_logging(const char* level, const char* file_path);
  * that kernel operation. Hosts that need asynchronous logging can copy the
  * record into their own bounded queue and return. Strings are valid only during
  * the callback. Calls may be concurrent; copy retained strings and synchronize
- * the destination. `user_data` is the pointer supplied at initialization. */
+ * the destination. `user_data` is the pointer supplied at initialization.
+ * Kernel threads run with SIGPIPE blocked; callbacks must not unblock it. */
 typedef void (*KernelLogCallback)(const char* level, const char* target,
                                   const char* message, void* user_data);
 
@@ -467,6 +486,32 @@ KernelStatusCode kernel_session_config_set_tls_skip_hostname_verification(Kernel
 KernelStatusCode kernel_session_config_set_tls_client_certificate(
     KernelSessionConfig* config, const uint8_t* cert_pem, size_t cert_len,
     const uint8_t* key_pem, size_t key_len);
+
+/* Enable or disable TLS certificate-revocation checking (default: off).
+ *
+ * Supported only on Windows with the tls-rustls backend, where Windows CryptoAPI
+ * checks the revocation of the chain it builds for the server certificate, after
+ * webpki has verified the chain. A revoked certificate is always rejected.
+ * `accept_undetermined` governs a status that cannot be determined (a fetch
+ * failure or timeout, an offline status, a partial chain): false rejects it
+ * (strict), true accepts it. `check_revocation` false disables the check whatever
+ * `accept_undetermined` says. Revocation is also skipped when the self-signed
+ * setter is set.
+ *
+ * CRL and OCSP retrieval uses Windows networking and proxy settings, not the
+ * kernel's proxy configuration, and Windows caches the results. The check is
+ * synchronous: it blocks the calling thread's TLS handshake until CryptoAPI
+ * returns, so a connect or operation timeout can be exceeded by up to the
+ * revocation budget (about 10 s for CRL and OCSP retrieval in total, shared by a
+ * handshake's one or two chain builds; AIA and other chain-building fetches are
+ * bounded per URL, not in total). Session
+ * resumption is disabled while checking is on.
+ *
+ * Requesting it on any other platform, or on tls-native, makes opening a session
+ * fail with InvalidArgument, and the error names the unsupported platform or
+ * backend. So does requesting it for a host that is not https. */
+KernelStatusCode kernel_session_config_set_tls_certificate_revocation(
+    KernelSessionConfig* config, bool check_revocation, bool accept_undetermined);
 
 /* Configure the HTTP retry / backoff policy. `min_wait_ms` / `max_wait_ms`
  * are the backoff-wait bounds between attempts (the wait is exponential
@@ -684,13 +729,25 @@ KernelStatusCode kernel_session_rollback(kernel_session_t* session);
 /* ─── Statement ───────────────────────────────────────────────────────*/
 
 /* Set the statement's SQL text, replacing any previously set SQL. Also clears
- * every previously-bound parameter (raw and the typed positional binders below),
+ * every previously-bound parameter (raw, typed, and native parameter sets),
  * so a reused statement handle starts each query with a fresh parameter set. */
 KernelStatusCode kernel_statement_set_sql(kernel_statement_t* stmt, const char* sql);
 
+/* Snapshot current scalar bindings as the next ordered native parameter set,
+ * then clear the scalar bindings. Repeat bind + add_parameter_set for each set,
+ * then use kernel_statement_execute to submit the entire batch in one request.
+ * The caller selects eligible SQL; the server validates the parameter sets.
+ * Scalar bindings and batch sets cannot be submitted together.
+ * kernel_statement_set_sql clears all snapshots. Execute retains them.
+ * num_modified_rows reports the aggregate affected count, or -1 if unavailable.
+ *
+ * Errors reading the batch's affected-row count are non-retryable because
+ * the rows may already be committed. */
+KernelStatusCode kernel_statement_add_parameter_set(kernel_statement_t* stmt);
+
 /* Typed positional parameter binding (1-based ordinal); the kernel infers the
  * SEA wire type from the C type. These are the "typed params" the
- * kernel_statement_bind_parameter contract refers to: within one statement they
+ * kernel_statement_bind_parameter contract refers to: within one parameter set they
  * cannot be combined with kernel_statement_bind_parameter (raw binds) — pick one
  * binding style. The conflict is reported at kernel_statement_execute, not here. */
 KernelStatusCode kernel_statement_bind_null(kernel_statement_t* stmt, size_t ordinal);
@@ -710,14 +767,14 @@ KernelStatusCode kernel_statement_bind_string(kernel_statement_t* stmt, size_t o
  * non-empty (an empty type is rejected here with InvalidArgument).
  *
  * Lifecycle: raw binds ACCUMULATE (each call appends a marker in push order);
- * they carry no ordinal to overwrite by. kernel_statement_set_sql is the sole
- * reset point — it clears ALL prior binds (raw AND the typed positional binders
- * below) so each set_sql begins a fresh parameter set. kernel_statement_execute
- * does NOT clear them, so a host reusing one statement handle across queries must
- * call set_sql before re-binding, or the prior query's markers persist and the
+ * they carry no ordinal to overwrite by. kernel_statement_add_parameter_set
+ * snapshots and clears current binds. kernel_statement_set_sql clears ALL
+ * scalar binds and parameter sets. kernel_statement_execute does NOT clear
+ * them, so a host reusing one statement handle across queries must call
+ * set_sql before re-binding, or the prior query's markers persist and the
  * server sees the wrong parameter count.
  *
- * Two mutual-exclusion rules hold within one statement, both enforced at
+ * Two mutual-exclusion rules hold within each scalar parameter set, enforced at
  * kernel_statement_execute (this call always returns Success on a valid
  * arg — the conflict surfaces later as InvalidArgument from execute):
  *   - positional and named raw params cannot be mixed;
