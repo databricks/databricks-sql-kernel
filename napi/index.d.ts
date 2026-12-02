@@ -863,13 +863,9 @@ export declare class AsyncStatement {
    * closed-handle short-circuit and returns `Ok(())` without
    * re-attempting the wire call. The kernel's own `Drop`
    * fire-and-forget retry runs once in the background after an awaited
-   * close fails. Once any stream of this execution reaches successful
-   * EOF, close schedules background cleanup instead: cleanup errors are
-   * not returned and do not trigger a `Drop` retry, even if another
-   * stream is unread or partly read.
-   * Same-session attach/status waits for background `CloseStatement` before
-   * reading server state (`CLOSED` on success); independent sessions may still
-   * observe `SUCCEEDED` until cleanup finishes.
+   * close fails. After a successful drain, close returns without waiting
+   * for server cleanup: cleanup errors are not returned and do not trigger
+   * a `Drop` retry. `status()` after close rejects with `InvalidStatementHandle`.
    *
    * Also invalidates the handles `awaitResult()` returned: their
    * `fetchNextBatch()` then rejects with `InvalidStatementHandle`,

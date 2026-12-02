@@ -1,10 +1,95 @@
+// Copyright (c) 2026 Databricks, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 use super::*;
 use databricks_sql_kernel::{ExecutedAsyncStatement, HttpConfig};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Notify;
 
 const SESSION_PATH: &str = "/api/2.0/sql/sessions/sess-test";
 const STATEMENT_PATH: &str = "/api/2.0/sql/statements/stmt-cleanup";
+
+struct DeleteGate {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    released: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DeleteGate {
+    async fn mount(server: &MockServer, target: &str, status: u16) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}", listener.local_addr().unwrap());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let released = Arc::new(AtomicBool::new(false));
+        let (seen, ready) = (Arc::clone(&started), Arc::clone(&release));
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("DELETE "), "{line}");
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            seen.notify_one();
+            ready.notified().await;
+            socket
+                .write_all(format!("HTTP/1.1 {status} Test\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes())
+                .await
+                .unwrap();
+        });
+        Mock::given(method("DELETE"))
+            .and(path(target))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", location))
+            .with_priority(1)
+            .expect(1)
+            .mount(server)
+            .await;
+        Self {
+            started,
+            release,
+            released,
+            task,
+        }
+    }
+
+    async fn started(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.started.notified())
+            .await
+            .expect("DELETE must reach its release gate");
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+        self.release.notify_one();
+    }
+}
+
+impl Drop for DeleteGate {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 struct Cleanup {
     server: MockServer,
@@ -20,7 +105,7 @@ impl Cleanup {
         mount_submit(&server, pending_body("stmt-cleanup")).await;
         let mut http = HttpConfig::default();
         http.overall_timeout = budget;
-        http.request_timeout = Duration::from_secs(3);
+        http.request_timeout = budget.max(Duration::from_secs(3));
         http.retry_max_retries = 0;
         let log = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
@@ -96,6 +181,36 @@ impl Cleanup {
             .await;
     }
 
+    async fn held_statement(&self, status: u16, not_found: bool) -> DeleteGate {
+        let gate = DeleteGate::mount(&self.server, STATEMENT_PATH, status).await;
+        let released = Arc::clone(&gate.released);
+        let mut body: serde_json::Value = serde_json::from_str(&succeeded_inline_body(
+            "stmt-cleanup",
+            &int64_batch("n", vec![]),
+        ))
+        .unwrap();
+        body["manifest"]["total_chunk_count"] = json!(0);
+        let body = body.to_string();
+        Mock::given(method("GET"))
+            .and(path(STATEMENT_PATH))
+            .respond_with(move |_: &wiremock::Request| {
+                if status == 200 && released.load(Ordering::Acquire) {
+                    if not_found {
+                        ResponseTemplate::new(404).set_body_json(json!({
+                            "error_code": "STATEMENT_NOT_FOUND", "message": "closed"
+                        }))
+                    } else {
+                        ResponseTemplate::new(200).set_body_string(closed_body("stmt-cleanup"))
+                    }
+                } else {
+                    ResponseTemplate::new(200).set_body_string(body.clone())
+                }
+            })
+            .mount(&self.server)
+            .await;
+        gate
+    }
+
     async fn deletes(&self, target: &str) -> usize {
         self.server
             .received_requests()
@@ -104,21 +219,6 @@ impl Cleanup {
             .iter()
             .filter(|request| request.method.as_str() == "DELETE" && request.url.path() == target)
             .count()
-    }
-
-    async fn wait_for_delete(&self, session: bool) {
-        let target = if session {
-            SESSION_PATH
-        } else {
-            STATEMENT_PATH
-        };
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while self.deletes(target).await == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("DELETE must start");
     }
 
     fn logs(&self) -> String {
@@ -162,23 +262,22 @@ async fn background_failure_warns_only_while_session_open() {
     for drained in [false, true] {
         for closing in [false, true] {
             let (fixture, session) = Cleanup::open(Duration::from_secs(3)).await;
-            fixture
-                .session_delete(200, Duration::from_millis(700))
-                .await;
-            fixture.statement(400, Duration::from_millis(250)).await;
+            let session_delete = DeleteGate::mount(&fixture.server, SESSION_PATH, 200).await;
+            let statement_delete = fixture.held_statement(400, false).await;
             let (_statement, mut owner) = submit(&session, drained).await;
             if drained {
                 ExecutedAsyncStatement::close(&mut owner).await.unwrap();
             }
             drop(owner);
-            fixture.wait_for_delete(false).await;
+            statement_delete.started().await;
             let (open, closing) = if closing {
                 let task = tokio::spawn(session.close());
-                fixture.wait_for_delete(true).await;
+                session_delete.started().await;
                 (None, Some(task))
             } else {
                 (Some(session), None)
             };
+            statement_delete.release();
             let logs = fixture.failure_log().await;
             assert_eq!(
                 logs.lines().filter(|line| line.contains(" WARN ")).count(),
@@ -205,9 +304,11 @@ async fn background_failure_warns_only_while_session_open() {
                         .any(|line| line.contains(" DEBUG ") && line.contains("failed")),
                     "{logs}"
                 );
+                session_delete.release();
                 task.await.unwrap().unwrap();
             }
             if let Some(session) = open {
+                session_delete.release();
                 session.close().await.unwrap();
             }
             fixture.server.verify().await;
@@ -248,9 +349,9 @@ async fn closed_session_skips_drop_and_drained_cleanup() {
 #[tokio::test]
 async fn attach_and_owner_and_attached_status_wait_for_cleanup() {
     for status in [200, 400] {
-        let (fixture, session) = Cleanup::open(Duration::from_secs(3)).await;
+        let (fixture, session) = Cleanup::open(Duration::from_secs(60)).await;
         fixture.session_delete(200, Duration::ZERO).await;
-        fixture.statement(status, Duration::from_millis(250)).await;
+        let delete = fixture.held_statement(status, false).await;
         mount_status_once(
             &fixture.server,
             "stmt-unrelated",
@@ -269,8 +370,11 @@ async fn attach_and_owner_and_attached_status_wait_for_cleanup() {
         let (_duplicate_statement, mut duplicate) = submit(&session, true).await;
         ExecutedAsyncStatement::close(&mut owner).await.unwrap();
         ExecutedAsyncStatement::close(&mut duplicate).await.unwrap();
-        fixture.wait_for_delete(false).await;
-        tokio::time::timeout(Duration::from_millis(20), async {
+        delete.started().await;
+        let mut attaching = Box::pin(session.attach_async_statement("stmt-cleanup"));
+        let mut owner_status = Box::pin(owner.status());
+        let mut observer_status = Box::pin(observer.status());
+        let independent_reads = async {
             session
                 .attach_async_statement("stmt-unrelated")
                 .await
@@ -279,39 +383,26 @@ async fn attach_and_owner_and_attached_status_wait_for_cleanup() {
                 unrelated.status().await.unwrap(),
                 StatementStatus::Running
             ));
-        })
-        .await
-        .expect("an unrelated id must not wait for DELETE");
-        tokio::time::timeout(Duration::from_millis(20), async {
             let mut awaited = observer.await_result().await.unwrap();
             assert!(awaited.next_batch().await.unwrap().is_none());
             let mut fetched = observer.fetch_result().await.unwrap();
             assert!(fetched.next_batch().await.unwrap().is_none());
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                _ = &mut attaching => panic!("attach itself must wait for DELETE"),
+                _ = &mut owner_status => panic!("owner status must wait for DELETE"),
+                _ = &mut observer_status => panic!("attached status must wait for DELETE"),
+                _ = independent_reads => {}
+            }
         })
         .await
-        .expect("already-attached result reads must not wait for DELETE");
-        let mut attaching = Box::pin(session.attach_async_statement("stmt-cleanup"));
-        let mut owner_status = Box::pin(owner.status());
-        let mut observer_status = Box::pin(observer.status());
-        for (name, waiting) in [
-            ("owner", &mut owner_status),
-            ("attached", &mut observer_status),
-        ] {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), waiting)
-                    .await
-                    .is_err(),
-                "{name} status must wait for DELETE"
-            );
-        }
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut attaching)
-                .await
-                .is_err(),
-            "attach itself must wait for DELETE"
-        );
+        .expect("unrelated ids and already-attached result reads must finish while DELETE is held");
+        assert!(!delete.released.load(Ordering::Acquire));
+        delete.release();
         let (attached, owner_status, observer_status) =
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::join!(attaching, owner_status, observer_status)
             })
             .await
@@ -332,6 +423,68 @@ async fn attach_and_owner_and_attached_status_wait_for_cleanup() {
             1,
             "duplicate handles must share one DELETE"
         );
+        session.close().await.unwrap();
+        fixture.server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn drained_owner_result_reads_wait_for_cleanup() {
+    for fetch in [false, true] {
+        let (fixture, session) = Cleanup::open(Duration::from_secs(60)).await;
+        let delete = fixture.held_statement(200, true).await;
+        let (_statement, mut owner) = submit(&session, true).await;
+        ExecutedAsyncStatement::close(&mut owner).await.unwrap();
+        delete.started().await;
+        let mut result = Box::pin(async {
+            if fetch {
+                owner.fetch_result().await
+            } else {
+                owner.await_result().await
+            }
+        });
+        mount_status_once(&fixture.server, "stmt-probe", running_body("stmt-probe")).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                _ = &mut result => panic!("closed owner's result read must wait for DELETE"),
+                probe = session.attach_async_statement("stmt-probe") => { probe.unwrap(); }
+            }
+        })
+        .await
+        .expect("unrelated probe must finish while owner result read waits");
+        delete.release();
+        let error = tokio::time::timeout(Duration::from_secs(10), result)
+            .await
+            .unwrap()
+            .err()
+            .expect("fresh status after drained close");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(fixture.deletes(STATEMENT_PATH).await, 1);
+        session.close().await.unwrap();
+        fixture.server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn drop_cleanup_does_not_delay_attach_or_status() {
+    for drained in [false, true] {
+        let (fixture, session) = Cleanup::open(Duration::from_secs(60)).await;
+        let delete = fixture.held_statement(200, false).await;
+        let (_statement, owner) = submit(&session, drained).await;
+        drop(owner);
+        delete.started().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let attached = session
+                .attach_async_statement("stmt-cleanup")
+                .await
+                .unwrap();
+            assert_eq!(attached.status().await.unwrap().as_str(), "Succeeded");
+        })
+        .await
+        .expect("Drop cleanup must not delay same-id observers");
+        assert!(!delete.released.load(Ordering::Acquire));
+        delete.release();
         session.close().await.unwrap();
         fixture.server.verify().await;
     }

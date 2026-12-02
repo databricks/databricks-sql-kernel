@@ -241,6 +241,14 @@ impl SessionInner {
         self.pending_statement_closes.register(statement_id)
     }
 
+    pub(crate) fn is_statement_closing(&self, statement_id: &str) -> bool {
+        self.pending_statement_closes
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(statement_id)
+    }
+
     pub(crate) fn statement_close_budget(&self) -> Duration {
         self.config
             .http

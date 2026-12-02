@@ -726,7 +726,8 @@ impl ExecutedAsyncStatement {
     /// Block until the server reaches a terminal state, then return
     /// the result stream. Internally polls using the session's
     /// [`crate::client::TransportConfig`] cadence and ceiling.
-    /// Result reads do not wait for background cleanup and may race another handle's close.
+    /// After this owner's close, waits for its background cleanup before polling.
+    /// Already-attached result reads may race another handle's close.
     ///
     /// **Drop-cancellation.** Dropping the returned future before
     /// it resolves to a terminal state (e.g. a winning branch in
@@ -745,6 +746,11 @@ impl ExecutedAsyncStatement {
         let span = self.session.log_span().clone();
         let result = async {
             self.check_read_validity()?;
+            if self.owning && self.owner_released.load(Ordering::Acquire) {
+                self.session
+                    .wait_for_statement_close(&self.statement_id)
+                    .await;
+            }
             if let Some(response) = self.take_pending_result() {
                 return self.materialise_result(response).await;
             }
@@ -911,11 +917,17 @@ impl ExecutedAsyncStatement {
     /// Until then, returns `ErrorCode::InvalidState` with a clear
     /// message pointing callers at [`status`](Self::status). Useful
     /// when the caller has already confirmed completion themselves.
-    /// Result reads do not wait for background cleanup and may race another handle's close.
+    /// After this owner's close, waits for its background cleanup before polling.
+    /// Already-attached result reads may race another handle's close.
     pub async fn fetch_result(&self) -> Result<ResultStream> {
         let span = self.session.log_span().clone();
         let result = async {
             self.check_read_validity()?;
+            if self.owning && self.owner_released.load(Ordering::Acquire) {
+                self.session
+                    .wait_for_statement_close(&self.statement_id)
+                    .await;
+            }
             let response = match self.take_pending_result() {
                 Some(response) => response,
                 None => {
@@ -1205,8 +1217,8 @@ impl ExecutedAsyncStatement {
     /// read. Ownership is released before returning; cleanup errors are not returned
     /// and do not trigger a Drop retry. Without a successful drain, close awaits
     /// cleanup. Background cleanup is best-effort if the runtime shuts down.
-    /// After a drained close, same-session attach/status waits for background
-    /// `CloseStatement` before reading server state (`CLOSED` on success);
+    /// After a drained close, same-session attach/status and this owner's result
+    /// reads wait for background `CloseStatement` before reading server state;
     /// independent sessions may still observe `SUCCEEDED` until cleanup finishes.
     pub async fn close(&mut self) -> Result<()> {
         self.statement_telemetry.finalize(None);
@@ -1272,8 +1284,16 @@ impl ExecutedAsyncStatement {
         if self.session.is_closed() {
             return;
         }
-        let Some(pending_close) = self.session.register_statement_close(&self.statement_id) else {
-            return;
+        let pending_close = if drained_close {
+            let Some(pending) = self.session.register_statement_close(&self.statement_id) else {
+                return;
+            };
+            Some(pending)
+        } else {
+            if self.session.is_statement_closing(&self.statement_id) {
+                return;
+            }
+            None
         };
         let transport = Arc::clone(self.session.transport());
         let runtime = self.session.runtime_handle().clone();
