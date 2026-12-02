@@ -140,6 +140,15 @@ impl Storage {
     }
 }
 
+/// Stops a spawned transfer when the call driving it is dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// One execution's transfer. Every result stream of the execution shares it,
 /// so the transfer runs at most once.
 pub(crate) struct VolumeState {
@@ -161,7 +170,7 @@ impl VolumeState {
     }
 
     pub(crate) async fn complete(
-        &self,
+        self: &Arc<Self>,
         instruction: Result<Option<RecordBatch>>,
         options: &VolumeOptions,
         input_bytes: Option<Bytes>,
@@ -182,12 +191,21 @@ impl VolumeState {
                 if self.started.swap(true, Ordering::AcqRel) {
                     return Err(cancelled());
                 }
+                // On the runtime's own threads, which kernel-owned runtimes set to block
+                // SIGPIPE, a pipe whose reader exits fails the write instead of killing
+                // the host.
+                let (state, options) = (Arc::clone(self), options.clone());
+                let task = tokio::spawn(async move {
+                    state.transfer(instruction, &options, input_bytes).await
+                });
+                let _abort = AbortOnDrop(task.abort_handle());
                 tokio::select! {
                     biased;
                     _ = self.cancellation.cancelled() => Err(cancelled()),
-                    result = self.transfer(instruction, options, input_bytes) => {
-                        result.map(|()| VolumeCompletion::Completed)
-                    }
+                    joined = task => match joined {
+                        Ok(result) => result.map(|()| VolumeCompletion::Completed),
+                        Err(e) => Err(Error::internal().message(format!("Volume transfer failed: {e}"))),
+                    },
                 }
             })
             .await
@@ -728,8 +746,12 @@ async fn prepare(
                     ))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    #[cfg_attr(not(unix), allow(unused_mut))]
+                    // Named after the destination, so one left by a killed process is recognisable.
+                    let mut prefix = std::ffi::OsString::from(".");
+                    prefix.push(path.file_name().unwrap_or_default());
+                    prefix.push(".");
                     let mut builder = tempfile::Builder::new();
+                    builder.prefix(&prefix);
                     // The mode a newly created file gets, rather than owner-only.
                     #[cfg(unix)]
                     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
@@ -800,8 +822,24 @@ impl Local {
                     roots,
                 } => {
                     drop(temp);
-                    path.persist_noclobber(allowed_path(&requested, &roots)?)
-                        .map_err(|e| local_error(e.error))
+                    let destination = allowed_path(&requested, &roots)?;
+                    match path.persist_noclobber(&destination) {
+                        // Some filesystems support neither a rename that keeps an existing
+                        // file nor hard links, so the download is copied instead.
+                        Err(error) if error.error.kind() != std::io::ErrorKind::AlreadyExists => {
+                            let mut source =
+                                std::fs::File::open(&error.path).map_err(local_error)?;
+                            let mut file = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&destination)
+                                .map_err(local_error)?;
+                            std::io::copy(&mut source, &mut file)
+                                .map(drop)
+                                .map_err(local_error)
+                        }
+                        result => result.map_err(|e| local_error(e.error)),
+                    }
                 }
                 #[cfg(unix)]
                 Destination::Stream { .. } => Ok(()),
@@ -1077,7 +1115,7 @@ mod tests {
     }
 
     async fn run(
-        state: &VolumeState,
+        state: &Arc<VolumeState>,
         batch: RecordBatch,
         root: &Path,
         input_bytes: Option<Vec<u8>>,
