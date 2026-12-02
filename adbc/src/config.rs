@@ -28,6 +28,7 @@ pub(crate) const WAREHOUSE_ID: &str = "adbc.databricks.warehouse_id";
 pub(crate) const ACCESS_TOKEN: &str = "adbc.databricks.auth.token";
 pub(crate) const CATALOG: &str = "adbc.databricks.catalog";
 pub(crate) const SCHEMA: &str = "adbc.databricks.schema";
+pub(crate) const IGNORE_TRANSACTIONS: &str = "adbc.databricks.ignore_transactions";
 pub(crate) const USER_AGENT_ENTRY: &str = "adbc.databricks.user_agent_entry";
 const USER_AGENT_ENTRY_ALIAS: &str = "adbc.spark.user_agent_entry";
 const AUTH_TYPE: &str = "adbc.databricks.auth.type";
@@ -186,6 +187,7 @@ pub(crate) struct DatabaseConfig {
     session_conf: HashMap<String, String>,
     query_tags: Option<String>,
     escape_catalog_name: Option<bool>,
+    ignore_transactions: Option<bool>,
     geospatial: Preferred<kernel::GeospatialResultRepresentation>,
 }
 
@@ -242,6 +244,7 @@ pub(crate) struct ResolvedConfig {
     pub(crate) result: kernel::ResultConfig,
     pub(crate) session_conf: HashMap<String, String>,
     pub(crate) escape_catalog_name: bool,
+    pub(crate) ignore_transactions: bool,
     pub(crate) geospatial: kernel::GeospatialResultRepresentation,
 }
 
@@ -352,6 +355,7 @@ impl DatabaseConfig {
             }
             QUERY_TAGS => self.query_tags = Some(string_value(value, key)?),
             ESCAPE_CATALOG_NAME => self.escape_catalog_name = Some(boolean_compat(value, key)?),
+            IGNORE_TRANSACTIONS => self.ignore_transactions = Some(boolean(value, key)?),
             ENABLE_COMPLEX_DATATYPE_SUPPORT => {
                 self.result.complex_types_as_json = !boolean(value, key)?
             }
@@ -543,6 +547,7 @@ impl DatabaseConfig {
                     _ => "unknown".to_string(),
                 }),
                 ESCAPE_CATALOG_NAME => Some(self.escape_catalog_name.unwrap_or(true).to_string()),
+                IGNORE_TRANSACTIONS => Some(self.ignore_transactions.unwrap_or(true).to_string()),
                 _ => None,
             }
         };
@@ -610,6 +615,7 @@ impl DatabaseConfig {
             result: self.result.clone(),
             session_conf,
             escape_catalog_name: self.escape_catalog_name.unwrap_or(true),
+            ignore_transactions: self.ignore_transactions.unwrap_or(true),
             geospatial: self.geospatial.get().copied().unwrap_or_default(),
         })
     }
@@ -1213,6 +1219,24 @@ mod tests {
         assert_eq!(config.get_string(ESCAPE_CATALOG_NAME).unwrap(), "true");
         set(&mut config, ESCAPE_CATALOG_NAME, "false");
         assert_eq!(config.get_string(ESCAPE_CATALOG_NAME).unwrap(), "false");
+    }
+
+    #[test]
+    fn transaction_policy_defaults_true_and_requires_a_boolean() {
+        let mut config = DatabaseConfig::default();
+        assert_eq!(config.get_string(IGNORE_TRANSACTIONS).unwrap(), "true");
+        set(&mut config, IGNORE_TRANSACTIONS, false);
+        assert_eq!(config.get_string(IGNORE_TRANSACTIONS).unwrap(), "false");
+        for invalid in ["invalid".into(), 1_i64.into()] {
+            assert_eq!(
+                config
+                    .set_option(IGNORE_TRANSACTIONS, invalid)
+                    .unwrap_err()
+                    .status,
+                Status::InvalidArguments
+            );
+            assert_eq!(config.get_string(IGNORE_TRANSACTIONS).unwrap(), "false");
+        }
     }
 
     #[test]

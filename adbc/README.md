@@ -70,8 +70,33 @@ cancellation, Arrow result streaming, and ADBC metadata operations such as
 `GetInfo`, `GetObjects`, and table schema discovery. It also supports an
 optional C interface and native Rust asynchronous submission and polling.
 
-Transactions, partitioned execution, statistics, and progress reporting are
-not currently implemented.
+Partitioned execution, statistics, and progress reporting are not currently
+implemented.
+
+## Transactions
+
+Transaction control is disabled by default for compatibility. Set the database
+option `adbc.databricks.ignore_transactions` to the string `"false"` before
+opening a connection to enable it. Native connections start with autocommit on
+under either policy. With the default policy, disabling autocommit returns
+`NotImplemented`. Under either policy, native `commit()` and `rollback()` return
+`InvalidState` while autocommit is on. With the default policy, the DBAPI wrapper
+warns and stays in autocommit when its default connect requests autocommit off.
+With the opt-in, that request succeeds and the wrapper starts in manual mode.
+
+After opting in, set `OptionConnection::AutoCommit` to `"false"` and use the
+connection's `commit()` and `rollback()` methods. Commit and rollback require
+autocommit off and leave it off. Repeating the current autocommit setting is a
+no-op. Enabling autocommit with pending work returns the server error without
+committing; commit or roll back first. Failed mode changes preserve the previous
+autocommit value. Dropping the connection closes its server session, rolling
+back pending work.
+
+Multi-statement transactions require a Databricks SQL warehouse configured to
+support them and catalog-managed tables. Server restrictions and transaction
+errors still apply. The ADBC isolation-level option is unsupported. Mixing SQL
+transaction statements with the connection transaction API has undefined
+behavior under ADBC; use one approach consistently.
 
 ## Compatibility and status
 
