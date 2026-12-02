@@ -52,7 +52,7 @@ defaults:
 
 jobs:
   build-and-test:
-    name: "PyO3 build + test (Python ${{ matrix.python-version }})"
+    name: "PyO3 build + test (Python ${{ matrix.python-version }}${{ matrix.pyarrow != 'latest' && format(', pyarrow {0}', matrix.pyarrow) || '' }})"
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
@@ -83,6 +83,15 @@ jobs:
         # the older `pyarrow>=14,<19` series via the env-marker split
         # in pyproject.toml, exercising that path in CI.)
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        # `uv sync` resolves the newest pyarrow inside the declared bound,
+        # so the default legs only ever see the top of `>=23.0.1,<27`.
+        # The include below adds one leg pinned to the floor, so a kernel
+        # change that breaks on the oldest supported pyarrow fails CI
+        # instead of a user's install.
+        pyarrow: ["latest"]
+        include:
+          - python-version: "3.12"
+            pyarrow: "23.0.1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -161,6 +170,13 @@ jobs:
         # asks maturin to build and install it a second time.
         run: uv run --no-sync maturin develop
 
+      - name: Pin pyarrow to the declared floor
+        if: matrix.pyarrow != 'latest'
+        working-directory: pyo3
+        # Pin after maturin installs dependencies so a stale floor fails the
+        # installed-dependency check instead of being silently upgraded.
+        run: uv pip install "pyarrow==${{ matrix.pyarrow }}"
+
       - name: pytest (no-network + live tiers)
         working-directory: pyo3
         # `conftest.py` decorates the warehouse-bound tests with
@@ -177,7 +193,7 @@ jobs:
   # intentionally substitutes the credential-free package proxies and omits
   # the azure-prod environment, its secrets, and the live-test tier.
   fork-build-and-test:
-    name: "PyO3 build + test (Python ${{ matrix.python-version }})"
+    name: "PyO3 build + test (Python ${{ matrix.python-version }}${{ matrix.pyarrow != 'latest' && format(', pyarrow {0}', matrix.pyarrow) || '' }})"
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
     permissions:
       contents: read
@@ -192,6 +208,11 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        # Same floor leg as `build-and-test`; see the comment there.
+        pyarrow: ["latest"]
+        include:
+          - python-version: "3.12"
+            pyarrow: "23.0.1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -227,6 +248,11 @@ jobs:
       - name: Build and install wheel
         working-directory: pyo3
         run: uv run --no-sync maturin develop
+
+      - name: Pin pyarrow to the declared floor
+        if: matrix.pyarrow != 'latest'
+        working-directory: pyo3
+        run: uv pip install "pyarrow==${{ matrix.pyarrow }}"
 
       - name: Run no-network tests
         working-directory: pyo3
