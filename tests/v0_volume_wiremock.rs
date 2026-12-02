@@ -18,7 +18,8 @@ use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_ipc::writer::StreamWriter;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use databricks_sql_kernel::{
-    AuthConfig, ConnectionConfig, ErrorCode, HttpConfig, Session, VolumeCompletion, VolumeOptions,
+    AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, HttpConfig, Session,
+    VolumeCompletion, VolumeOptions,
 };
 use serde_json::json;
 use std::path::Path;
@@ -160,6 +161,8 @@ async fn sync_volume_result_completes_once_and_keeps_its_row() {
     let mut statement = session.statement();
     statement.spec().sql("GET");
     let mut executed = statement.execute().await.unwrap();
+    // Completion outlives its parent statement.
+    drop(statement);
     let stream = executed.result_stream_mut();
     assert!(stream.is_volume_operation());
     for _ in 0..2 {
@@ -249,7 +252,12 @@ async fn async_result_streams_share_one_transfer() {
 
 #[tokio::test]
 async fn cancellers_and_session_close_stop_a_running_transfer() {
-    for case in ["statement canceller", "async canceller", "session close"] {
+    for case in [
+        "statement canceller",
+        "async canceller",
+        "async handle",
+        "session close",
+    ] {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let destination = dir.path().join("download");
@@ -273,7 +281,7 @@ async fn cancellers_and_session_close_stop_a_running_transfer() {
                         .complete_volume_operation(&options, None);
                     tokio::join!(complete, stop).0
                 }
-                "async canceller" => {
+                "async canceller" | "async handle" => {
                     let executed = statement.submit().await.unwrap();
                     let canceller = executed.canceller();
                     let mut stream = executed.await_result().await.unwrap();
@@ -281,7 +289,12 @@ async fn cancellers_and_session_close_stop_a_running_transfer() {
                     drop(statement);
                     let stop = async {
                         object_requested(&server).await;
-                        let error = canceller.cancel().await.unwrap_err();
+                        let error = if case == "async handle" {
+                            executed.cancel().await
+                        } else {
+                            canceller.cancel().await
+                        }
+                        .unwrap_err();
                         assert_eq!(error.code, ErrorCode::InvalidStatementHandle);
                     };
                     tokio::join!(stream.complete_volume_operation(&options, None), stop).0
