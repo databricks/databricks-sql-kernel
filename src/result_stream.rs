@@ -494,7 +494,7 @@ pub struct ResultStream {
 
     telemetry: Option<ResultStreamTelemetry>,
 
-    volume: Option<Arc<crate::volume::VolumeState>>,
+    is_volume_operation: bool,
 }
 
 struct ResultStreamTelemetry {
@@ -610,7 +610,7 @@ impl ResultStream {
             exhausted: false,
             close_guard: None,
             telemetry: None,
-            volume: None,
+            is_volume_operation: false,
         })
     }
 
@@ -645,75 +645,32 @@ impl ResultStream {
         self.telemetry = Some(ResultStreamTelemetry::new(telemetry));
     }
 
-    pub(crate) fn attach_volume(
+    /// Records whether the server marked this result as a Volume PUT, GET or
+    /// REMOVE and, if so, runs the transfer `volume` holds before any row is
+    /// read. `None` transfers nothing.
+    pub(crate) async fn complete_volume(
         &mut self,
         manifest: Option<&crate::types::sea::ResultManifest>,
-        volume: &Arc<crate::volume::VolumeState>,
-    ) {
-        if manifest.is_some_and(|manifest| manifest.is_volume_operation) {
-            self.volume = Some(Arc::clone(volume));
-        }
-    }
-
-    pub(crate) fn cancel_volume(&self) {
-        if let Some(volume) = &self.volume {
-            volume.cancel();
-        }
-    }
-
-    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
-    pub fn is_volume_operation(&self) -> bool {
-        self.volume.is_some()
-    }
-
-    /// Runs the file transfer for a Volume PUT, GET or REMOVE result. Later
-    /// calls, including from other result streams of the same execution,
-    /// return the first outcome without transferring again.
-    ///
-    /// Call before reading rows; the instruction row stays readable. A GET
-    /// writes the object's content: a gzip `Content-Encoding` is decoded,
-    /// because it marks the stored bytes as a compressed form of that content.
-    /// A GET into a file replaces it only after the download succeeds; a
-    /// failure while copying into an existing file can leave it partly written.
-    /// On Unix a GET also writes into an existing pipe or character device as
-    /// the download arrives: a pipe waits for a reader up to the idle limit, and
-    /// a failure after the first bytes reach it is not retried.
-    /// A call abandoned mid-transfer makes later calls return `Cancelled`. A
-    /// result from [`Session::attach_async_statement`](crate::Session::attach_async_statement)
-    /// cannot transfer and returns an error. Cancelling or closing the
-    /// [`ExecutedAsyncStatement`](crate::ExecutedAsyncStatement) it came from
-    /// stops the transfer.
-    /// A PUT reads a regular file. A PUT of caller-supplied bytes, such as a
-    /// pipe's content, returns `NeedsInputStream` until called with
-    /// `input_bytes`. Cancelling stops the transfer but cannot undo a PUT
-    /// or REMOVE that storage already applied.
-    pub async fn complete_volume_operation(
-        &mut self,
-        options: &crate::volume::VolumeOptions,
-        input_bytes: Option<tokio_util::bytes::Bytes>,
-    ) -> Result<crate::volume::VolumeCompletion> {
-        let Some(volume) = self.volume.clone() else {
-            return Ok(crate::volume::VolumeCompletion::NotVolume);
+        volume: Option<&Arc<crate::volume::VolumeState>>,
+    ) -> Result<()> {
+        self.is_volume_operation = manifest.is_some_and(|manifest| manifest.is_volume_operation);
+        let Some(volume) = volume.filter(|_| self.is_volume_operation) else {
+            return Ok(());
         };
-        let result = match volume.outcome() {
-            Some(outcome) => outcome,
-            None => {
-                if self.current.is_some() || self.exhausted {
-                    return Err(Error::invalid_state().message(
-                        "complete_volume_operation must be called before reading result rows",
-                    ));
-                }
-                let instruction = self
-                    .peek_first_batch()
-                    .await
-                    .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
-                volume.complete(instruction, options, input_bytes).await
-            }
-        };
+        let instruction = self
+            .peek_first_batch()
+            .await
+            .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
+        let result = volume.complete(instruction).await;
         if let Err(error) = &result {
             self.finalize_telemetry(Some(error));
         }
         result
+    }
+
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    pub fn is_volume_operation(&self) -> bool {
+        self.is_volume_operation
     }
 
     fn reader_metrics(&self) -> Option<ResultReaderMetrics> {

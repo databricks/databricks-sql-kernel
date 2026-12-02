@@ -162,7 +162,7 @@ pub use telemetry::DriverSystemConfiguration;
 /// pyo3 crates own. Not a supported API.
 #[doc(hidden)]
 pub use util::runtime::block_sigpipe_on_current_thread;
-pub use volume::{VolumeCompletion, VolumeOptions};
+pub use volume::VolumeOptions;
 
 // === Compile-time guarantees on auto-traits ===
 //

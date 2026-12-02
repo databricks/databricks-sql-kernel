@@ -22,10 +22,10 @@ changes go in their respective binding's NEXT_CHANGELOG.
   if the host has credentials, a path, query or fragment.
 - `ProxyConfig.url`, the Rust ADBC driver's `adbc.databricks.proxy.url`,
   `HTTPS_PROXY` and `ALL_PROXY` accept SOCKS4 and SOCKS5 proxy URLs.
-- Volume `PUT`, `GET` and `REMOVE`: `ResultStream::complete_volume_operation`
-  runs the file transfer for a result the server marks as a Volume operation.
-  Local paths, with symlinks resolved, must be inside the caller's allowed
-  directories. `HttpConfig::storage_read_timeout` limits how long a transfer
+- Volume `PUT`, `GET` and `REMOVE`: with `StatementSpec::volume` set, executing
+  a statement the server marks as a Volume operation also runs its file
+  transfer. Local paths, with symlinks resolved, must be inside the caller's
+  allowed directories. `HttpConfig::storage_read_timeout` limits how long a transfer
   may go without progress (15 minutes by default). On Unix a GET can also
   write into an existing pipe or character device as the download arrives.
 

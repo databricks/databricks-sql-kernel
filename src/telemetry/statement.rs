@@ -403,9 +403,9 @@ mod tests {
             None,
             tokio::runtime::Handle::current(),
         ));
-        stream.attach_volume(Some(&manifest), &storage.transfer_state());
+        let volume = storage.transfer_state(Some(Default::default()));
         let error = stream
-            .complete_volume_operation(&Default::default(), None)
+            .complete_volume(Some(&manifest), Some(&volume))
             .await
             .unwrap_err();
 

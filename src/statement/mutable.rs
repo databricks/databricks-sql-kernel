@@ -316,7 +316,7 @@ impl Statement {
     /// Construct a new statement bound to `session`. Crate-private —
     /// wrappers obtain a `Statement` via `Session::statement()`.
     pub(crate) fn new(session: Arc<SessionInner>) -> Self {
-        let volume = Arc::new(Mutex::new(session.new_volume_state()));
+        let volume = Arc::new(Mutex::new(session.new_volume_state(None)));
         Self {
             session,
             spec: StatementSpec::new(),
@@ -480,7 +480,9 @@ impl Statement {
 
             let mut result_stream = ResultStream::from_reader(result.reader).await?;
             result_stream.attach_telemetry(telemetry_for_body.clone());
-            result_stream.attach_volume(result.manifest.as_ref(), &self.current_volume());
+            result_stream
+                .complete_volume(result.manifest.as_ref(), Some(&self.current_volume()))
+                .await?;
             // SEA puts no row count on the status envelope; for a DML it
             // returns the count as the result set. If the server didn't
             // already supply `num_modified_rows`, derive it from that
@@ -727,7 +729,9 @@ impl Statement {
                     self.last_closed = Some(Arc::clone(&closed));
                     let mut result_stream = ResultStream::from_reader(result.reader).await?;
                     result_stream.attach_telemetry(telemetry_for_body.clone());
-                    result_stream.attach_volume(result.manifest.as_ref(), &self.current_volume());
+                    result_stream
+                        .complete_volume(result.manifest.as_ref(), Some(&self.current_volume()))
+                        .await?;
                     let mut status = result.status;
                     let parameter_set_count = exec_params.parameter_sets.len();
                     // Optional count reads must not turn a successful write into an execute error.
@@ -889,15 +893,23 @@ impl Statement {
     /// canceller can still dispatch against the just-closed statement (its
     /// cloned session `Arc` keeps the client side alive).
     ///
-    /// Also installs a fresh Volume transfer state, stopping the previous
-    /// execution's transfer.
-    fn reset_inflight_slot(&self) {
+    /// Also installs a fresh Volume transfer state with the spec's options,
+    /// stopping the previous execution's transfer. The execution takes the
+    /// spec's `input_bytes`.
+    fn reset_inflight_slot(&mut self) {
         if let Ok(mut slot) = self.inflight_id.lock() {
             *slot = None;
         }
+        let options = self.spec.volume.as_mut().map(|options| {
+            let input_bytes = options.input_bytes.take();
+            crate::volume::VolumeOptions {
+                input_bytes,
+                ..options.clone()
+            }
+        });
         let mut volume = self.volume.lock().unwrap_or_else(|e| e.into_inner());
         volume.cancel();
-        *volume = self.session.new_volume_state();
+        *volume = self.session.new_volume_state(options);
     }
 
     fn current_volume(&self) -> Arc<crate::volume::VolumeState> {
@@ -1056,14 +1068,6 @@ pub struct StatementCanceller {
 }
 
 impl StatementCanceller {
-    /// Stops a running Volume transfer without a server request.
-    pub fn cancel_volume_operation(&self) {
-        self.volume
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancel();
-    }
-
     /// Server-side cancel of the in-flight statement via
     /// `cancel_statement(statement_id)`.
     ///
@@ -1089,7 +1093,10 @@ impl StatementCanceller {
     /// only the id slot and the Volume state (each behind a `Mutex`), no
     /// mutable statement state. A running Volume transfer stops too.
     pub async fn cancel(&self) -> Result<bool> {
-        self.cancel_volume_operation();
+        self.volume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
         let id = self.inflight_id.lock().ok().and_then(|g| g.clone());
         async {
             // Log both outcomes at the decision point so a host debugging a

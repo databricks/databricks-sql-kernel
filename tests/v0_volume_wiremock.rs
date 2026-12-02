@@ -12,20 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Volume completion through sessions and statements, against a mock server.
+//! Volume transfers through sessions and statements, against a mock server.
 
+use arrow_array::builder::{MapBuilder, StringBuilder};
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_ipc::writer::StreamWriter;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use databricks_sql_kernel::{
-    AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, HttpConfig, Session,
-    VolumeCompletion, VolumeOptions,
+    AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, HttpConfig, ResultStream,
+    Session, VolumeOptions,
 };
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use wiremock::matchers::{method, path, path_regex};
+use tokio_util::bytes::Bytes;
+use wiremock::matchers::{body_bytes, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn session(server: &MockServer, http: HttpConfig) -> Session {
@@ -60,22 +62,22 @@ async fn session(server: &MockServer, http: HttpConfig) -> Session {
         .unwrap()
 }
 
-/// Answers every statement with a GET instruction for `local`.
-async fn mount_volume_result(server: &MockServer, local: &Path, marked: bool) {
+/// Answers every statement with one `operation` instruction for `local`, the
+/// way the server does: headers as a map, and `is_volume_operation` when marked.
+async fn mount_volume_result(server: &MockServer, operation: &str, local: &str, marked: bool) {
+    let mut headers = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+    headers.append(true).unwrap();
     let batch = RecordBatch::try_from_iter([
         (
             "operation",
-            Arc::new(StringArray::from(vec!["GET"])) as ArrayRef,
+            Arc::new(StringArray::from(vec![operation])) as ArrayRef,
         ),
         (
             "presignedUrl",
             Arc::new(StringArray::from(vec![format!("{}/object", server.uri())])) as _,
         ),
-        ("headers", Arc::new(StringArray::from(vec!["{}"])) as _),
-        (
-            "localFile",
-            Arc::new(StringArray::from(vec![local.to_str().unwrap()])) as _,
-        ),
+        ("headers", Arc::new(headers.finish()) as _),
+        ("localFile", Arc::new(StringArray::from(vec![local])) as _),
     ])
     .unwrap();
     let mut ipc = Vec::new();
@@ -149,105 +151,95 @@ async fn object_requested(server: &MockServer) {
     }
 }
 
-#[tokio::test]
-async fn sync_volume_result_completes_once_and_keeps_its_row() {
-    let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let destination = dir.path().join("download");
-    mount_object(&server, Duration::ZERO, 1).await;
-    mount_volume_result(&server, &destination, true).await;
-    let session = session(&server, HttpConfig::default()).await;
-    let options = VolumeOptions::new(vec![dir.path().to_owned()], false);
-    let mut statement = session.statement();
-    statement.spec().sql("GET");
-    let mut executed = statement.execute().await.unwrap();
-    // Completion outlives its parent statement.
-    drop(statement);
-    let stream = executed.result_stream_mut();
-    assert!(stream.is_volume_operation());
-    for _ in 0..2 {
-        assert_eq!(
-            stream
-                .complete_volume_operation(&options, None)
-                .await
-                .unwrap(),
-            VolumeCompletion::Completed
-        );
-    }
-    assert_eq!(std::fs::read(&destination).unwrap(), b"data");
+fn options(root: &Path) -> Option<VolumeOptions> {
+    Some(VolumeOptions::new(vec![root.to_owned()], false))
+}
+
+async fn instruction_rows(stream: &mut ResultStream) -> usize {
     match stream.next_batch().await.unwrap().unwrap() {
-        databricks_sql_kernel::ResultBatch::Arrow(row) => assert_eq!(row.num_rows(), 1),
+        databricks_sql_kernel::ResultBatch::Arrow(row) => row.num_rows(),
         _ => unreachable!(),
     }
 }
 
 #[tokio::test]
-async fn only_marked_results_transfer_and_only_before_rows_are_read() {
-    for marked in [false, true] {
+async fn execution_with_options_transfers_and_keeps_the_instruction_row() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("download");
+    mount_object(&server, Duration::ZERO, 1).await;
+    mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
+    let session = session(&server, HttpConfig::default()).await;
+    let mut statement = session.statement();
+    statement.spec().sql("GET").volume(options(dir.path()));
+    let mut executed = statement.execute().await.unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), b"data");
+    let stream = executed.result_stream_mut();
+    assert!(stream.is_volume_operation());
+    assert_eq!(instruction_rows(stream).await, 1);
+}
+
+#[tokio::test]
+async fn only_a_marked_result_with_options_transfers() {
+    for (marked, with_options) in [(false, true), (true, false)] {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("download");
         mount_object(&server, Duration::ZERO, 0).await;
-        mount_volume_result(&server, &dir.path().join("download"), marked).await;
+        mount_volume_result(&server, "GET", destination.to_str().unwrap(), marked).await;
         let session = session(&server, HttpConfig::default()).await;
-        let options = VolumeOptions::new(vec![dir.path().to_owned()], false);
         let mut statement = session.statement();
-        statement.spec().sql("GET");
+        statement
+            .spec()
+            .sql("GET")
+            .volume(options(dir.path()).filter(|_| with_options));
         let mut executed = statement.execute().await.unwrap();
         let stream = executed.result_stream_mut();
-        if marked {
-            // First with the instruction row current, then with the stream exhausted.
-            for _ in 0..2 {
-                stream.next_batch().await.unwrap();
-                let error = stream
-                    .complete_volume_operation(&options, None)
-                    .await
-                    .unwrap_err();
-                assert!(error.message.contains("before reading result rows"));
-            }
-        } else {
-            assert_eq!(
-                stream
-                    .complete_volume_operation(&options, None)
-                    .await
-                    .unwrap(),
-                VolumeCompletion::NotVolume
-            );
-        }
+        assert_eq!(stream.is_volume_operation(), marked);
+        assert_eq!(instruction_rows(stream).await, 1);
+        assert!(!destination.exists());
     }
 }
 
 #[tokio::test]
-async fn async_result_streams_share_one_transfer() {
+async fn input_bytes_apply_to_one_execution() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/object"))
+        .and(body_bytes(b"caller bytes".to_vec()))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_volume_result(&server, "PUT", "__input_stream__", true).await;
+    let session = session(&server, HttpConfig::default()).await;
+    let mut statement = session.statement();
+    let options = VolumeOptions::default().with_input_bytes(Bytes::from_static(b"caller bytes"));
+    statement.spec().sql("PUT").volume(Some(options));
+    statement.execute().await.unwrap();
+    let error = statement.execute().await.err().unwrap();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn async_results_share_one_transfer_and_attached_handles_transfer_nothing() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("download");
     mount_object(&server, Duration::ZERO, 1).await;
-    mount_volume_result(&server, &dir.path().join("download"), true).await;
+    mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
     let session = session(&server, HttpConfig::default()).await;
-    let options = VolumeOptions::new(vec![dir.path().to_owned()], false);
     let mut statement = session.statement();
-    statement.spec().sql("GET");
+    statement.spec().sql("GET").volume(options(dir.path()));
     let executed = statement.submit().await.unwrap();
     let reader = executed.reader().unwrap();
-    let mut owner = executed.await_result().await.unwrap();
-    let mut other = reader.fetch_result().await.unwrap();
-    for stream in [&mut owner, &mut other] {
-        assert_eq!(
-            stream
-                .complete_volume_operation(&options, None)
-                .await
-                .unwrap(),
-            VolumeCompletion::Completed
-        );
-    }
-    // A handle that only observes the statement must not transfer.
+    executed.await_result().await.unwrap();
+    reader.fetch_result().await.unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), b"data");
     let attached = session.attach_async_statement("stmt-volume").await.unwrap();
     let mut observed = attached.fetch_result().await.unwrap();
     assert!(observed.is_volume_operation());
-    let error = observed
-        .complete_volume_operation(&options, None)
-        .await
-        .unwrap_err();
-    assert!(error.message.contains("statement that submitted them"));
+    assert_eq!(instruction_rows(&mut observed).await, 1);
 }
 
 #[tokio::test]
@@ -262,58 +254,43 @@ async fn cancellers_and_session_close_stop_a_running_transfer() {
         let dir = tempfile::tempdir().unwrap();
         let destination = dir.path().join("download");
         mount_object(&server, Duration::from_secs(30), 1).await;
-        mount_volume_result(&server, &destination, true).await;
+        mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
         let session = session(&server, HttpConfig::default()).await;
-        let options = VolumeOptions::new(vec![dir.path().to_owned()], false);
         let mut statement = session.statement();
-        statement.spec().sql("GET");
-        let completion = async {
+        statement.spec().sql("GET").volume(options(dir.path()));
+        let execution = async {
             match case {
                 "statement canceller" => {
                     let canceller = statement.canceller();
-                    let mut executed = statement.execute().await.unwrap();
                     let stop = async {
                         object_requested(&server).await;
                         canceller.cancel().await.unwrap();
                     };
-                    let complete = executed
-                        .result_stream_mut()
-                        .complete_volume_operation(&options, None);
-                    tokio::join!(complete, stop).0
+                    tokio::join!(statement.execute(), stop).0.map(drop)
                 }
                 "async canceller" | "async handle" => {
                     let executed = statement.submit().await.unwrap();
                     let canceller = executed.canceller();
-                    let mut stream = executed.await_result().await.unwrap();
-                    // The transfer outlives its parent statement and, for the
-                    // canceller, the handle too.
-                    drop(statement);
-                    let executed = (case == "async handle").then_some(executed);
                     let stop = async {
                         object_requested(&server).await;
-                        let error = match &executed {
-                            Some(executed) => executed.cancel().await,
-                            None => canceller.cancel().await,
+                        if case == "async handle" {
+                            let _ = executed.cancel().await;
+                        } else {
+                            let _ = canceller.cancel().await;
                         }
-                        .unwrap_err();
-                        assert_eq!(error.code, ErrorCode::InvalidStatementHandle);
                     };
-                    tokio::join!(stream.complete_volume_operation(&options, None), stop).0
+                    tokio::join!(executed.await_result(), stop).0.map(drop)
                 }
                 _ => {
-                    let mut executed = statement.execute().await.unwrap();
                     let stop = async {
                         object_requested(&server).await;
                         session.close().await.unwrap();
                     };
-                    let complete = executed
-                        .result_stream_mut()
-                        .complete_volume_operation(&options, None);
-                    tokio::join!(complete, stop).0
+                    tokio::join!(statement.execute(), stop).0.map(drop)
                 }
             }
         };
-        let result = tokio::time::timeout(Duration::from_secs(10), completion)
+        let result = tokio::time::timeout(Duration::from_secs(10), execution)
             .await
             .unwrap();
         assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled, "{case}");
@@ -325,21 +302,14 @@ async fn cancellers_and_session_close_stop_a_running_transfer() {
 async fn storage_transfer_is_not_bound_by_the_sql_request_timeout() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("download");
     mount_object(&server, Duration::from_secs(2), 1).await;
-    mount_volume_result(&server, &dir.path().join("download"), true).await;
+    mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
     let mut http = HttpConfig::default();
     http.request_timeout = Duration::from_secs(1);
     let session = session(&server, http).await;
     let mut statement = session.statement();
-    statement.spec().sql("GET");
-    let mut executed = statement.execute().await.unwrap();
-    let options = VolumeOptions::new(vec![dir.path().to_owned()], false);
-    assert_eq!(
-        executed
-            .result_stream_mut()
-            .complete_volume_operation(&options, None)
-            .await
-            .unwrap(),
-        VolumeCompletion::Completed
-    );
+    statement.spec().sql("GET").volume(options(dir.path()));
+    statement.execute().await.unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), b"data");
 }

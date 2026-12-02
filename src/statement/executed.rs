@@ -189,7 +189,6 @@ impl ExecutedStatement {
     }
 
     async fn close_server_statement(&self) -> Result<()> {
-        self.result_stream.cancel_volume();
         // Idempotent on success: a prior successful close sets
         // `closed=true` and subsequent calls short-circuit.
         //
@@ -349,7 +348,6 @@ impl ExecutedStatementHandle for ExecutedStatement {
     }
 
     async fn cancel(&self) -> Result<()> {
-        self.result_stream.cancel_volume();
         // Local validity short-circuits a wire call against an
         // already-closed/superseded handle. `instrument` (rather
         // than `.entered()`) so the future stays `Send` per the

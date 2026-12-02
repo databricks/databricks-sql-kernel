@@ -386,7 +386,6 @@ impl ExecutedAsyncStatement {
         statement_id: String,
         initial_status: crate::types::sea::StatementStatus,
     ) -> Self {
-        let volume = session.refused_volume_state();
         Self::new_read_only(
             session,
             statement_id,
@@ -395,7 +394,6 @@ impl ExecutedAsyncStatement {
             SessionAttribution::Detached,
             initial_status,
         )
-        .with_volume(Some(volume))
     }
 
     fn new_read_only(
@@ -1023,9 +1021,9 @@ impl ExecutedAsyncStatement {
                 }
                 let mut stream = ResultStream::from_reader(result.reader).await?;
                 stream.attach_telemetry(self.statement_telemetry.clone());
-                if let Some(volume) = &self.volume {
-                    stream.attach_volume(result.manifest.as_ref(), volume);
-                }
+                stream
+                    .complete_volume(result.manifest.as_ref(), self.volume.as_ref())
+                    .await?;
                 // SEA carries no row count on the async status either; for a
                 // DML the count rides in the result set. Derive it once
                 // (non-consuming) and record it onto the latest status so
@@ -1313,7 +1311,7 @@ impl AsyncStatementCanceller {
     /// [`ExecutedAsyncStatement::cancel`]; the two share no mutable
     /// state, so this can run concurrently with an in-flight
     /// `await_result` on the same statement. A running Volume transfer
-    /// stops too, even after the parent `Statement` is dropped.
+    /// stops too.
     pub async fn cancel(&self) -> Result<()> {
         if let Some(volume) = &self.volume {
             volume.cancel();
