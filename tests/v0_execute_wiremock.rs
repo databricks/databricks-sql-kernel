@@ -3474,7 +3474,6 @@ fn scalar_execution_types_preserve_exhaustive_construction() {
         wait_timeout: None,
         on_wait_timeout: None,
         row_limit: None,
-        lz4_compression: None,
         parameters: vec![],
         query_tags: vec![],
         inflight_id_observer: None,

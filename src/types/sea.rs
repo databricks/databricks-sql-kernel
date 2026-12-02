@@ -429,7 +429,6 @@ pub struct ExecuteParams {
     pub wait_timeout: Option<String>,
     pub on_wait_timeout: Option<String>, // "CONTINUE" or "CANCEL"
     pub row_limit: Option<i64>,
-    pub lz4_compression: Option<bool>,
     /// Parameters for parameterized query execution.
     pub parameters: Vec<StatementParameter>,
     /// Per-statement query tags, forwarded to the SEA request's native

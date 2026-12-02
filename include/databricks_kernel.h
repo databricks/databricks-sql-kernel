@@ -641,7 +641,8 @@ KernelStatusCode kernel_session_config_set_u2m_token_cache_config(KernelSessionC
  * - "cloudfetch_enabled" = "true"|"false" — false serves every result
  *   through paged inline delivery without cloud-storage downloads.
  * - "lz4_compression_enabled" = "true"|"false", for LZ4 compression
- *   for Arrow results. Defaults to "true".
+ *   for Arrow results. Sets the session default; defaults to "true".
+ *   The C ABI has no per-statement compression setter.
  * - "cloudfetch_link_prefetch_window" = positive integer.
  * - "cloudfetch_max_chunks_in_memory" = positive integer (bounds peak RSS;
  *   values above the kernel ceiling of 256 are clamped with a warning).

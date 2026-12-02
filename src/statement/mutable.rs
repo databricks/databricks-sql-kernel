@@ -153,11 +153,11 @@ fn build_execute_params(
             wait_timeout,
             on_wait_timeout,
             row_limit: spec.row_limit,
-            lz4_compression: spec.lz4_compression,
             ..ExecuteParams::default()
         },
         parameter_sets: Vec::new(),
         status_poll_telemetry: None,
+        lz4_compression: spec.lz4_compression,
     };
     if spec.parameter_sets.is_empty() {
         exec_params.scalar.parameters = build_parameters(

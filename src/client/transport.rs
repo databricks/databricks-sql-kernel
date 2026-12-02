@@ -39,6 +39,7 @@ pub(crate) struct ExecutionParams {
     pub parameter_sets: Vec<StatementParameterSet>,
     /// Records the status polls `execute_statement` issues before it returns.
     pub status_poll_telemetry: Option<StatementTelemetry>,
+    pub lz4_compression: Option<bool>,
 }
 
 // ─── Transport-shared config ────────────────────────────────────────
