@@ -300,8 +300,9 @@ async fn background_failure_warns_only_while_session_open() {
                     "failure must log during DeleteSession, not after it"
                 );
                 assert!(
-                    logs.lines()
-                        .any(|line| line.contains(" DEBUG ") && line.contains("failed")),
+                    logs.lines().any(|line| line.contains(" DEBUG ")
+                        && line.contains(origin)
+                        && line.contains("failed")),
                     "{logs}"
                 );
                 session_delete.release();
@@ -323,19 +324,25 @@ async fn closed_session_skips_drop_and_drained_cleanup() {
             let (fixture, session) = Cleanup::open(Duration::from_secs(3)).await;
             fixture.session_delete(status, Duration::ZERO).await;
             fixture.statement(200, Duration::ZERO).await;
+            Mock::given(method("DELETE"))
+                .and(path(STATEMENT_PATH))
+                .respond_with(ResponseTemplate::new(200))
+                .with_priority(1)
+                .expect(0)
+                .mount(&fixture.server)
+                .await;
             let (_statement, mut owner) = submit(&session, drained).await;
+            let observer = session
+                .attach_async_statement("stmt-cleanup")
+                .await
+                .unwrap();
             session.close().await.unwrap();
             let offset = fixture.logs().len();
             if drained {
                 ExecutedAsyncStatement::close(&mut owner).await.unwrap();
             }
             drop(owner);
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            assert_eq!(
-                fixture.deletes(STATEMENT_PATH).await,
-                0,
-                "closed session must not send DELETE"
-            );
+            assert_eq!(observer.status().await.unwrap().as_str(), "Succeeded");
             let logs = fixture.logs();
             assert!(
                 !logs[offset..].contains(" WARN ") && !logs[offset..].contains(" ERROR "),

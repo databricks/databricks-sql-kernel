@@ -20,6 +20,8 @@ layout, or npm publishing. Pure-kernel changes go in the root
 
 ### Changed
 
+- After a drained result, `close()` returns without waiting for server cleanup and does not reject on cleanup failure.
+
 ### Updated
 
 ### Fixed

@@ -264,7 +264,7 @@ impl SeaRestTransport {
                 crate::klog::warn!(
                     statement_id = %statement_id,
                     error = %error,
-                    "close_statement failed after HTTP retries; surfacing to caller"
+                    "close_statement failed after HTTP retries; surfacing to caller (Drop fallback close will run)"
                 );
             }
             return Err(error);

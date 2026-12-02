@@ -134,8 +134,8 @@ impl ExecutedAsyncStatement {
         Ok(())
     }
 
-    /// Idempotent close: after successful EOF on any stream, cleanup runs in the
-    /// background even if another stream is unread or partly read, without
+    /// Idempotent close: after successful EOF on any stream, best-effort cleanup runs
+    /// in the background even if another stream is unread or partly read, without
     /// returning cleanup errors or retrying them on Drop; otherwise close awaits
     /// server cleanup. Same-session attach/status waits for background
     /// `CloseStatement` before reading server state (`CLOSED` on success);

@@ -613,7 +613,9 @@ impl ExecutedAsyncStatement {
     /// GetStatementStatus RPC. Returns `Err(InvalidStatementHandle)`
     /// locally — without hitting the wire — if the parent `Statement`
     /// has already invalidated this handle.
-    /// First waits, bounded by the cleanup budget, for this session's in-flight close of the same id.
+    /// First waits for this session's in-flight close of the same id, bounded by
+    /// the saturating sum of HTTP overall timeout, request timeout and maximum
+    /// retry wait, floored at 1 ms.
     ///
     /// A successful terminal check keeps one complete response, including any
     /// inline rows, on this handle for its next result read. Status-only callers
@@ -1290,9 +1292,6 @@ impl ExecutedAsyncStatement {
             };
             Some(pending)
         } else {
-            if self.session.is_statement_closing(&self.statement_id) {
-                return;
-            }
             None
         };
         let transport = Arc::clone(self.session.transport());

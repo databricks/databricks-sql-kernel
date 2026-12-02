@@ -19,6 +19,8 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Changed
 
+- After a drained result, `close()` returns without waiting for server cleanup and does not raise on cleanup failure.
+
 ### Updated
 
 ### Fixed
