@@ -54,7 +54,7 @@ def test_installed_pyarrow_satisfies_declared_range():
     )
 
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="pyarrow 26 ships no Python 3.9 wheels")
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="Python 3.9 caps pyarrow at <19")
 def test_declared_range_admits_pyarrow_clear_of_cve_2026_92287():
     req = pyarrow_requirement()
     assert req.specifier.contains(PYARROW_CVE_2026_92287_FIXED), (

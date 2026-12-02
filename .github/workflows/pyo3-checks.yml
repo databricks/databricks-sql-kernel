@@ -52,9 +52,6 @@ defaults:
 
 jobs:
   build-and-test:
-    # The name stays "PyO3 build + test (Python 3.x)" for the default
-    # legs so existing required-check rules keep matching; only the
-    # floor leg gets a suffix.
     name: "PyO3 build + test (Python ${{ matrix.python-version }}${{ matrix.pyarrow != 'latest' && format(', pyarrow {0}', matrix.pyarrow) || '' }})"
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     permissions:
@@ -145,13 +142,6 @@ jobs:
         # the extension twice per matrix entry.
         run: uv sync --group dev --no-install-project
 
-      - name: Pin pyarrow to the declared floor
-        if: matrix.pyarrow != 'latest'
-        working-directory: pyo3
-        # Replaces the newest-in-bound pyarrow that `uv sync` picked. The
-        # later `uv run --no-sync` steps keep this pin in place.
-        run: uv pip install "pyarrow==${{ matrix.pyarrow }}"
-
       - name: Cargo unit tests (pyo3 crate)
         # The pyo3 crate's Rust-side unit tests cover the GIL handoff
         # in isolation. Runs before any maturin build so a pure-Rust
@@ -179,6 +169,13 @@ jobs:
         # project through its maturin build backend, then this command
         # asks maturin to build and install it a second time.
         run: uv run --no-sync maturin develop
+
+      - name: Pin pyarrow to the declared floor
+        if: matrix.pyarrow != 'latest'
+        working-directory: pyo3
+        # Pin after maturin installs dependencies so a stale floor fails the
+        # installed-dependency check instead of being silently upgraded.
+        run: uv pip install "pyarrow==${{ matrix.pyarrow }}"
 
       - name: pytest (no-network + live tiers)
         working-directory: pyo3
@@ -244,11 +241,6 @@ jobs:
         working-directory: pyo3
         run: uv sync --group dev --no-install-project
 
-      - name: Pin pyarrow to the declared floor
-        if: matrix.pyarrow != 'latest'
-        working-directory: pyo3
-        run: uv pip install "pyarrow==${{ matrix.pyarrow }}"
-
       - name: Cargo unit tests
         working-directory: pyo3
         run: cargo test
@@ -256,6 +248,11 @@ jobs:
       - name: Build and install wheel
         working-directory: pyo3
         run: uv run --no-sync maturin develop
+
+      - name: Pin pyarrow to the declared floor
+        if: matrix.pyarrow != 'latest'
+        working-directory: pyo3
+        run: uv pip install "pyarrow==${{ matrix.pyarrow }}"
 
       - name: Run no-network tests
         working-directory: pyo3
