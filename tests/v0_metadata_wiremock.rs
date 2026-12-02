@@ -457,22 +457,10 @@ mod c_abi_operation {
             ],
         )
         .unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let server = rt.block_on(async {
-            let server = MockServer::start().await;
-            mount_create_session(&server).await;
-            mount_delete_session(&server).await;
-            Mock::given(method("POST"))
-                .and(path("/api/2.0/sql/statements"))
-                .and(body_string_contains("SHOW SCHEMAS IN `main`"))
-                .respond_with(
-                    ResponseTemplate::new(200).set_body_string(closed_inline_response_body(&batch)),
-                )
-                .expect(1)
-                .mount(&server)
-                .await;
-            server
-        });
+        let (rt, server) = server(
+            "SHOW SCHEMAS IN `main`",
+            ResponseTemplate::new(200).set_body_string(closed_inline_response_body(&batch)),
+        );
         let session = open(&server);
         let mut arg = b"main\0".to_vec();
         unsafe {
@@ -513,6 +501,16 @@ mod c_abi_operation {
             assert_eq!(kernel_result_stream_close(stream), Code::Success);
             assert_eq!(kernel_session_close(session), Code::Success);
         }
+        assert_eq!(
+            rt.block_on(server.received_requests())
+                .unwrap()
+                .iter()
+                .filter(|request| {
+                    request.method == "POST" && request.url.path() == "/api/2.0/sql/statements"
+                })
+                .count(),
+            1
+        );
     }
 
     #[test]
