@@ -121,6 +121,9 @@ async fn serve_origin<S: AsyncRead + AsyncWrite + Unpin>(
             "/loop" => {
                 "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n".to_string()
             }
+            "/downgrade" => "HTTP/1.1 302 Found\r\nLocation: http://other.test/final\r\n\
+                             Content-Length: 0\r\n\r\n"
+                .to_string(),
             // `/r<status>` redirects to another origin, so another tunnel.
             redirect if redirect.starts_with("/r") => format!(
                 "HTTP/1.1 {} Redirect\r\nLocation: https://other.test/final\r\n\
@@ -585,6 +588,39 @@ async fn negotiate_redirects_stop_after_ten_hops() {
     // The original request plus 10 redirects, as reqwest's default policy.
     assert_eq!(seen.requests.len(), 11);
     assert_eq!(seen.connects.len(), 1, "same origin: one tunnel");
+}
+
+/// The token rides only on CONNECT, so a plain-HTTP request (which reqwest
+/// would forward to the proxy, token attached, with no tunnel) is refused
+/// before any I/O, and an https -> http redirect is refused before its hop.
+#[tokio::test]
+async fn negotiate_refuses_plain_http_hops() {
+    let proxy = StubProxy::start(false, Duration::ZERO).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let client = client(&proxy, &calls, false).unwrap();
+
+    let err = get(&client, "http://origin.test/plain").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument, "{}", err.message);
+    assert!(err.message.contains("plain-HTTP"), "{}", err.message);
+    assert!(proxy.seen.lock().unwrap().connects.is_empty());
+
+    let err = get(&client, "https://origin.test/downgrade")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NetworkError, "{}", err.message);
+    assert!(
+        err.message.contains("redirect to plain HTTP"),
+        "{}",
+        err.message
+    );
+    let seen = proxy.seen.lock().unwrap();
+    assert_eq!(
+        seen.requests.len(),
+        1,
+        "only the https hop: {:?}",
+        seen.requests
+    );
+    assert_negotiate_only(&seen);
 }
 
 #[tokio::test]

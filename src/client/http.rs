@@ -1062,6 +1062,10 @@ impl DatabricksHttpClient {
     /// timeout, else the client's) covers every hop, the token rebuild and
     /// the final response body: each hop is sent with the remaining time.
     ///
+    /// With Negotiate, plain-HTTP requests are refused (`InvalidArgument`, no
+    /// I/O), and so is a redirect to plain HTTP (`NetworkError`): the token
+    /// is only ever sent on a `CONNECT`.
+    ///
     /// Limit: a request whose body cannot be cloned (a streaming body) gets
     /// one plain attempt. It has no 407 retry, and a redirect on it comes back
     /// to the caller unfollowed, because the Negotiate client does not follow
@@ -1086,6 +1090,24 @@ impl DatabricksHttpClient {
         let mut previous = Vec::new();
         let mut hop = request;
         loop {
+            // The token must ride only on CONNECT. reqwest forwards a plain-HTTP
+            // request to the proxy with the token and no tunnel, and a 407 there
+            // is an ordinary response that gets no fresh-token retry. So refuse
+            // plain-HTTP hops: the request itself, or an https -> http redirect.
+            if hop.url().scheme() != "https" {
+                let host = hop.url().host_str().unwrap_or("<no host>").to_string();
+                return Err(if previous.is_empty() {
+                    Error::invalid_argument().message(format!(
+                        "Negotiate proxy authentication needs https:// requests; refusing a \
+                         plain-HTTP request to {host}"
+                    ))
+                } else {
+                    Error::network_error().message(format!(
+                        "Negotiate proxy authentication needs https:// requests; refusing a \
+                         redirect to plain HTTP at {host}"
+                    ))
+                });
+            }
             let mut fresh_token = false;
             let response = loop {
                 // A streaming body cannot be resent: one plain attempt.
