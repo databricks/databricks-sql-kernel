@@ -74,12 +74,8 @@ extension-module = ["pyo3/extension-module"]
 # kernel's default feature.
 databricks-sql-kernel = { path = "..", default-features = false, features = ["tls-rustls"] }
 
-# pyo3 — abi3-py39 builds a single stable-ABI wheel (tagged
-# cp39-abi3) that loads on CPython 3.9+. The ABI floor is kept in
-# step with `requires-python = ">=3.9"` in pyproject.toml; bumping
-# both together avoids shipping a wheel whose ABI tag advertises an
-# interpreter the package no longer claims to support.
-pyo3 = { version = "0.29", features = ["abi3-py39"] }
+# Match the stable ABI floor to the minimum supported Python version.
+pyo3 = { version = "0.29", features = ["abi3-py310"] }
 
 # Multi-thread runtime — one per Session, owned on the Rust side.
 tokio = { version = "1", features = ["rt-multi-thread"] }

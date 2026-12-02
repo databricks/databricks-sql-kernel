@@ -65,7 +65,7 @@
 //!
 //! Runtime workers can outlive their handle (`KernelRuntime`'s `Drop`
 //! doesn't wait for them), and pyo3's finalization check is compiled out
-//! under `abi3-py39`, so a worker forwarding a record while the
+//! at our stable ABI floor, so a worker forwarding a record while the
 //! interpreter finalizes can abort the process. An `atexit` hook, which
 //! runs before finalization starts, makes the bridge drop records from
 //! then on.
