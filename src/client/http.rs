@@ -1061,6 +1061,12 @@ impl DatabricksHttpClient {
     /// Like reqwest's own redirect handling, one deadline (the request's
     /// timeout, else the client's) covers every hop, the token rebuild and
     /// the final response body: each hop is sent with the remaining time.
+    ///
+    /// Limit: a request whose body cannot be cloned (a streaming body) gets
+    /// one plain attempt. It has no 407 retry, and a redirect on it comes back
+    /// to the caller unfollowed, because the Negotiate client does not follow
+    /// redirects itself. Every kernel request today has a cloneable body: the
+    /// callers send JSON bodies (`sea.rs`) or none, so this path is not reached.
     pub(crate) async fn send_once(
         &self,
         request: Request,

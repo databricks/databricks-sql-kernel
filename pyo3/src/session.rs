@@ -272,6 +272,13 @@ fn build_proxy_config(
     bypass_hosts: Option<String>,
     negotiate_token: Option<Py<PyAny>>,
 ) -> PyResult<Option<databricks_sql_kernel::ProxyConfig>> {
+    // The kernel ignores a bypass list without a proxy URL, so reject it here
+    // rather than drop it silently.
+    if url.is_none() && bypass_hosts.is_some() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "proxy_bypass_hosts requires proxy_url: without a proxy URL the bypass list is ignored",
+        ));
+    }
     if url.is_none() && bypass_hosts.is_none() && negotiate_token.is_none() {
         return Ok(None);
     }
@@ -286,14 +293,26 @@ fn build_proxy_config(
         }
         proxy.auth = databricks_sql_kernel::ProxyAuth::NegotiateCallback(
             databricks_sql_kernel::NegotiateTokenCallback::new(move || {
-                Python::attach(|py| {
+                // The kernel can ask for a token after the interpreter has
+                // started shutting down (background CloudFetch or telemetry
+                // requests that get a 407). `try_attach` returns `None` then
+                // instead of attaching during finalization, so fail closed.
+                // The error names no token bytes.
+                let attached = Python::try_attach(|py| {
                     let value = callable.call0(py).map_err(|e| e.to_string())?;
                     let value = value.bind(py);
                     let bytes = value
                         .cast::<pyo3::types::PyBytes>()
                         .map_err(|_| "proxy_negotiate_token must return bytes".to_string())?;
                     Ok(bytes.as_bytes().to_vec())
-                })
+                });
+                match attached {
+                    Some(token) => token,
+                    None => Err(
+                        "Python interpreter is not running; no Negotiate token is available"
+                            .to_string(),
+                    ),
+                }
             }),
         );
     }
@@ -389,7 +408,8 @@ impl Session {
     ///
     /// Proxy: `proxy_url` (`http://` or `https://`) overrides the
     /// `HTTPS_PROXY` / `NO_PROXY` environment variables, with
-    /// `proxy_bypass_hosts` (comma-separated) as its bypass list.
+    /// `proxy_bypass_hosts` (comma-separated) as its bypass list. The bypass
+    /// list requires `proxy_url`: passing it alone raises `ValueError`.
     /// `proxy_negotiate_token` (requires `proxy_url`) authenticates to it
     /// with `Proxy-Authorization: Negotiate`: a zero-argument callable
     /// returning one raw SPNEGO/Kerberos token as `bytes`, called at

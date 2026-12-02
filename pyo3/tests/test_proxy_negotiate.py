@@ -133,3 +133,14 @@ def test_negotiate_needs_a_plain_http_proxy_url(proxy_url):
     with pytest.raises(k.KernelError) as exc:
         open_session(proxy_url, lambda: b"token")
     assert exc.value.code == "InvalidArgument"
+
+
+def test_bypass_hosts_without_proxy_url_is_a_value_error():
+    # Rejected before any connect, so no proxy or warehouse is involved.
+    with pytest.raises(ValueError, match="proxy_bypass_hosts requires proxy_url"):
+        k.Session(
+            host="warehouse.invalid",
+            http_path="/sql/1.0/warehouses/x",
+            access_token="not-a-real-token",
+            proxy_bypass_hosts="localhost",
+        )
