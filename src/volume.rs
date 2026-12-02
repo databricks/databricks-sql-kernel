@@ -357,7 +357,7 @@ impl VolumeState {
                 }
             };
         let (_, mut no_progress) = watch::channel(());
-        let mut written = false;
+        let mut writing = false;
         let result = async {
             while let Some(chunk) = self
                 .idle_bounded(&mut no_progress, async {
@@ -368,17 +368,26 @@ impl VolumeState {
                 })
                 .await?
             {
+                // A write cut short may already have reached the pipe or device.
+                writing = true;
                 self.idle_bounded(&mut no_progress, async {
                     sink.write_all(&chunk).await.map_err(local_error)
                 })
                 .await?;
-                written = true;
             }
             sink.flush().await.map_err(local_error)
         }
         .await;
+        if result.is_err() && rewindable {
+            // A write still in flight must land before a retry rewinds the file.
+            let _ = self
+                .idle_bounded(&mut no_progress, async {
+                    sink.flush().await.map_err(local_error)
+                })
+                .await;
+        }
         result.map_err(|error| {
-            if written && !rewindable {
+            if writing && !rewindable {
                 error.with_retryable(false)
             } else {
                 error
@@ -1531,6 +1540,7 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn a_get_writes_into_pipes_and_devices_but_a_put_reads_only_files() {
+        use std::os::unix::fs::OpenOptionsExt;
         let payload = b"\0\xffvolume bytes".to_vec();
         let server = MockServer::start().await;
         Mock::given(path("/large"))
@@ -1577,17 +1587,27 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.local_error.unwrap().raw_os_error, Some(libc::ENXIO));
 
-        // A reader that stops reading also stops the transfer at the idle limit.
-        let stalled = {
-            let fifo = fifo.clone();
-            std::thread::spawn(move || {
-                let _held = std::fs::File::open(fifo).unwrap();
-                std::thread::sleep(Duration::from_secs(2));
-            })
-        };
+        // A reader that stops reading stops the transfer at the idle limit, and
+        // a write that only partly reached the pipe is not retried.
+        let stalled = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        // A small pipe buffer makes the first write stall partway.
+        #[cfg(target_os = "linux")]
+        assert!(
+            unsafe {
+                libc::fcntl(
+                    std::os::fd::AsRawFd::as_raw_fd(&stalled),
+                    libc::F_SETPIPE_SZ,
+                    4096,
+                )
+            } >= 0
+        );
         let get = instruction("GET", &format!("{}/large", server.uri()), &fifo);
         let error = run(
-            &state(0, Some(Duration::from_millis(300))),
+            &state(2, Some(Duration::from_millis(300))),
             get,
             dir.path(),
             None,
@@ -1599,7 +1619,12 @@ mod tests {
             "{}",
             error.message
         );
-        stalled.join().unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.iter().filter(|r| r.url.path() == "/large").count(),
+            1
+        );
+        drop(stalled);
 
         let get = instruction("GET", &server.uri(), Path::new("/dev/null"));
         run(&state(0, None), get, Path::new("/dev"), None)
