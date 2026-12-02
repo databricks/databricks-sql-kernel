@@ -631,16 +631,18 @@ async fn negotiate_deadline_spans_redirects_token_and_body() {
     // hop restarted the timeout.
     // Margins: the case must reach its timeout, with the second hop (and for
     // the body case, its headers) at the origin before the deadline. The
-    // slack is 600 ms for the redirect case and 400 ms for the body case,
-    // covering the new tunnel, TLS and client rebuild on a loaded runner.
-    // A per-hop restart would let each case finish within about 2x its budget.
+    // slack is 1200 ms for the redirect case and 800 ms for the body case,
+    // covering the new tunnel, TLS and client rebuild on a loaded runner, and
+    // the deadline still lands at least 800 ms before the request could
+    // finish. A per-hop restart would let each case finish within about 2x
+    // its budget, so the test still catches one.
     let ms = Duration::from_millis;
     let cases = [
         // (name, path, origin delay, token delay, timeout, origin hops)
-        // Hop 1 answers at 1000 ms, hop 2 would answer at about 2000 ms.
-        ("delayed redirect", "/r307", ms(1000), ms(0), ms(1600), 2),
-        // Hop 1 answers at 800 ms, headers at about 1600 ms, body at 2400 ms.
-        ("delayed body", "/rbody", ms(800), ms(0), ms(2000), 2),
+        // Hop 1 answers at 2000 ms, hop 2 would answer at about 4000 ms.
+        ("delayed redirect", "/r307", ms(2000), ms(0), ms(3200), 2),
+        // Hop 1 answers at 1600 ms, headers at about 3200 ms, body at 4800 ms.
+        ("delayed body", "/rbody", ms(1600), ms(0), ms(4000), 2),
         ("slow fresh token", "/r307", ms(0), ms(1500), ms(500), 1),
     ];
     for (name, path, delay, slow, timeout, hops) in cases {
@@ -672,7 +674,7 @@ async fn negotiate_deadline_spans_redirects_token_and_body() {
         };
         let elapsed = started.elapsed();
         assert!(outcome.is_err(), "{name}: completed in {elapsed:?}");
-        assert!(elapsed < timeout + ms(1000), "{name}: took {elapsed:?}");
+        assert!(elapsed < timeout + ms(1500), "{name}: took {elapsed:?}");
         let seen = proxy.seen.lock().unwrap();
         assert_eq!(seen.requests.len(), hops, "{name}: {:?}", seen.requests);
         assert_eq!(seen.connects[..2], one_replay_407()[..2], "{name}");
