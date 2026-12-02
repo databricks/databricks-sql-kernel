@@ -1162,7 +1162,7 @@ impl std::fmt::Debug for ProxyAuth {
 /// request closed; the message must not contain token bytes.
 #[derive(Clone)]
 pub struct NegotiateTokenCallback(
-    pub std::sync::Arc<dyn Fn() -> std::result::Result<Vec<u8>, String> + Send + Sync>,
+    pub(crate) std::sync::Arc<dyn Fn() -> std::result::Result<Vec<u8>, String> + Send + Sync>,
 );
 
 impl NegotiateTokenCallback {

@@ -1298,7 +1298,9 @@ pub unsafe extern "C" fn kernel_session_config_set_proxy(
 /// NULL or empty `service` means `HTTP`, `host` the proxy host and `realm`
 /// the Kerberos default realm. Session open fails if the proxy has Basic
 /// credentials, is not `http(s)://`, or the kernel lacks the
-/// `proxy-negotiate` feature. Maps to `ProxyAuth::Negotiate`.
+/// `proxy-negotiate` feature. Maps to `ProxyAuth::Negotiate`. The setting
+/// stays on the config: a later call replaces the target, and no call clears
+/// it, so use a new config for a session without Negotiate.
 ///
 /// # Safety
 /// `config` must be a live config handle; the args, if non-null, must be

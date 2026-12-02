@@ -1120,7 +1120,13 @@ impl DatabricksHttpClient {
                 }
             };
             if rebuilt {
-                // Its tunnel is up: later requests reuse its pool.
+                // Its tunnel is up: later requests reuse its pool. Concurrent
+                // 407s each rebuild their own client and the last one to land
+                // here wins, so the other rebuilt clients' tunnels close after
+                // their requests. A later new tunnel then pays the one 407 per
+                // new tunnel that a replay-caching proxy costs anyway (each
+                // tunnel needs a token the proxy has not seen); coalescing the
+                // rebuilds would keep a few more pooled tunnels, not avoid it.
                 *self
                     .negotiate_client
                     .write()

@@ -944,6 +944,38 @@ async fn negotiate_rebuild_keeps_the_tls_behavior() {
     }
 }
 
+/// The fresh-token retry keys on reqwest's text for hyper-util's private
+/// `TunnelError::ProxyAuthRequired`. Pin it against a real CONNECT 407, so a
+/// reqwest or hyper-util bump that rewords it fails here, not silently.
+#[tokio::test]
+async fn proxy_407_is_detected_from_the_real_tunnel_error() {
+    let proxy = StubProxy::start(true, Duration::ZERO).await;
+    let (origin, _) = direct_origin().await;
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .build()
+        .unwrap();
+    let err = client.get(&origin).send().await.unwrap_err();
+    assert!(
+        is_proxy_auth_required(&err),
+        "a CONNECT 407 was not recognised: {err:?}"
+    );
+
+    // A proxy that is not listening is a plain connection error, not a 407.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&closed_url).unwrap())
+        .build()
+        .unwrap();
+    let err = client.get(&origin).send().await.unwrap_err();
+    assert!(
+        !is_proxy_auth_required(&err),
+        "a refused connection looked like a 407: {err:?}"
+    );
+}
+
 /// The native-tls setup is reused only when OpenSSL reads the same custom
 /// CA certificates as reqwest (which skips non-`CERTIFICATE` PEM labels).
 #[cfg(feature = "tls-native")]

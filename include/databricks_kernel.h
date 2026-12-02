@@ -466,7 +466,9 @@ KernelStatusCode kernel_session_config_set_proxy(KernelSessionConfig* config, co
  * the proxy host, the Kerberos default realm. Session open fails before any
  * network I/O when no token can be created, the proxy also has Basic
  * credentials or is not http(s)://, `set_proxy` was not called, or the kernel
- * was built without the `proxy-negotiate` feature. */
+ * was built without the `proxy-negotiate` feature. The setting stays on the
+ * config (a later call replaces the target; there is no call that clears it),
+ * so use a new config for a session without Negotiate. */
 KernelStatusCode kernel_session_config_set_proxy_negotiate(KernelSessionConfig* config,
                                                            const char* service, const char* host,
                                                            const char* realm);
