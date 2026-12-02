@@ -403,7 +403,7 @@ mod tests {
             None,
             tokio::runtime::Handle::current(),
         ));
-        let volume = storage.transfer_state(Some(Default::default()));
+        let volume = storage.transfer_state(Some(Default::default()), false);
         let error = stream
             .complete_volume(Some(&manifest), Some(&volume))
             .await

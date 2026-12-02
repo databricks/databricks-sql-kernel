@@ -43,10 +43,11 @@
 //!   when the enum grows.
 //! - `Error` **is not** `#[non_exhaustive]`: wrappers want to
 //!   pattern-match (`let Error { code, message, sql_state, .. }`) for
-//!   logging and host-language exception mapping. New fields go
-//!   through `Error::new(...).with_*(...)`, so adding a field is
-//!   non-breaking without the marker. Keeping the marker would block
-//!   useful pattern-matches for no real benefit.
+//!   logging and host-language exception mapping. Build it with
+//!   `Error::new(...)` and the `with_*(...)` setters, which a new field
+//!   does not break; code that builds it with a struct literal must set
+//!   every field. Keeping the marker would block useful pattern-matches
+//!   for no real benefit.
 
 #![allow(dead_code)]
 

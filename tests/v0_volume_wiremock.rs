@@ -198,7 +198,14 @@ async fn execution_with_options_transfers_and_keeps_the_instruction_row() {
 
 #[tokio::test]
 async fn only_a_marked_result_with_options_transfers() {
-    for (marked, with_options) in [(false, true), (true, false)] {
+    // (SQL, marked by the server, options set, fails)
+    for (sql, marked, with_options, fails) in [
+        ("SELECT 1", false, true, false),
+        ("GET", true, false, false),
+        // The server leaves some Volume commands unmarked; one the caller wants
+        // transferred fails instead of moving no file.
+        ("/* tag */ get 'x' TO 'y'", false, true, true),
+    ] {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let destination = dir.path().join("download");
@@ -208,12 +215,23 @@ async fn only_a_marked_result_with_options_transfers() {
         let mut statement = session.statement();
         statement
             .spec()
-            .sql("GET")
+            .sql(sql)
             .volume(options(dir.path()).filter(|_| with_options));
-        let mut executed = statement.execute().await.unwrap();
-        let stream = executed.result_stream_mut();
-        assert_eq!(stream.is_volume_operation(), marked);
-        assert_eq!(instruction_rows(stream).await, 1);
+        match statement.execute().await {
+            Ok(mut executed) => {
+                assert!(!fails, "{sql}");
+                let stream = executed.result_stream_mut();
+                assert_eq!(stream.is_volume_operation(), marked);
+                assert_eq!(instruction_rows(stream).await, 1);
+            }
+            Err(error) => {
+                assert!(fails, "{sql}: {}", error.message);
+                assert_eq!(
+                    error.error_code.as_deref(),
+                    Some("VOLUME_INVALID_INSTRUCTION")
+                );
+            }
+        }
         assert!(!destination.exists());
     }
 }

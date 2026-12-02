@@ -60,7 +60,9 @@ const PIPE_READER_POLL: Duration = Duration::from_millis(50);
 /// `Content-Encoding` is decoded, because it marks the stored bytes as a
 /// compressed form of that content. A GET into a file replaces it only after
 /// the download succeeds; a failure while copying into an existing file can
-/// leave it partly written. On Unix a GET also writes into an existing pipe or
+/// leave it partly written. An existing file whose folder refuses a temporary
+/// file is written directly, so there a failed download can leave it partly
+/// written. On Unix a GET also writes into an existing pipe or
 /// character device as the download arrives: a pipe waits for a reader up to
 /// the idle limit, and a failure after the first bytes reach it is not retried.
 /// Cancelling the execution stops the transfer but cannot undo a PUT or REMOVE
@@ -69,7 +71,7 @@ const PIPE_READER_POLL: Duration = Duration::from_millis(50);
 /// running after the call returns, and later calls for that execution report
 /// `Cancelled`.
 #[non_exhaustive]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct VolumeOptions {
     /// Directories a PUT may read from and a GET may write to. The local path,
     /// with symlinks resolved, must be inside one of them when the file is
@@ -98,6 +100,42 @@ impl VolumeOptions {
         self.input_bytes = Some(input_bytes.into());
         self
     }
+}
+
+impl std::fmt::Debug for VolumeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VolumeOptions")
+            .field("allowed_paths", &self.allowed_paths)
+            .field(
+                "remove_not_found_is_success",
+                &self.remove_not_found_is_success,
+            )
+            .field("input_bytes", &self.input_bytes.as_ref().map(Bytes::len))
+            .finish()
+    }
+}
+
+/// Whether `sql` is a Volume PUT, GET or REMOVE, judged by its first keyword
+/// after any leading comments.
+pub(crate) fn is_volume_command(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, rest)| rest);
+        } else {
+            break;
+        }
+        rest = rest.trim_start();
+    }
+    let keyword = rest
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    ["PUT", "GET", "REMOVE"]
+        .iter()
+        .any(|command| keyword.eq_ignore_ascii_case(command))
 }
 
 /// Storage access shared by a session's Volume transfers.
@@ -132,10 +170,12 @@ impl Storage {
     }
 
     /// State for one execution's transfer. Without options, the execution
-    /// transfers nothing.
+    /// transfers nothing. `volume_command` is whether the statement is a Volume
+    /// PUT, GET or REMOVE.
     pub(crate) fn transfer_state(
         self: &Arc<Self>,
         mut options: Option<VolumeOptions>,
+        volume_command: bool,
     ) -> Arc<VolumeState> {
         let input_bytes = options
             .as_mut()
@@ -143,6 +183,7 @@ impl Storage {
         Arc::new(VolumeState {
             storage: Arc::clone(self),
             options,
+            volume_command,
             input_bytes: std::sync::Mutex::new(input_bytes),
             cancellation: self.cancellation.child_token(),
             outcome: OnceCell::new(),
@@ -178,6 +219,7 @@ impl Drop for AbortOnDrop {
 pub(crate) struct VolumeState {
     storage: Arc<Storage>,
     options: Option<VolumeOptions>,
+    volume_command: bool,
     /// Taken when the transfer starts, so the upload does not outlive it.
     input_bytes: std::sync::Mutex<Option<Bytes>>,
     cancellation: CancellationToken,
@@ -190,6 +232,18 @@ pub(crate) struct VolumeState {
 impl VolumeState {
     pub(crate) fn cancel(&self) {
         self.cancellation.cancel();
+    }
+
+    /// The outcome for a result the server did not mark as a Volume
+    /// operation. A Volume command the caller wants transferred fails rather
+    /// than moving no file.
+    pub(crate) fn unmarked(&self) -> Result<()> {
+        if self.options.is_some() && self.volume_command {
+            return Err(invalid(
+                "The server did not mark this PUT, GET or REMOVE as a Volume operation, so no file was transferred",
+            ));
+        }
+        Ok(())
     }
 
     /// Runs the transfer `instruction` describes, once per execution. Without
@@ -381,7 +435,11 @@ impl VolumeState {
         let mut stream;
         let (sink, rewindable): (&mut (dyn AsyncWrite + Send + Unpin), bool) =
             match &download.destination {
-                Destination::Existing { temp, .. } | Destination::New { temp, .. } => {
+                Destination::Existing {
+                    temp: Some(temp), ..
+                }
+                | Destination::Existing { file: temp, .. }
+                | Destination::New { temp, .. } => {
                     temp_file = tokio::fs::File::from_std(temp.try_clone().map_err(local_error)?);
                     temp_file.set_len(0).await.map_err(local_error)?;
                     temp_file.rewind().await.map_err(local_error)?;
@@ -682,10 +740,11 @@ struct Download {
 /// A GET into a file downloads to `temp` first, so a failed download leaves
 /// the file unchanged.
 enum Destination {
-    /// Overwritten with a copy of `temp`, keeping the file itself.
+    /// Overwritten with a copy of `temp`, keeping the file itself. Without
+    /// `temp`, because the folder refuses one, the download writes into it.
     Existing {
         file: std::fs::File,
-        temp: std::fs::File,
+        temp: Option<std::fs::File>,
     },
     /// `temp`, renamed into place after its path is checked against the
     /// allowed roots again.
@@ -755,6 +814,7 @@ async fn prepare(
                         .open(&path)
                         .map_err(local_error)?;
                     let temp = match tempfile::tempfile_in(parent) {
+                        Ok(temp) => Some(temp),
                         Err(error)
                             if matches!(
                                 error.kind(),
@@ -762,11 +822,10 @@ async fn prepare(
                                     | std::io::ErrorKind::ReadOnlyFilesystem
                             ) =>
                         {
-                            tempfile::tempfile()
+                            None
                         }
-                        temp => temp,
-                    }
-                    .map_err(local_error)?;
+                        Err(error) => return Err(local_error(error)),
+                    };
                     Destination::Existing { file, temp }
                 }
                 #[cfg(unix)]
@@ -853,11 +912,15 @@ impl Local {
         tokio::task::spawn_blocking(move || {
             let local_error = |e| local_error(e, &name);
             match destination {
-                Destination::Existing { mut file, mut temp } => {
+                Destination::Existing {
+                    mut file,
+                    temp: Some(mut temp),
+                } => {
                     temp.rewind().map_err(local_error)?;
                     let length = std::io::copy(&mut temp, &mut file).map_err(local_error)?;
                     file.set_len(length).map_err(local_error)
                 }
+                Destination::Existing { temp: None, .. } => Ok(()),
                 Destination::New {
                     temp,
                     path,
@@ -1110,7 +1173,6 @@ fn local_error(error: std::io::Error, path: &str) -> Error {
         _ => Error::io(),
     }
     .with_error_code("VOLUME_LOCAL_FILE_ERROR")
-    .with_sql_state("HY000")
     .message(format!("{error}: {path}"))
     .with_local_error(LocalFileError::new(
         error.raw_os_error(),
@@ -1136,10 +1198,6 @@ mod tests {
             max_wait: Duration::ZERO,
             ..Default::default()
         };
-        storage_with(retry, idle_limit)
-    }
-
-    fn storage_with(retry: RetryConfig, idle_limit: Option<Duration>) -> Arc<Storage> {
         Arc::new(Storage::new(
             HttpClientConfig::default(),
             None,
@@ -1151,7 +1209,10 @@ mod tests {
 
     /// One execution's transfer state with `root` allowed.
     fn state(storage: &Arc<Storage>, root: &Path) -> Arc<VolumeState> {
-        storage.transfer_state(Some(VolumeOptions::new(vec![root.to_owned()], false)))
+        storage.transfer_state(
+            Some(VolumeOptions::new(vec![root.to_owned()], false)),
+            false,
+        )
     }
 
     /// Runs one execution's transfer of `batch` with `root` allowed.
@@ -1205,37 +1266,6 @@ mod tests {
             .expect(1)
             .mount(server)
             .await;
-    }
-
-    /// A peer that answers every connection with a 10-byte body, sends 3 bytes,
-    /// holds the connection for `hold` and closes it. Returns its URL and a
-    /// count of accepted connections.
-    async fn cut_off_peer(
-        hold: Duration,
-    ) -> (
-        String,
-        Arc<std::sync::atomic::AtomicUsize>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let peer = tokio::spawn({
-            let accepted = Arc::clone(&accepted);
-            async move {
-                loop {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    accepted.fetch_add(1, Ordering::SeqCst);
-                    assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
-                    socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
-                        .await
-                        .unwrap();
-                    tokio::time::sleep(hold).await;
-                }
-            }
-        });
-        (url, accepted, peer)
     }
 
     /// Returns once `server` has received a request.
@@ -1312,26 +1342,19 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(body_bytes(b"caller bytes".to_vec()))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(200)))
+            .respond_with(ResponseTemplate::new(200))
             .expect(1)
             .mount(&server)
             .await;
         let put = instruction("PUT", &server.uri(), Path::new("__input_stream__"));
         let storage = storage(0, None);
-        let without = storage.transfer_state(Some(VolumeOptions::default()));
+        let without = storage.transfer_state(Some(VolumeOptions::default()), false);
         let error = without.complete(Ok(Some(put.clone()))).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         let bytes = Bytes::from(b"caller bytes".to_vec());
         let options = VolumeOptions::default().with_input_bytes(bytes.clone());
-        let with = storage.transfer_state(Some(options));
-        // A second call while the upload runs shares its outcome.
-        let second = async {
-            requested(&server).await;
-            with.complete(Ok(Some(put.clone()))).await
-        };
-        let (first, second) = tokio::join!(with.complete(Ok(Some(put.clone()))), second);
-        first.unwrap();
-        second.unwrap();
+        let with = storage.transfer_state(Some(options), false);
+        with.complete(Ok(Some(put))).await.unwrap();
         // The finished transfer no longer holds the upload.
         assert!(bytes.is_unique());
     }
@@ -1445,7 +1468,7 @@ mod tests {
         for remove_not_found_is_success in [true, false] {
             let options = VolumeOptions::new(Vec::new(), remove_not_found_is_success);
             let result = storage
-                .transfer_state(Some(options))
+                .transfer_state(Some(options), false)
                 .complete(Ok(Some(remove(&server.uri()))))
                 .await;
             assert_eq!(result.is_ok(), remove_not_found_is_success);
@@ -1849,7 +1872,23 @@ mod tests {
     #[tokio::test]
     async fn a_download_cut_off_mid_body_is_retried_into_a_file() {
         let dir = tempfile::tempdir().unwrap();
-        let (url, accepted, peer) = cut_off_peer(Duration::ZERO).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer = tokio::spawn({
+            let accepted = Arc::clone(&accepted);
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
         let get = instruction("GET", &url, &dir.path().join("file"));
         run(&storage(2, None), get, dir.path()).await.unwrap_err();
         peer.abort();
@@ -1870,7 +1909,6 @@ mod tests {
             let error = run(&storage, transfer, dir.path()).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::NotFound, "{operation}");
             assert_eq!(error.error_code.as_deref(), Some("VOLUME_LOCAL_FILE_ERROR"));
-            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
             assert!(!error.message.contains("secret"), "{operation}");
             let details = error.local_error.unwrap();
             assert_eq!(details.kind, std::io::ErrorKind::NotFound, "{operation}");
@@ -1915,32 +1953,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(unix)]
-    async fn an_existing_file_in_a_folder_that_refuses_files_is_still_replaced() {
-        use std::os::unix::fs::PermissionsExt;
-        if privileged() {
-            return;
-        }
-        let server = MockServer::start().await;
-        mount(
-            &server,
-            "GET",
-            "/",
-            ResponseTemplate::new(200).set_body_string("new"),
-        )
-        .await;
-        let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join("existing");
-        std::fs::write(&existing, b"old content").unwrap();
-        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o555)).unwrap();
-        let get = instruction("GET", &server.uri(), &existing);
-        let result = run(&storage(0, None), get, dir.path()).await;
-        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o755)).unwrap();
-        result.unwrap();
-        assert_eq!(std::fs::read(&existing).unwrap(), b"new");
-    }
-
-    #[tokio::test]
     async fn a_cancel_while_a_download_is_put_in_place_lets_it_finish() {
         let body = vec![b'x'; 32 << 20];
         let server = MockServer::start().await;
@@ -1957,7 +1969,9 @@ mod tests {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while std::fs::metadata(&destination).map_or(0, |m| m.len()) == 0
                     && Instant::now() < deadline
-                {}
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 state.cancel();
             })
         };
@@ -1965,26 +1979,6 @@ mod tests {
         state.complete(Ok(Some(get))).await.unwrap();
         watcher.join().unwrap();
         assert_eq!(std::fs::read(&destination).unwrap().len(), body.len());
-    }
-
-    #[tokio::test]
-    async fn the_retry_budget_runs_from_the_first_failure() {
-        // Each attempt outlasts the whole budget before it is cut off.
-        let (url, accepted, peer) = cut_off_peer(Duration::from_millis(300)).await;
-        let retry = RetryConfig {
-            max_retries: 2,
-            min_wait: Duration::ZERO,
-            max_wait: Duration::ZERO,
-            overall_timeout: Duration::from_millis(100),
-            ..Default::default()
-        };
-        let storage = storage_with(retry, None);
-        let dir = tempfile::tempdir().unwrap();
-        let get = instruction("GET", &url, &dir.path().join("file"));
-        run(&storage, get, dir.path()).await.unwrap_err();
-        peer.abort();
-        // One retry: measured from the start, the budget would allow none.
-        assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

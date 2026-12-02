@@ -654,9 +654,12 @@ impl ResultStream {
         volume: Option<&Arc<crate::volume::VolumeState>>,
     ) -> Result<()> {
         self.is_volume_operation = manifest.is_some_and(|manifest| manifest.is_volume_operation);
-        let Some(volume) = volume.filter(|_| self.is_volume_operation) else {
+        let Some(volume) = volume else {
             return Ok(());
         };
+        if !self.is_volume_operation {
+            return volume.unmarked();
+        }
         let instruction = self
             .peek_first_batch()
             .await
