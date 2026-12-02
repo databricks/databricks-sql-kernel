@@ -588,7 +588,7 @@ fn strings(column: &ArrayRef) -> Result<Vec<Option<String>>> {
         .collect())
 }
 
-/// Storage headers arrive as a map or as a JSON object.
+/// Storage headers arrive as a map or as a JSON object; a blank string means none.
 fn headers(column: &ArrayRef) -> Result<HeaderMap> {
     let pairs: Vec<(String, String)> = if column.is_null(0) {
         Vec::new()
@@ -603,11 +603,13 @@ fn headers(column: &ArrayRef) -> Result<HeaderMap> {
             })
             .collect::<Result<_>>()?
     } else {
-        let text = string_value(column)?.unwrap_or_default();
-        serde_json::from_str::<std::collections::HashMap<String, String>>(&text)
-            .map_err(|_| invalid("Invalid Volume storage headers"))?
-            .into_iter()
-            .collect()
+        match string_value(column)?.unwrap_or_default().trim() {
+            "" => Vec::new(),
+            text => serde_json::from_str::<std::collections::HashMap<String, String>>(text)
+                .map_err(|_| invalid("Invalid Volume storage headers"))?
+                .into_iter()
+                .collect(),
+        }
     };
     let mut headers = HeaderMap::new();
     for (name, value) in pairs {
@@ -1861,6 +1863,8 @@ mod tests {
                 Arc::new(StringArray::from(vec![value]));
             RecordBatch::try_new(valid.schema(), columns).unwrap()
         };
+        let blank = Instruction::decode(&replace("headers", " ")).unwrap();
+        assert!(blank.headers.is_empty());
         let invalid = [
             arrow_select::concat::concat_batches(&valid.schema(), [&valid, &valid]).unwrap(),
             valid.project(&[0, 1, 2]).unwrap(),
