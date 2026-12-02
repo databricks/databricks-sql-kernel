@@ -9,7 +9,11 @@ description = "Python bindings for the Databricks SQL Kernel (PyO3)"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Databricks" }]
-dependencies = ["pyarrow>=23.0.1,<27"]
+# PyArrow 26 fixes CVE-2026-92287 and requires Python 3.11 or newer.
+dependencies = [
+    "pyarrow>=23.0.1,<24; python_version == '3.10'",
+    "pyarrow>=26,<27; python_version >= '3.11'",
+]
 
 # Dev / CI dependencies. PEP 735 standard; uv reads this directly.
 # CI runs `uv sync --group dev` (no `--frozen`, no committed

@@ -19,12 +19,8 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Changed
 - The Python wheel now requires Python 3.10 or newer.
-- Allow pyarrow 24.x through 26.x on Python 3.10+ (`pyarrow>=23.0.1,<27`),
-  so the wheel installs alongside pyarrow 26, the first release clear of
-  CVE-2026-92287. Fresh `[kernel]` installs without their own pyarrow pin now
-  resolve pyarrow 26 on Python 3.11+ (25.x on 3.10); pin `pyarrow<24` to stay
-  on 23.x. Python 3.10 has no fixed pyarrow release available;
-  upgrade to Python 3.11+ to clear the CVE.
+- Require PyArrow 26.x on Python 3.11 and newer to address CVE-2026-92287.
+  Python 3.10 uses PyArrow 23.x and remains affected by this advisory.
 
 ### Updated
 
