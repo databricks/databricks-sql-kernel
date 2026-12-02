@@ -192,10 +192,6 @@ impl VolumeState {
         self.cancellation.cancel();
     }
 
-    fn input(&self) -> std::sync::MutexGuard<'_, Option<Bytes>> {
-        self.input_bytes.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// Runs the transfer `instruction` describes, once per execution. Without
     /// options it does nothing.
     pub(crate) async fn complete(
@@ -212,16 +208,20 @@ impl VolumeState {
         // execution may still read the instruction.
         let batch = instruction?.ok_or_else(|| invalid("Missing Volume instruction row"))?;
         let instruction = Instruction::decode(&batch)?;
-        if matches!(instruction.operation, Operation::Put(None)) && self.input().is_none() {
-            return Err(Error::invalid_argument()
-                .message("A Volume PUT of __input_stream__ needs input bytes"));
-        }
         self.outcome
             .get_or_init(|| async {
                 if self.started.swap(true, Ordering::AcqRel) {
                     return Err(cancelled());
                 }
-                let input_bytes = self.input().take();
+                let input_bytes = self
+                    .input_bytes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if matches!(instruction.operation, Operation::Put(None)) && input_bytes.is_none() {
+                    return Err(Error::invalid_argument()
+                        .message("A Volume PUT of __input_stream__ needs input bytes"));
+                }
                 // On the session runtime's threads, which kernel-owned runtimes set to
                 // block SIGPIPE, a pipe whose reader exits fails the write instead of
                 // killing the host.
@@ -1136,6 +1136,10 @@ mod tests {
             max_wait: Duration::ZERO,
             ..Default::default()
         };
+        storage_with(retry, idle_limit)
+    }
+
+    fn storage_with(retry: RetryConfig, idle_limit: Option<Duration>) -> Arc<Storage> {
         Arc::new(Storage::new(
             HttpClientConfig::default(),
             None,
@@ -1201,6 +1205,37 @@ mod tests {
             .expect(1)
             .mount(server)
             .await;
+    }
+
+    /// A peer that answers every connection with a 10-byte body, sends 3 bytes,
+    /// holds the connection for `hold` and closes it. Returns its URL and a
+    /// count of accepted connections.
+    async fn cut_off_peer(
+        hold: Duration,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer = tokio::spawn({
+            let accepted = Arc::clone(&accepted);
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(hold).await;
+                }
+            }
+        });
+        (url, accepted, peer)
     }
 
     /// Returns once `server` has received a request.
@@ -1277,7 +1312,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(body_bytes(b"caller bytes".to_vec()))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(200)))
             .expect(1)
             .mount(&server)
             .await;
@@ -1289,7 +1324,14 @@ mod tests {
         let bytes = Bytes::from(b"caller bytes".to_vec());
         let options = VolumeOptions::default().with_input_bytes(bytes.clone());
         let with = storage.transfer_state(Some(options));
-        with.complete(Ok(Some(put))).await.unwrap();
+        // A second call while the upload runs shares its outcome.
+        let second = async {
+            requested(&server).await;
+            with.complete(Ok(Some(put.clone()))).await
+        };
+        let (first, second) = tokio::join!(with.complete(Ok(Some(put.clone()))), second);
+        first.unwrap();
+        second.unwrap();
         // The finished transfer no longer holds the upload.
         assert!(bytes.is_unique());
     }
@@ -1302,8 +1344,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let created = dir.path().join("created");
         std::fs::write(&created, b"").unwrap();
-        // A name near the OS limit still leaves room for the temporary file's.
-        let new = dir.path().join("n".repeat(250));
+        // On Unix, a name near the 255-byte limit still leaves room for the
+        // temporary file's.
+        let new = dir.path().join(if cfg!(unix) {
+            "n".repeat(250)
+        } else {
+            "new".into()
+        });
         let get = instruction("GET", &server.uri(), &new);
         run(&storage(0, None), get, dir.path()).await.unwrap();
         assert_eq!(std::fs::read(&new).unwrap(), b"content");
@@ -1752,7 +1799,10 @@ mod tests {
         mkfifo(&fifo);
         let get = instruction("GET", &server.uri(), &fifo);
         let storage = storage(0, Some(Duration::from_millis(300)));
+        let started = Instant::now();
         let error = run(&storage, get, dir.path()).await.unwrap_err();
+        // It waited for a reader before giving up.
+        assert!(started.elapsed() >= Duration::from_millis(300));
         assert_eq!(error.local_error.unwrap().raw_os_error, Some(libc::ENXIO));
     }
 
@@ -1799,23 +1849,7 @@ mod tests {
     #[tokio::test]
     async fn a_download_cut_off_mid_body_is_retried_into_a_file() {
         let dir = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let peer = tokio::spawn({
-            let accepted = Arc::clone(&accepted);
-            async move {
-                loop {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    accepted.fetch_add(1, Ordering::SeqCst);
-                    assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
-                    socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
-                        .await
-                        .unwrap();
-                }
-            }
-        });
+        let (url, accepted, peer) = cut_off_peer(Duration::ZERO).await;
         let get = instruction("GET", &url, &dir.path().join("file"));
         run(&storage(2, None), get, dir.path()).await.unwrap_err();
         peer.abort();
@@ -1920,7 +1954,10 @@ mod tests {
         let watcher = {
             let (state, destination) = (Arc::clone(&state), destination.clone());
             std::thread::spawn(move || {
-                while std::fs::metadata(&destination).map_or(0, |m| m.len()) == 0 {}
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while std::fs::metadata(&destination).map_or(0, |m| m.len()) == 0
+                    && Instant::now() < deadline
+                {}
                 state.cancel();
             })
         };
@@ -1932,25 +1969,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_retry_budget_runs_from_the_first_failure() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let peer = tokio::spawn({
-            let accepted = Arc::clone(&accepted);
-            async move {
-                loop {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    accepted.fetch_add(1, Ordering::SeqCst);
-                    assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
-                    socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
-                        .await
-                        .unwrap();
-                    // Each attempt outlasts the whole budget before it is cut off.
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                }
-            }
-        });
+        // Each attempt outlasts the whole budget before it is cut off.
+        let (url, accepted, peer) = cut_off_peer(Duration::from_millis(300)).await;
         let retry = RetryConfig {
             max_retries: 2,
             min_wait: Duration::ZERO,
@@ -1958,13 +1978,7 @@ mod tests {
             overall_timeout: Duration::from_millis(100),
             ..Default::default()
         };
-        let storage = Arc::new(Storage::new(
-            HttpClientConfig::default(),
-            None,
-            retry,
-            None,
-            tokio::runtime::Handle::current(),
-        ));
+        let storage = storage_with(retry, None);
         let dir = tempfile::tempdir().unwrap();
         let get = instruction("GET", &url, &dir.path().join("file"));
         run(&storage, get, dir.path()).await.unwrap_err();
