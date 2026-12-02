@@ -726,6 +726,7 @@ impl ExecutedAsyncStatement {
     /// Block until the server reaches a terminal state, then return
     /// the result stream. Internally polls using the session's
     /// [`crate::client::TransportConfig`] cadence and ceiling.
+    /// Result reads do not wait for background cleanup and may race another handle's close.
     ///
     /// **Drop-cancellation.** Dropping the returned future before
     /// it resolves to a terminal state (e.g. a winning branch in
@@ -910,6 +911,7 @@ impl ExecutedAsyncStatement {
     /// Until then, returns `ErrorCode::InvalidState` with a clear
     /// message pointing callers at [`status`](Self::status). Useful
     /// when the caller has already confirmed completion themselves.
+    /// Result reads do not wait for background cleanup and may race another handle's close.
     pub async fn fetch_result(&self) -> Result<ResultStream> {
         let span = self.session.log_span().clone();
         let result = async {

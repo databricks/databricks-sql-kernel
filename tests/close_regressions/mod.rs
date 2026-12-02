@@ -282,6 +282,14 @@ async fn attach_and_owner_and_attached_status_wait_for_cleanup() {
         })
         .await
         .expect("an unrelated id must not wait for DELETE");
+        tokio::time::timeout(Duration::from_millis(20), async {
+            let mut awaited = observer.await_result().await.unwrap();
+            assert!(awaited.next_batch().await.unwrap().is_none());
+            let mut fetched = observer.fetch_result().await.unwrap();
+            assert!(fetched.next_batch().await.unwrap().is_none());
+        })
+        .await
+        .expect("already-attached result reads must not wait for DELETE");
         let mut attaching = Box::pin(session.attach_async_statement("stmt-cleanup"));
         let mut owner_status = Box::pin(owner.status());
         let mut observer_status = Box::pin(observer.status());
