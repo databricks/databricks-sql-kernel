@@ -53,7 +53,7 @@ def test_installed_pyarrow_satisfies_declared_range():
 @pytest.mark.parametrize(
     ("python_version", "accepted", "rejected"),
     [
-        ("3.10", ["23.0.1"], ["23.0.0", "24.0.0", "26.0.0"]),
+        ("3.10", ["23.0.1", "24.0.0", "25.0.1"], ["23.0.0", "26.0.0"]),
         ("3.11", ["26.0.0", "26.0.1"], ["23.0.1", "25.0.1", "27.0.0"]),
     ],
 )

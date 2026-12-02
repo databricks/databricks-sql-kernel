@@ -11,7 +11,7 @@ license = { text = "Apache-2.0" }
 authors = [{ name = "Databricks" }]
 # PyArrow 26 fixes CVE-2026-92287 and requires Python 3.11 or newer.
 dependencies = [
-    "pyarrow>=23.0.1,<24; python_version == '3.10'",
+    "pyarrow>=23.0.1,<26; python_version == '3.10'",
     "pyarrow>=26,<27; python_version >= '3.11'",
 ]
 

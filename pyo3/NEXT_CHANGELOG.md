@@ -19,8 +19,9 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Changed
 - The Python wheel now requires Python 3.10 or newer.
-- Require PyArrow 26.x on Python 3.11 and newer to address CVE-2026-92287.
-  Python 3.10 uses PyArrow 23.x and remains affected by this advisory.
+- On Python 3.11 and newer, the kernel now requires PyArrow 26.x, which fixes
+  CVE-2026-92287. Because PyArrow 26 requires at least Python 3.11, the kernel
+  continues to support PyArrow 23.0.1 through 25.x on Python 3.10.
 
 ### Updated
 
