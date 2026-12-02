@@ -51,12 +51,12 @@ mod c_abi_operation {
     use arrow_array::StructArray;
     use databricks_sql_kernel::c_abi::error::{kernel_get_last_error, KernelError};
     use databricks_sql_kernel::c_abi::metadata::{
-        kernel_metadata_list_schemas, kernel_metadata_operation_cancel,
-        kernel_metadata_operation_close, kernel_metadata_operation_get_result_stream,
-        kernel_metadata_operation_status, kernel_metadata_operation_t,
-        kernel_metadata_submit_current_catalog, kernel_metadata_submit_foreign_keys,
-        kernel_metadata_submit_list_catalogs, kernel_metadata_submit_list_schemas,
-        kernel_metadata_submit_list_tables, kernel_metadata_submit_primary_keys,
+        kernel_metadata_operation_cancel, kernel_metadata_operation_close,
+        kernel_metadata_operation_get_result_stream, kernel_metadata_operation_status,
+        kernel_metadata_operation_t, kernel_metadata_submit_current_catalog,
+        kernel_metadata_submit_foreign_keys, kernel_metadata_submit_list_catalogs,
+        kernel_metadata_submit_list_schemas, kernel_metadata_submit_list_tables,
+        kernel_metadata_submit_primary_keys,
     };
     use databricks_sql_kernel::c_abi::result::{
         kernel_result_stream_close, kernel_result_stream_next_batch, kernel_result_stream_t,
@@ -286,11 +286,16 @@ mod c_abi_operation {
         }
     }
 
-    #[test]
-    fn cancel_running_metadata_cancels_then_closes_the_known_statement() {
+    fn assert_running_metadata_cancel(
+        sql: &str,
+        submit: unsafe extern "C" fn(
+            *mut kernel_session_t,
+            *mut *mut kernel_metadata_operation_t,
+        ) -> Code,
+    ) {
         let running = ResponseTemplate::new(200)
             .set_body_json(json!({"statement_id": "stmt-test", "status": {"state": "RUNNING"}}));
-        let (rt, server) = server("SHOW CATALOGS", running.clone());
+        let (rt, server) = server(sql, running.clone());
         rt.block_on(async {
             Mock::given(method("GET"))
                 .and(path(STATEMENT))
@@ -302,12 +307,15 @@ mod c_abi_operation {
         let session = open(&server);
         unsafe {
             let mut op = ptr::null_mut();
-            assert_eq!(
-                kernel_metadata_submit_list_catalogs(session, &mut op),
-                Code::Success
-            );
+            assert_eq!(submit(session, &mut op), Code::Success);
             rt.block_on(await_request(&server, "GET", STATEMENT));
             assert_eq!(poll(op), (Status::Pending, Code::Success));
+            let mut stream = ptr::dangling_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::InvalidArgument
+            );
+            assert!(stream.is_null());
             assert_eq!(kernel_metadata_operation_cancel(op), Code::Success);
             assert_eq!(poll(op), (Status::Cancelled, Code::Cancelled));
             assert_eq!(kernel_metadata_operation_close(op), Code::Success);
@@ -325,42 +333,16 @@ mod c_abi_operation {
     }
 
     #[test]
+    fn cancel_running_metadata_cancels_then_closes_the_known_statement() {
+        assert_running_metadata_cancel("SHOW CATALOGS", kernel_metadata_submit_list_catalogs);
+    }
+
+    #[test]
     fn cancel_current_catalog_cancels_then_closes_the_known_statement() {
-        let running = ResponseTemplate::new(200)
-            .set_body_json(json!({"statement_id": "stmt-test", "status": {"state": "RUNNING"}}));
-        let (rt, server) = server("SELECT CURRENT_CATALOG()", running.clone());
-        rt.block_on(async {
-            Mock::given(method("GET"))
-                .and(path(STATEMENT))
-                .respond_with(running)
-                .mount(&server)
-                .await;
-            mount_cleanup(&server, 1).await;
-        });
-        let session = open(&server);
-        unsafe {
-            let mut op = ptr::null_mut();
-            assert_eq!(
-                kernel_metadata_submit_current_catalog(session, &mut op),
-                Code::Success
-            );
-            rt.block_on(await_request(&server, "GET", STATEMENT));
-            assert_eq!(poll(op), (Status::Pending, Code::Success));
-            assert_eq!(kernel_metadata_operation_cancel(op), Code::Success);
-            assert_eq!(poll(op), (Status::Cancelled, Code::Cancelled));
-            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
-            rt.block_on(await_request(&server, "POST", CANCEL));
-            let requests = rt.block_on(await_request(&server, "DELETE", STATEMENT));
-            let cleanup: Vec<_> = requests
-                .iter()
-                .filter_map(|request| {
-                    let route = (request.method.as_str(), request.url.path());
-                    matches!(route, ("POST", CANCEL) | ("DELETE", STATEMENT)).then_some(route)
-                })
-                .collect();
-            assert_eq!(cleanup, [("POST", CANCEL), ("DELETE", STATEMENT)]);
-            assert_eq!(kernel_session_close(session), Code::Success);
-        }
+        assert_running_metadata_cancel(
+            "SELECT CURRENT_CATALOG()",
+            kernel_metadata_submit_current_catalog,
+        );
     }
 
     #[test]
@@ -464,28 +446,36 @@ mod c_abi_operation {
     #[test]
     fn submit_snapshots_inputs_and_returns_an_owned_take_once_stream() {
         let batch = string_batch(vec![("databaseName", vec![Some("expected_schema")])]);
-        let (_rt, server) = server(
-            "SHOW SCHEMAS IN `main`",
-            ResponseTemplate::new(200)
-                .set_body_string(closed_inline_response_body(&batch))
-                .set_delay(Duration::from_millis(500)),
-        );
+        let expected = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("TABLE_SCHEM", DataType::Utf8, false),
+                Field::new("TABLE_CATALOG", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec![Some("expected_schema")])),
+                Arc::new(StringArray::from(vec![Some("main")])),
+            ],
+        )
+        .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            mount_create_session(&server).await;
+            mount_delete_session(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .and(body_string_contains("SHOW SCHEMAS IN `main`"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_string(closed_inline_response_body(&batch)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
         let session = open(&server);
         let mut arg = b"main\0".to_vec();
         unsafe {
-            let mut blocking = ptr::null_mut();
-            assert_eq!(
-                kernel_metadata_list_schemas(
-                    session,
-                    arg.as_ptr().cast(),
-                    ptr::null(),
-                    &mut blocking
-                ),
-                Code::Success
-            );
-            let expected = next_batch(blocking);
-            assert_eq!(kernel_result_stream_close(blocking), Code::Success);
-
             let mut op = ptr::null_mut();
             assert_eq!(
                 kernel_metadata_submit_list_schemas(
@@ -499,14 +489,8 @@ mod c_abi_operation {
             arg[0] = b'x';
             std::hint::black_box(&arg);
             drop(arg);
-            assert_eq!(poll(op), (Status::Pending, Code::Success));
-            let mut stream = ptr::null_mut();
-            assert_eq!(
-                kernel_metadata_operation_get_result_stream(op, &mut stream),
-                Code::InvalidArgument
-            );
-            assert!(stream.is_null());
             assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
+            let mut stream = ptr::null_mut();
             assert_eq!(
                 kernel_metadata_operation_get_result_stream(op, &mut stream),
                 Code::Success
@@ -519,6 +503,13 @@ mod c_abi_operation {
             assert!(second_stream.is_null());
             assert_eq!(kernel_metadata_operation_close(op), Code::Success);
             assert_eq!(next_batch(stream), expected);
+            let mut array = FFI_ArrowArray::empty();
+            let mut schema = FFI_ArrowSchema::empty();
+            assert_eq!(
+                kernel_result_stream_next_batch(stream, &mut array, &mut schema),
+                Code::Success
+            );
+            assert!(array.is_released());
             assert_eq!(kernel_result_stream_close(stream), Code::Success);
             assert_eq!(kernel_session_close(session), Code::Success);
         }
@@ -706,7 +697,7 @@ mod c_abi_operation {
             "SHOW CATALOGS",
             ResponseTemplate::new(200)
                 .set_body_string(closed_inline_response_body(&batch))
-                .set_delay(Duration::from_secs(1)),
+                .set_delay(Duration::from_secs(10)),
         );
         let session = open(&server);
         unsafe {
