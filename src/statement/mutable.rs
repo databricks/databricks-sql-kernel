@@ -415,6 +415,7 @@ impl Statement {
         // canceller retained across a re-execute can't target the prior
         // query during the handoff (see `reset_inflight_slot`).
         self.reset_inflight_slot();
+        let volume = self.begin_volume();
         let telemetry = self.statement_telemetry(OperationType::ExecuteStatement);
         let telemetry_for_body = telemetry.clone();
         let mut result = async {
@@ -481,7 +482,7 @@ impl Statement {
             let mut result_stream = ResultStream::from_reader(result.reader).await?;
             result_stream.attach_telemetry(telemetry_for_body.clone());
             result_stream
-                .complete_volume(result.manifest.as_ref(), Some(&self.current_volume()))
+                .complete_volume(result.manifest.as_ref(), Some(&volume))
                 .await?;
             // SEA puts no row count on the status envelope; for a DML it
             // returns the count as the result set. If the server didn't
@@ -554,6 +555,7 @@ impl Statement {
         // Clear the shared in-flight-id slot before the first `.await`
         // (see `reset_inflight_slot`).
         self.reset_inflight_slot();
+        let volume = self.begin_volume();
         let telemetry = self.statement_telemetry(OperationType::ExecuteStatementAsync);
         let telemetry_for_body = telemetry.clone();
         let mut result = async {
@@ -631,7 +633,7 @@ impl Statement {
                 timeout,
             )
             .with_parameter_set_count(exec_params.parameter_sets.len())
-            .with_volume(Some(self.current_volume())))
+            .with_volume(Some(volume)))
         }
         .instrument(span)
         .await;
@@ -674,6 +676,7 @@ impl Statement {
         // Clear the shared in-flight-id slot before the first `.await`
         // (see `reset_inflight_slot`).
         self.reset_inflight_slot();
+        let volume = self.begin_volume();
         let telemetry = self.statement_telemetry(OperationType::ExecuteStatement);
         let telemetry_for_body = telemetry.clone();
         let mut result = async {
@@ -730,7 +733,7 @@ impl Statement {
                     let mut result_stream = ResultStream::from_reader(result.reader).await?;
                     result_stream.attach_telemetry(telemetry_for_body.clone());
                     result_stream
-                        .complete_volume(result.manifest.as_ref(), Some(&self.current_volume()))
+                        .complete_volume(result.manifest.as_ref(), Some(&volume))
                         .await?;
                     let mut status = result.status;
                     let parameter_set_count = exec_params.parameter_sets.len();
@@ -784,7 +787,7 @@ impl Statement {
                             ExecutionTimeout::Default,
                         )
                         .with_parameter_set_count(exec_params.parameter_sets.len())
-                        .with_volume(Some(self.current_volume())),
+                        .with_volume(Some(Arc::clone(&volume))),
                     ))
                 }
             }
@@ -892,14 +895,16 @@ impl Statement {
     /// by [`Statement::close`], where the slot must survive so a detached
     /// canceller can still dispatch against the just-closed statement (its
     /// cloned session `Arc` keeps the client side alive).
-    ///
-    /// Also installs a fresh Volume transfer state with the spec's options,
-    /// stopping the previous execution's transfer. The execution takes the
-    /// spec's `input_bytes`.
-    fn reset_inflight_slot(&mut self) {
+    fn reset_inflight_slot(&self) {
         if let Ok(mut slot) = self.inflight_id.lock() {
             *slot = None;
         }
+    }
+
+    /// Installs the Volume transfer state of the execution starting now, with
+    /// the spec's options, and stops the previous execution's transfer. The
+    /// execution takes the spec's `input_bytes`.
+    fn begin_volume(&mut self) -> Arc<crate::volume::VolumeState> {
         let options = self.spec.volume.as_mut().map(|options| {
             let input_bytes = options.input_bytes.take();
             crate::volume::VolumeOptions {
@@ -907,9 +912,10 @@ impl Statement {
                 ..options.clone()
             }
         });
-        let mut volume = self.volume.lock().unwrap_or_else(|e| e.into_inner());
-        volume.cancel();
-        *volume = self.session.new_volume_state(options);
+        let state = self.session.new_volume_state(options);
+        let mut slot = self.volume.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *slot, Arc::clone(&state)).cancel();
+        state
     }
 
     fn current_volume(&self) -> Arc<crate::volume::VolumeState> {
@@ -1138,6 +1144,8 @@ impl Drop for Statement {
         if let Some(valid) = self.last_valid.take() {
             valid.invalidate();
         }
+        // An invalidated handle cannot report a transfer, so stop it.
+        self.current_volume().cancel();
         // `last_statement_id` is left as-is. By construction it is
         // only set immediately before `ExecutedStatement::new`
         // wraps it; if the caller still holds an `ExecutedStatement`,

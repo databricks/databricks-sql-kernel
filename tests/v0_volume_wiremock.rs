@@ -19,8 +19,8 @@ use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_ipc::writer::StreamWriter;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use databricks_sql_kernel::{
-    AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, HttpConfig, ResultStream,
-    Session, VolumeOptions,
+    AuthConfig, ConnectionConfig, DirectStatement, ErrorCode, ExecutedStatementHandle, HttpConfig,
+    ResultStream, Session, VolumeOptions,
 };
 use serde_json::json;
 use std::path::Path;
@@ -91,7 +91,11 @@ async fn mount_volume_result(server: &MockServer, operation: &str, local: &str, 
         .iter()
         .enumerate()
         .map(|(position, field)| {
-            json!({"name": field.name(), "type_name": "STRING", "type_text": "STRING", "position": position})
+            let (type_name, type_text) = match field.name().as_str() {
+                "headers" => ("MAP", "MAP<STRING, STRING>"),
+                _ => ("STRING", "STRING"),
+            };
+            json!({"name": field.name(), "type_name": type_name, "type_text": type_text, "position": position})
         })
         .collect();
     let body = json!({
@@ -164,19 +168,32 @@ async fn instruction_rows(stream: &mut ResultStream) -> usize {
 
 #[tokio::test]
 async fn execution_with_options_transfers_and_keeps_the_instruction_row() {
-    let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let destination = dir.path().join("download");
-    mount_object(&server, Duration::ZERO, 1).await;
-    mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
-    let session = session(&server, HttpConfig::default()).await;
-    let mut statement = session.statement();
-    statement.spec().sql("GET").volume(options(dir.path()));
-    let mut executed = statement.execute().await.unwrap();
-    assert_eq!(std::fs::read(&destination).unwrap(), b"data");
-    let stream = executed.result_stream_mut();
-    assert!(stream.is_volume_operation());
-    assert_eq!(instruction_rows(stream).await, 1);
+    for direct in [false, true] {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("download");
+        mount_object(&server, Duration::ZERO, 1).await;
+        mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
+        let session = session(&server, HttpConfig::default()).await;
+        let mut statement = session.statement();
+        statement.spec().sql("GET").volume(options(dir.path()));
+        let mut executed = if direct {
+            match statement.execute_direct().await.unwrap() {
+                DirectStatement::Completed(executed) => executed,
+                DirectStatement::Running(_) => panic!("the mock answers inline"),
+            }
+        } else {
+            statement.execute().await.unwrap()
+        };
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"data",
+            "direct={direct}"
+        );
+        let stream = executed.result_stream_mut();
+        assert!(stream.is_volume_operation());
+        assert_eq!(instruction_rows(stream).await, 1);
+    }
 }
 
 #[tokio::test]
@@ -222,7 +239,7 @@ async fn input_bytes_apply_to_one_execution() {
 }
 
 #[tokio::test]
-async fn async_results_share_one_transfer_and_attached_handles_transfer_nothing() {
+async fn async_results_of_one_execution_share_one_transfer() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let destination = dir.path().join("download");
@@ -236,6 +253,21 @@ async fn async_results_share_one_transfer_and_attached_handles_transfer_nothing(
     executed.await_result().await.unwrap();
     reader.fetch_result().await.unwrap();
     assert_eq!(std::fs::read(&destination).unwrap(), b"data");
+}
+
+#[tokio::test]
+async fn an_attached_handle_returns_the_instruction_row_without_transferring() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_object(&server, Duration::ZERO, 0).await;
+    mount_volume_result(
+        &server,
+        "GET",
+        dir.path().join("download").to_str().unwrap(),
+        true,
+    )
+    .await;
+    let session = session(&server, HttpConfig::default()).await;
     let attached = session.attach_async_statement("stmt-volume").await.unwrap();
     let mut observed = attached.fetch_result().await.unwrap();
     assert!(observed.is_volume_operation());
@@ -248,6 +280,11 @@ async fn cancellers_and_session_close_stop_a_running_transfer() {
         "statement canceller",
         "async canceller",
         "async handle",
+        "async close",
+        "owner dropped",
+        "statement close",
+        "statement dropped",
+        "re-execute",
         "session close",
     ] {
         let server = MockServer::start().await;
@@ -268,15 +305,40 @@ async fn cancellers_and_session_close_stop_a_running_transfer() {
                     };
                     tokio::join!(statement.execute(), stop).0.map(drop)
                 }
-                "async canceller" | "async handle" => {
+                "async canceller" | "async handle" | "async close" => {
                     let executed = statement.submit().await.unwrap();
                     let canceller = executed.canceller();
                     let stop = async {
                         object_requested(&server).await;
-                        if case == "async handle" {
-                            let _ = executed.cancel().await;
-                        } else {
-                            let _ = canceller.cancel().await;
+                        let _ = match case {
+                            "async handle" => executed.cancel().await,
+                            "async close" => ExecutedStatementHandle::close(&executed).await,
+                            _ => canceller.cancel().await,
+                        };
+                    };
+                    tokio::join!(executed.await_result(), stop).0.map(drop)
+                }
+                "owner dropped" => {
+                    let executed = statement.submit().await.unwrap();
+                    let reader = executed.reader().unwrap();
+                    let server = &server;
+                    let stop = async move {
+                        object_requested(server).await;
+                        drop(executed);
+                    };
+                    tokio::join!(reader.fetch_result(), stop).0.map(drop)
+                }
+                "statement close" | "statement dropped" | "re-execute" => {
+                    let executed = statement.submit().await.unwrap();
+                    let stop = async {
+                        object_requested(&server).await;
+                        match case {
+                            "statement close" => statement.close().await.unwrap(),
+                            "statement dropped" => drop(statement),
+                            _ => {
+                                statement.spec().volume(None);
+                                statement.execute().await.unwrap();
+                            }
                         }
                     };
                     tokio::join!(executed.await_result(), stop).0.map(drop)

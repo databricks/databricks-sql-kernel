@@ -64,8 +64,10 @@ const PIPE_READER_POLL: Duration = Duration::from_millis(50);
 /// character device as the download arrives: a pipe waits for a reader up to
 /// the idle limit, and a failure after the first bytes reach it is not retried.
 /// Cancelling the execution stops the transfer but cannot undo a PUT or REMOVE
-/// that storage already applied, or stop a GET's file that is already being
-/// put in place.
+/// that storage already applied. A GET whose download is already being put in
+/// place finishes that step; if the call is dropped meanwhile, the step keeps
+/// running after the call returns, and later calls for that execution report
+/// `Cancelled`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct VolumeOptions {
@@ -77,6 +79,8 @@ pub struct VolumeOptions {
     /// Report success when REMOVE targets an object that does not exist.
     pub remove_not_found_is_success: bool,
     /// The content `PUT '__input_stream__'` uploads. Without it, that PUT fails.
+    /// On a [`StatementSpec`](crate::StatementSpec), the next execution takes
+    /// them, even one that fails or is not a Volume PUT.
     pub input_bytes: Option<Bytes>,
 }
 
@@ -90,8 +94,8 @@ impl VolumeOptions {
     }
 
     /// Sets the content `PUT '__input_stream__'` uploads.
-    pub fn with_input_bytes(mut self, input_bytes: Bytes) -> Self {
-        self.input_bytes = Some(input_bytes);
+    pub fn with_input_bytes(mut self, input_bytes: impl Into<Bytes>) -> Self {
+        self.input_bytes = Some(input_bytes.into());
         self
     }
 }
@@ -131,11 +135,15 @@ impl Storage {
     /// transfers nothing.
     pub(crate) fn transfer_state(
         self: &Arc<Self>,
-        options: Option<VolumeOptions>,
+        mut options: Option<VolumeOptions>,
     ) -> Arc<VolumeState> {
+        let input_bytes = options
+            .as_mut()
+            .and_then(|options| options.input_bytes.take());
         Arc::new(VolumeState {
             storage: Arc::clone(self),
             options,
+            input_bytes: std::sync::Mutex::new(input_bytes),
             cancellation: self.cancellation.child_token(),
             outcome: OnceCell::new(),
             started: AtomicBool::new(false),
@@ -170,6 +178,8 @@ impl Drop for AbortOnDrop {
 pub(crate) struct VolumeState {
     storage: Arc<Storage>,
     options: Option<VolumeOptions>,
+    /// Taken when the transfer starts, so the upload does not outlive it.
+    input_bytes: std::sync::Mutex<Option<Bytes>>,
     cancellation: CancellationToken,
     outcome: OnceCell<Result<()>>,
     /// Set when a transfer starts. A call abandoned mid-transfer caches
@@ -180,6 +190,10 @@ pub(crate) struct VolumeState {
 impl VolumeState {
     pub(crate) fn cancel(&self) {
         self.cancellation.cancel();
+    }
+
+    fn input(&self) -> std::sync::MutexGuard<'_, Option<Bytes>> {
+        self.input_bytes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Runs the transfer `instruction` describes, once per execution. Without
@@ -198,7 +212,7 @@ impl VolumeState {
         // execution may still read the instruction.
         let batch = instruction?.ok_or_else(|| invalid("Missing Volume instruction row"))?;
         let instruction = Instruction::decode(&batch)?;
-        if matches!(instruction.operation, Operation::Put(None)) && options.input_bytes.is_none() {
+        if matches!(instruction.operation, Operation::Put(None)) && self.input().is_none() {
             return Err(Error::invalid_argument()
                 .message("A Volume PUT of __input_stream__ needs input bytes"));
         }
@@ -207,6 +221,7 @@ impl VolumeState {
                 if self.started.swap(true, Ordering::AcqRel) {
                     return Err(cancelled());
                 }
+                let input_bytes = self.input().take();
                 // On the session runtime's threads, which kernel-owned runtimes set to
                 // block SIGPIPE, a pipe whose reader exits fails the write instead of
                 // killing the host.
@@ -214,7 +229,7 @@ impl VolumeState {
                 let task = self
                     .storage
                     .runtime
-                    .spawn(async move { state.transfer(instruction, &options).await });
+                    .spawn(async move { state.transfer(instruction, &options, input_bytes).await });
                 let _abort = AbortOnDrop(task.abort_handle());
                 let local = tokio::select! {
                     biased;
@@ -233,11 +248,16 @@ impl VolumeState {
 
     /// Prepares the local side and makes the storage request, returning the
     /// local side for a GET to put its download in place.
-    async fn transfer(&self, instruction: Instruction, options: &VolumeOptions) -> Result<Local> {
+    async fn transfer(
+        &self,
+        instruction: Instruction,
+        options: &VolumeOptions,
+        input_bytes: Option<Bytes>,
+    ) -> Result<Local> {
         let local = prepare(
             instruction.operation.clone(),
             options.allowed_paths.clone(),
-            options.input_bytes.clone(),
+            input_bytes,
         )
         .await?;
         let client = self.storage.client().await?;
@@ -735,12 +755,18 @@ async fn prepare(
                         .open(&path)
                         .map_err(local_error)?;
                     let temp = match tempfile::tempfile_in(parent) {
-                        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::PermissionDenied
+                                    | std::io::ErrorKind::ReadOnlyFilesystem
+                            ) =>
+                        {
                             tempfile::tempfile()
                         }
                         temp => temp,
                     }
-                    .map_err(|e| local_error(temp_error(e)))?;
+                    .map_err(local_error)?;
                     Destination::Existing { file, temp }
                 }
                 #[cfg(unix)]
@@ -762,20 +788,19 @@ async fn prepare(
                     ))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    // Named after the destination, so one left by a killed process is recognisable.
-                    let mut prefix = std::ffi::OsString::from(".");
-                    prefix.push(path.file_name().unwrap_or_default());
-                    prefix.push(".");
-                    let mut builder = tempfile::Builder::new();
-                    builder.prefix(&prefix);
-                    // The mode a newly created file gets, rather than owner-only.
-                    #[cfg(unix)]
-                    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
-                    // A missing or unusable folder reports its own error, with the OS code.
-                    std::fs::metadata(parent).map_err(local_error)?;
-                    let (temp, path) = builder
-                        .tempfile_in(parent)
-                        .map_err(|e| local_error(temp_error(e)))?
+                    // Opened here rather than by `tempfile`, which hides the OS code of
+                    // a failure. A fixed prefix keeps the name within the OS limit.
+                    let (temp, path) = tempfile::Builder::new()
+                        .prefix(".volume-get-")
+                        .make_in(parent, |path| {
+                            let mut file = std::fs::OpenOptions::new();
+                            file.write(true).create_new(true);
+                            // The mode a newly created file gets, rather than owner-only.
+                            #[cfg(unix)]
+                            std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o666);
+                            file.open(path)
+                        })
+                        .map_err(local_error)?
                         .into_parts();
                     Destination::New {
                         temp,
@@ -1075,15 +1100,6 @@ fn storage_error(error: reqwest::Error, strategy: &RetryStrategy) -> Error {
     .with_retryable(retryable)
 }
 
-/// `tempfile` wraps its errors with the temporary file's name, hiding the OS
-/// code; such an error keeps only its kind, so it names the requested file.
-fn temp_error(error: std::io::Error) -> std::io::Error {
-    match error.raw_os_error() {
-        Some(_) => error,
-        None => error.kind().into(),
-    }
-}
-
 fn local_error(error: std::io::Error, path: &str) -> Error {
     match error.kind() {
         std::io::ErrorKind::NotFound => Error::not_found(),
@@ -1187,6 +1203,19 @@ mod tests {
             .await;
     }
 
+    /// Returns once `server` has received a request.
+    async fn requested(server: &MockServer) {
+        while server.received_requests().await.unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// True when the process can write where permissions say it cannot.
+    #[cfg(unix)]
+    fn privileged() -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
+
     #[tokio::test]
     async fn put_get_and_remove_move_exact_bytes() {
         let payload = b"\0\xffvolume bytes".to_vec();
@@ -1257,10 +1286,12 @@ mod tests {
         let without = storage.transfer_state(Some(VolumeOptions::default()));
         let error = without.complete(Ok(Some(put.clone()))).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
-        let options =
-            VolumeOptions::default().with_input_bytes(Bytes::from_static(b"caller bytes"));
+        let bytes = Bytes::from(b"caller bytes".to_vec());
+        let options = VolumeOptions::default().with_input_bytes(bytes.clone());
         let with = storage.transfer_state(Some(options));
         with.complete(Ok(Some(put))).await.unwrap();
+        // The finished transfer no longer holds the upload.
+        assert!(bytes.is_unique());
     }
 
     #[tokio::test]
@@ -1271,7 +1302,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let created = dir.path().join("created");
         std::fs::write(&created, b"").unwrap();
-        let new = dir.path().join("new");
+        // A name near the OS limit still leaves room for the temporary file's.
+        let new = dir.path().join("n".repeat(250));
         let get = instruction("GET", &server.uri(), &new);
         run(&storage(0, None), get, dir.path()).await.unwrap();
         assert_eq!(std::fs::read(&new).unwrap(), b"content");
@@ -1332,10 +1364,6 @@ mod tests {
             )
             .mount(&server)
             .await;
-        Mock::given(method("DELETE"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
         let dir = tempfile::tempdir().unwrap();
         let existing = dir.path().join("existing");
         std::fs::write(&existing, b"old").unwrap();
@@ -1357,7 +1385,16 @@ mod tests {
         }
         assert_eq!(std::fs::read(&existing).unwrap(), b"old");
         assert!(!missing.exists());
+    }
 
+    #[tokio::test]
+    async fn a_remove_answered_with_not_found_succeeds_only_when_allowed() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let storage = storage(0, None);
         for remove_not_found_is_success in [true, false] {
             let options = VolumeOptions::new(Vec::new(), remove_not_found_is_success);
             let result = storage
@@ -1619,9 +1656,7 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
         let get = instruction("GET", &server.uri(), &root.join("sub/file"));
         let swap = async {
-            while server.received_requests().await.unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
+            requested(&server).await;
             std::fs::rename(root.join("sub"), dir.path().join("moved")).unwrap();
             std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
         };
@@ -1663,7 +1698,7 @@ mod tests {
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn a_get_writes_into_pipes_and_character_devices() {
+    async fn a_get_writes_into_a_pipe_whose_reader_arrives_later() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_string("content"))
@@ -1672,30 +1707,58 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("fifo");
         mkfifo(&fifo);
-        let storage = storage(0, None);
-        // A reader that arrives after the download starts gets all of it.
-        let reader = {
+        // The reader opens the pipe only after the download has started.
+        let reader = async {
+            requested(&server).await;
             let fifo = fifo.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(300));
-                std::fs::read(fifo).unwrap()
-            })
+            tokio::task::spawn_blocking(move || std::fs::read(fifo).unwrap())
+                .await
+                .unwrap()
         };
-        run(
-            &storage,
-            instruction("GET", &server.uri(), &fifo),
-            dir.path(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(reader.join().unwrap(), b"content");
-        let get = instruction("GET", &server.uri(), Path::new("/dev/null"));
-        run(&storage, get, Path::new("/dev")).await.unwrap();
+        let get = instruction("GET", &server.uri(), &fifo);
+        let storage = storage(0, None);
+        let (result, content) = tokio::join!(run(&storage, get, dir.path()), reader);
+        result.unwrap();
+        assert_eq!(content, b"content");
     }
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn a_get_into_a_pipe_stops_at_the_idle_limit_without_retrying() {
+    async fn a_get_writes_into_a_character_device() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/",
+            ResponseTemplate::new(200).set_body_string("content"),
+        )
+        .await;
+        let get = instruction("GET", &server.uri(), Path::new("/dev/null"));
+        run(&storage(0, None), get, Path::new("/dev"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_get_into_a_pipe_without_a_reader_stops_at_the_idle_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("content"))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        mkfifo(&fifo);
+        let get = instruction("GET", &server.uri(), &fifo);
+        let storage = storage(0, Some(Duration::from_millis(300)));
+        let error = run(&storage, get, dir.path()).await.unwrap_err();
+        assert_eq!(error.local_error.unwrap().raw_os_error, Some(libc::ENXIO));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_stalled_pipe_reader_stops_the_transfer_without_a_retry() {
         use std::os::unix::fs::OpenOptionsExt;
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1705,15 +1768,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("fifo");
         mkfifo(&fifo);
-        let get = instruction("GET", &server.uri(), &fifo);
-        let storage = storage(2, Some(Duration::from_millis(300)));
-
-        // With no reader, it stops waiting for one.
-        let error = run(&storage, get.clone(), dir.path()).await.unwrap_err();
-        assert_eq!(error.local_error.unwrap().raw_os_error, Some(libc::ENXIO));
-
-        // A reader that stops reading stops the transfer, and a write that only
-        // partly reached the pipe is not retried.
         let stalled = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -1730,14 +1784,15 @@ mod tests {
                 )
             } >= 0
         );
-        let before = server.received_requests().await.unwrap().len();
+        let get = instruction("GET", &server.uri(), &fifo);
+        let storage = storage(2, Some(Duration::from_millis(300)));
         let error = run(&storage, get, dir.path()).await.unwrap_err();
         assert!(
             error.message.contains("made no progress"),
             "{}",
             error.message
         );
-        assert_eq!(server.received_requests().await.unwrap().len(), before + 1);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
         drop(stalled);
     }
 
@@ -1806,7 +1861,116 @@ mod tests {
             let error = run(&storage, put, dir.path()).await.unwrap_err();
             assert_eq!(error.error_code.as_deref(), Some("VOLUME_LOCAL_FILE_ERROR"));
         }
+        // A folder that refuses a new file reports the OS code and the requested path.
+        #[cfg(unix)]
+        if !privileged() {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o555)).unwrap();
+            let new = locked.join("new");
+            let get = instruction("GET", &url, &new);
+            let error = run(&storage, get, dir.path()).await.unwrap_err();
+            std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o755)).unwrap();
+            assert!(!error.message.contains(".volume-get-"), "{}", error.message);
+            let details = error.local_error.unwrap();
+            assert_eq!(details.raw_os_error, Some(libc::EACCES));
+            assert_eq!(details.path, new.to_str().unwrap());
+        }
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn an_existing_file_in_a_folder_that_refuses_files_is_still_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        if privileged() {
+            return;
+        }
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/",
+            ResponseTemplate::new(200).set_body_string("new"),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        std::fs::write(&existing, b"old content").unwrap();
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o555)).unwrap();
+        let get = instruction("GET", &server.uri(), &existing);
+        let result = run(&storage(0, None), get, dir.path()).await;
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o755)).unwrap();
+        result.unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_a_download_is_put_in_place_lets_it_finish() {
+        let body = vec![b'x'; 32 << 20];
+        let server = MockServer::start().await;
+        let get = ResponseTemplate::new(200).set_body_bytes(body.clone());
+        mount(&server, "GET", "/", get).await;
+        let dir = tempfile::tempdir().unwrap();
+        // An existing empty file changes length only once the download is put in place.
+        let destination = dir.path().join("destination");
+        std::fs::write(&destination, b"").unwrap();
+        let state = state(&storage(0, None), dir.path());
+        let watcher = {
+            let (state, destination) = (Arc::clone(&state), destination.clone());
+            std::thread::spawn(move || {
+                while std::fs::metadata(&destination).map_or(0, |m| m.len()) == 0 {}
+                state.cancel();
+            })
+        };
+        let get = instruction("GET", &server.uri(), &destination);
+        state.complete(Ok(Some(get))).await.unwrap();
+        watcher.join().unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap().len(), body.len());
+    }
+
+    #[tokio::test]
+    async fn the_retry_budget_runs_from_the_first_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer = tokio::spawn({
+            let accepted = Arc::clone(&accepted);
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+                        .await
+                        .unwrap();
+                    // Each attempt outlasts the whole budget before it is cut off.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        });
+        let retry = RetryConfig {
+            max_retries: 2,
+            min_wait: Duration::ZERO,
+            max_wait: Duration::ZERO,
+            overall_timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let storage = Arc::new(Storage::new(
+            HttpClientConfig::default(),
+            None,
+            retry,
+            None,
+            tokio::runtime::Handle::current(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let get = instruction("GET", &url, &dir.path().join("file"));
+        run(&storage, get, dir.path()).await.unwrap_err();
+        peer.abort();
+        // One retry: measured from the start, the budget would allow none.
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1827,11 +1991,7 @@ mod tests {
             std::fs::write(&destination, b"old").unwrap();
             let get = instruction("GET", &server.uri(), &destination);
             let state = state(&storage(0, None), dir.path());
-            let requested = async {
-                while server.received_requests().await.unwrap().is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            };
+            let requested = requested(&server);
             tokio::time::timeout(Duration::from_secs(10), async {
                 let transfer = state.complete(Ok(Some(get.clone())));
                 if abandon {

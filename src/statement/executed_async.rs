@@ -1342,6 +1342,8 @@ impl AsyncStatementCanceller {
 
 impl Drop for ExecutedAsyncStatement {
     fn drop(&mut self) {
+        // Its readers cannot report a transfer once it is gone, so stop it.
+        self.cancel_volume();
         if self.owning {
             self.owner_released.store(true, Ordering::Release);
             self.clear_pending_result();

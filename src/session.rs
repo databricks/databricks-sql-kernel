@@ -234,7 +234,6 @@ impl SessionInner {
     /// explicit close genuinely *initiates* the delete rather than
     /// deferring it to an idle-timeout.
     pub(crate) fn initiate_delete(&self) {
-        self.storage.cancel_all();
         if self
             .closed
             .compare_exchange(
