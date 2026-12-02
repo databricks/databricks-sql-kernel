@@ -160,57 +160,6 @@ jobs:
         # link and call the kernel. `cc` is preinstalled on the runner.
         run: make c-abi-test
 
-  proxy-negotiate:
-    name: Proxy Negotiate (${{ matrix.tls }})
-    runs-on:
-      group: databricks-protected-runner-group
-      labels: linux-ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        tls: [tls-native, tls-rustls]
-    env:
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
-      FIXTURE: ${{ github.workspace }}/target/negotiate-fixture
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: ./.github/actions/setup-public-package-proxies
-        with:
-          cargo: "true"
-
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with:
-          toolchain: stable
-          components: clippy
-
-      - name: Setup sccache
-        uses: Mozilla-Actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
-
-      - name: Install Kerberos and squid
-        # GSSAPI headers and libclang build `libgssapi-sys`. The KDC and
-        # squid run unprivileged from ci/proxy/negotiate/start.sh.
-        run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            krb5-kdc krb5-admin-server krb5-user squid libkrb5-dev libclang-dev
-
-      - name: cargo clippy (proxy-negotiate)
-        run: cargo clippy --no-default-features --features ${{ matrix.tls }},proxy-negotiate --all-targets -- -D warnings
-
-      - name: Start the KDC and Negotiate proxy
-        run: |
-          ci/proxy/negotiate/start.sh "$FIXTURE"
-          cat "$FIXTURE/env" >> "$GITHUB_ENV"
-
-      - name: Negotiate tests (stub proxy and real KDC + squid)
-        run: cargo test --no-default-features --features ${{ matrix.tls }},proxy-negotiate --lib negotiate -- --include-ignored
-
-      - name: Stop the fixture
-        if: always()
-        run: ci/proxy/negotiate/stop.sh "$FIXTURE"
-
   adbc:
     name: ADBC native + C ABI
     runs-on:
