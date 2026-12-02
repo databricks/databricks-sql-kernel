@@ -657,14 +657,15 @@ impl ResultStream {
         let Some(volume) = volume else {
             return Ok(());
         };
-        if !self.is_volume_operation {
-            return volume.unmarked();
-        }
-        let instruction = self
-            .peek_first_batch()
-            .await
-            .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
-        let result = volume.complete(instruction).await;
+        let result = if self.is_volume_operation {
+            let instruction = self
+                .peek_first_batch()
+                .await
+                .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
+            volume.complete(instruction).await
+        } else {
+            volume.unmarked()
+        };
         if let Err(error) = &result {
             self.finalize_telemetry(Some(error));
         }

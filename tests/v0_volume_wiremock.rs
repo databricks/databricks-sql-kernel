@@ -201,6 +201,7 @@ async fn only_a_marked_result_with_options_transfers() {
     // (SQL, marked by the server, options set, fails)
     for (sql, marked, with_options, fails) in [
         ("SELECT 1", false, true, false),
+        ("get_rows: BEGIN SELECT 1; END", false, true, false),
         ("GET", true, false, false),
         // The server leaves some Volume commands unmarked; one the caller wants
         // transferred fails instead of moving no file.

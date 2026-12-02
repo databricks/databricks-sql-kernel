@@ -61,8 +61,8 @@ const PIPE_READER_POLL: Duration = Duration::from_millis(50);
 /// compressed form of that content. A GET into a file replaces it only after
 /// the download succeeds; a failure while copying into an existing file can
 /// leave it partly written. An existing file whose folder refuses a temporary
-/// file is written directly, so there a failed download can leave it partly
-/// written. On Unix a GET also writes into an existing pipe or
+/// file is written directly, so there a failed or cancelled download can leave
+/// it truncated or partly written. On Unix a GET also writes into an existing pipe or
 /// character device as the download arrives: a pipe waits for a reader up to
 /// the idle limit, and a failure after the first bytes reach it is not retried.
 /// Cancelling the execution stops the transfer but cannot undo a PUT or REMOVE
@@ -130,7 +130,7 @@ pub(crate) fn is_volume_command(sql: &str) -> bool {
         rest = rest.trim_start();
     }
     let keyword = rest
-        .split(|c: char| !c.is_ascii_alphabetic())
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .next()
         .unwrap_or("");
     ["PUT", "GET", "REMOVE"]
@@ -436,11 +436,11 @@ impl VolumeState {
         let (sink, rewindable): (&mut (dyn AsyncWrite + Send + Unpin), bool) =
             match &download.destination {
                 Destination::Existing {
-                    temp: Some(temp), ..
+                    temp: Some(target), ..
                 }
-                | Destination::Existing { file: temp, .. }
-                | Destination::New { temp, .. } => {
-                    temp_file = tokio::fs::File::from_std(temp.try_clone().map_err(local_error)?);
+                | Destination::Existing { file: target, .. }
+                | Destination::New { temp: target, .. } => {
+                    temp_file = tokio::fs::File::from_std(target.try_clone().map_err(local_error)?);
                     temp_file.set_len(0).await.map_err(local_error)?;
                     temp_file.rewind().await.map_err(local_error)?;
                     (&mut temp_file, true)
@@ -1950,6 +1950,32 @@ mod tests {
             assert_eq!(details.path, new.to_str().unwrap());
         }
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn an_existing_file_in_a_folder_that_refuses_files_is_still_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        if privileged() {
+            return;
+        }
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            "/",
+            ResponseTemplate::new(200).set_body_string("new"),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        std::fs::write(&existing, b"old content").unwrap();
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o555)).unwrap();
+        let get = instruction("GET", &server.uri(), &existing);
+        let result = run(&storage(0, None), get, dir.path()).await;
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o755)).unwrap();
+        result.unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), b"new");
     }
 
     #[tokio::test]
