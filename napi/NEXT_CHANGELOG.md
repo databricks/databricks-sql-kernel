@@ -25,6 +25,8 @@ layout, or npm publishing. Pure-kernel changes go in the root
 
 ### Updated
 
+- Bundle the kernel's SOCKS proxy support.
+
 ### Fixed
 
 ---

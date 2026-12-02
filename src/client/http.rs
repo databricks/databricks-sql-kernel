@@ -24,8 +24,8 @@
 
 use crate::auth::AuthProvider;
 use crate::client::retry::{
-    calculate_backoff, is_certificate_verification_failure, RequestCategory, RequestType,
-    RetryConfig, RetryStrategy,
+    calculate_backoff, is_certificate_verification_failure, is_socks_authentication_failure,
+    RequestCategory, RequestType, RetryConfig, RetryStrategy,
 };
 use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
@@ -108,6 +108,36 @@ fn http_error(status: u16, body: &str, context: impl std::fmt::Display) -> Error
     err
 }
 
+/// Proxy URL schemes accepted in [`ProxyConfig::url`]. `socks4` and `socks5`
+/// resolve the target host locally; `socks4a` and `socks5h` let the proxy
+/// resolve it. Bare `socks://` is rejected because drivers disagree on its
+/// DNS mode.
+const PROXY_URL_SCHEMES: &[&str] = &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+
+/// `url` with any `userinfo@` replaced by `***@`, for logs and errors.
+///
+/// Everything up to the last `@` is treated as userinfo, so a credential
+/// containing an unencoded `/`, `?` or `#` is still hidden. A `scheme://`
+/// prefix is kept only when it is a syntactically valid scheme, so a `://`
+/// inside unencoded credentials can't expose the part before it.
+fn redact_proxy_url(url: &str) -> String {
+    let authority = url
+        .find("://")
+        .filter(|&i| is_uri_scheme(&url[..i]))
+        .map_or(0, |i| i + 3);
+    match url[authority..].rfind('@') {
+        Some(at) => format!("{}***{}", &url[..authority], &url[authority + at..]),
+        None => url.to_string(),
+    }
+}
+
+/// RFC 3986 scheme syntax: a letter, then letters, digits, `+`, `-` or `.`.
+fn is_uri_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// Configuration for HTTP proxy.
 ///
 /// When `url` is set, the driver uses the specified proxy for all requests,
@@ -115,7 +145,9 @@ fn http_error(status: u16, body: &str, context: impl std::fmt::Display) -> Error
 /// is `None`, reqwest's default behavior applies (reads env vars automatically).
 #[derive(Clone, Default)]
 pub struct ProxyConfig {
-    /// Proxy URL (e.g., "http://proxy.corp.example.com:8080").
+    /// Proxy URL (e.g., "http://proxy.corp.example.com:8080" or
+    /// "socks5h://proxy.corp.example.com:1080"). Accepted schemes are
+    /// `http`, `https`, `socks4`, `socks4a`, `socks5` and `socks5h`.
     /// When set, overrides HTTP_PROXY/HTTPS_PROXY environment variables.
     pub url: Option<String>,
     /// Username for proxy authentication.
@@ -132,7 +164,7 @@ pub struct ProxyConfig {
 impl std::fmt::Debug for ProxyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyConfig")
-            .field("url", &self.url)
+            .field("url", &self.url.as_deref().map(redact_proxy_url))
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("bypass_hosts", &self.bypass_hosts)
@@ -701,16 +733,23 @@ impl DatabricksHttpClient {
         // Apply proxy configuration
         if let Some(ref proxy_url) = config.proxy.url {
             // Validate proxy URL scheme
-            if !proxy_url.starts_with("http://") && !proxy_url.starts_with("https://") {
+            let scheme_ok = proxy_url
+                .split_once("://")
+                .is_some_and(|(scheme, _)| PROXY_URL_SCHEMES.contains(&scheme));
+            if !scheme_ok {
                 return Err(Error::invalid_argument().message(format!(
-                    "Proxy URL must use http:// or https:// scheme, got: '{}'",
-                    proxy_url
+                    "Proxy URL must use one of the {}:// schemes, got: '{}'",
+                    PROXY_URL_SCHEMES.join("://, "),
+                    redact_proxy_url(proxy_url)
                 )));
             }
 
             let mut proxy = Proxy::all(proxy_url).map_err(|e| {
-                Error::invalid_argument()
-                    .message(format!("Invalid proxy URL '{}': {}", proxy_url, e))
+                Error::invalid_argument().message(format!(
+                    "Invalid proxy URL '{}': {}",
+                    redact_proxy_url(proxy_url),
+                    e
+                ))
             })?;
 
             // Add basic auth if credentials provided.
@@ -723,6 +762,11 @@ impl DatabricksHttpClient {
                 proxy = proxy.basic_auth(username, password);
             } else if config.proxy.password.is_some() {
                 warn!("Proxy password provided without username; password will be ignored");
+            }
+            if proxy_url.starts_with("socks4")
+                && (config.proxy.username.is_some() || proxy_url.contains('@'))
+            {
+                warn!("SOCKS4 proxy credentials will be ignored: SOCKS4 has no password, and the user ID is not sent");
             }
 
             // Apply bypass_hosts list to the proxy.
@@ -740,7 +784,8 @@ impl DatabricksHttpClient {
 
             debug!(
                 "HTTP client configured with proxy: {} (bypass_hosts: {:?})",
-                proxy_url, config.proxy.bypass_hosts
+                redact_proxy_url(proxy_url),
+                config.proxy.bypass_hosts
             );
         } else {
             if config.proxy.username.is_some() {
@@ -1167,7 +1212,10 @@ impl DatabricksHttpClient {
                         error_message
                     );
                     return Err(Error::network_error()
-                        .with_retryable(!is_certificate_verification_failure(&e))
+                        .with_retryable(
+                            !is_certificate_verification_failure(&e)
+                                && !is_socks_authentication_failure(&e),
+                        )
                         .message(format!(
                             "HTTP request failed after {} attempts: {}",
                             attempts, error_message
@@ -1218,6 +1266,10 @@ mod revocation_support_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "http_socks_tests.rs"]
+mod socks_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1729,7 +1781,7 @@ mod tests {
         let result = DatabricksHttpClient::new(config, default_retry_configs());
         assert!(result.is_err());
         let err_msg = format!("{:?}", result.unwrap_err());
-        assert!(err_msg.contains("http:// or https://"));
+        assert!(err_msg.contains("http://, https://"));
     }
 
     #[test]
@@ -1751,13 +1803,77 @@ mod tests {
     }
 
     #[test]
-    fn test_http_client_rejects_invalid_proxy_scheme() {
-        let mut config = HttpClientConfig::default();
-        config.proxy.url = Some("socks5://proxy.example.com:1080".to_string());
-        let result = DatabricksHttpClient::new(config, default_retry_configs());
-        assert!(result.is_err());
-        let err_msg = format!("{:?}", result.unwrap_err());
-        assert!(err_msg.contains("http:// or https://"));
+    fn test_http_client_proxy_scheme_table() {
+        let cases = [
+            ("http://proxy.example.com:8080", true),
+            ("https://proxy.example.com:8443", true),
+            ("socks4://proxy.example.com:1080", true),
+            ("socks4a://proxy.example.com:1080", true),
+            ("socks5://proxy.example.com:1080", true),
+            ("socks5h://user:pass@proxy.example.com:1080", true),
+            ("socks://proxy.example.com:1080", false),
+            ("socks6://proxy.example.com:1080", false),
+            ("ftp://proxy.example.com:21", false),
+            ("SOCKS5://proxy.example.com:1080", false),
+        ];
+        for (url, accepted) in cases {
+            let mut config = HttpClientConfig::default();
+            config.proxy.url = Some(url.to_string());
+            match DatabricksHttpClient::new(config, default_retry_configs()) {
+                Ok(_) => assert!(accepted, "{url} must be rejected"),
+                Err(err) => {
+                    assert!(!accepted, "{url} must be accepted: {err}");
+                    assert_eq!(err.code, crate::kernel_error::ErrorCode::InvalidArgument);
+                    assert!(
+                        err.message.contains(
+                            "http://, https://, socks4://, socks4a://, socks5://, socks5h://"
+                        ),
+                        "{err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_proxy_url_errors_redact_userinfo() {
+        for url in [
+            "socks://alice:s3cret@proxy.example.com:1080",
+            "alice:s3cret@proxy.example.com:1080",
+            "socks5h://alice:s3cret@",
+            "socks5h://alice:pa/ss#s3cret@proxy.example.com:1080",
+            "alice:s3cret://x@proxy.example.com:1080",
+        ] {
+            let mut config = HttpClientConfig::default();
+            config.proxy.url = Some(url.to_string());
+            let err = DatabricksHttpClient::new(config, default_retry_configs()).unwrap_err();
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains("s3cret"), "{text}");
+            assert!(!text.contains("alice"), "{text}");
+            assert!(text.contains("***@"), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_redact_proxy_url() {
+        let cases = [
+            (
+                "socks5h://user:secret@proxy:1080",
+                "socks5h://***@proxy:1080",
+            ),
+            ("http://user@proxy:8080/", "http://***@proxy:8080/"),
+            ("http://proxy:8080", "http://proxy:8080"),
+            ("user:secret@proxy:1080", "***@proxy:1080"),
+            ("socks5://a:b@c@proxy:1080", "socks5://***@proxy:1080"),
+            // A `://` inside credentials without a scheme is not a scheme boundary.
+            ("user:pa://ss@proxy:1080", "***@proxy:1080"),
+            ("us er://x@proxy:1080", "***@proxy:1080"),
+            ("1x://x@proxy:1080", "***@proxy:1080"),
+            ("svn+ssh://u@proxy:1080", "svn+ssh://***@proxy:1080"),
+        ];
+        for (url, expected) in cases {
+            assert_eq!(redact_proxy_url(url), expected, "{url}");
+        }
     }
 
     #[test]
@@ -2056,7 +2172,7 @@ lGrv15pBcePj
     #[test]
     fn test_proxy_config_debug_redacts_password() {
         let config = ProxyConfig {
-            url: Some("http://proxy:8080".to_string()),
+            url: Some("socks5h://urluser:urlsecret@proxy:1080".to_string()),
             username: Some("user".to_string()),
             password: Some("secret123".to_string()),
             bypass_hosts: None,
@@ -2064,6 +2180,9 @@ lGrv15pBcePj
         let debug_output = format!("{:?}", config);
         assert!(debug_output.contains("[REDACTED]"));
         assert!(!debug_output.contains("secret123"));
+        assert!(debug_output.contains("socks5h://***@proxy:1080"));
+        assert!(!debug_output.contains("urlsecret"));
+        assert!(!debug_output.contains("urluser"));
     }
 
     // --- Retry integration tests (with wiremock) ---

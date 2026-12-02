@@ -26,7 +26,7 @@
 
 use crate::kernel_error::Result;
 use crate::reader::ResultReader;
-use crate::telemetry::ExecutionResultFormat;
+use crate::telemetry::{ExecutionResultFormat, StatementTelemetry};
 use crate::types::cloudfetch::CloudFetchLink;
 use crate::types::sea::{ExecuteParams, ResultManifest, StatementParameterSet, StatementStatus};
 use async_trait::async_trait;
@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 pub(crate) struct ExecutionParams {
     pub scalar: ExecuteParams,
     pub parameter_sets: Vec<StatementParameterSet>,
+    /// Records the status polls `execute_statement` issues before it returns.
+    pub status_poll_telemetry: Option<StatementTelemetry>,
 }
 
 // ─── Transport-shared config ────────────────────────────────────────

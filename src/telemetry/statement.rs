@@ -24,6 +24,12 @@ pub(crate) struct StatementTelemetry {
     observer: Arc<dyn StatementOperationObserver>,
 }
 
+impl std::fmt::Debug for StatementTelemetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatementTelemetry").finish_non_exhaustive()
+    }
+}
+
 impl StatementTelemetry {
     pub(crate) fn noop() -> Self {
         Self {
