@@ -91,12 +91,12 @@ use crate::metadata::thrift_shape::{
     GET_PROCEDURES_SCHEMA, GET_PROCEDURE_COLUMNS_SCHEMA, GET_SCHEMAS_SCHEMA, GET_TABLES_SCHEMA,
 };
 use crate::reader::{EmptyReader, InMemoryReader};
-use crate::result_stream::{ResultBatch, ResultStream};
+use crate::result_stream::{ResultBatch, ResultStream, StatementCloseGuard};
 use crate::session::SessionInner;
 use crate::statement::Statement;
 use crate::telemetry::{ExecutionResultFormat, OperationType, StatementTelemetry, StatementType};
 use crate::types::sea::StatementState;
-use arrow_array::{Array, ArrayRef};
+use arrow_array::{Array, ArrayRef, RecordBatch, StringArray};
 use arrow_schema::SchemaRef;
 use std::sync::Arc;
 use tracing::{debug, Instrument};
@@ -538,7 +538,7 @@ impl Metadata {
     async fn current_catalog(&self) -> Result<String> {
         let mut statement = Statement::new(Arc::clone(&self.session));
         statement.spec().sql("SELECT CURRENT_CATALOG()");
-        let mut executed = statement.execute().await?;
+        let mut executed = statement.execute_namespace_lookup().await?;
 
         let catalog = match executed.next_batch().await {
             Ok(Some(ResultBatch::Arrow(batch))) => {
@@ -575,12 +575,19 @@ impl Metadata {
         catalog
     }
 
+    pub(crate) async fn current_catalog_stream(&self) -> Result<ResultStream> {
+        let catalogs = StringArray::from(vec![self.current_catalog().await?]);
+        let schema = GET_CATALOGS_SCHEMA.clone();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(catalogs)])?;
+        ResultStream::from_reader(Box::new(InMemoryReader::new(schema, vec![batch]))).await
+    }
+
     async fn current_catalog_and_schema(&self) -> Result<(String, String)> {
         let mut statement = Statement::new(Arc::clone(&self.session));
         statement
             .spec()
             .sql("SELECT CURRENT_CATALOG(), CURRENT_SCHEMA()");
-        let mut executed = statement.execute().await?;
+        let mut executed = statement.execute_namespace_lookup().await?;
 
         let namespace = match executed.next_batch().await {
             Ok(Some(ResultBatch::Arrow(batch))) => (|| {
@@ -1025,18 +1032,7 @@ impl Metadata {
             Err(e) if thrift_shape::is_object_not_found(&e) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        // Read + reshape into `out`. Capture the result rather than `?`-ing
-        // out early: the fan-out opens one statement per catalog and
-        // `ExecuteResult` has no Drop-based close, so a mid-stream read
-        // error must still close this statement or it leaks server-side
-        // (unlike the streaming paths, which close via a StatementCloseGuard).
-        //
-        // `close_id` returns an empty id when the server already reported
-        // `status.state == Closed` (statement reaped server-side); skip the
-        // redundant CloseStatement DELETE in that case, mirroring the
-        // streaming metadata paths and the regular-query path in
-        // `statement/mutable.rs`.
-        let stmt_id = close_id(&raw);
+        let close_guard = StatementCloseGuard::new(Arc::clone(&self.session), close_id(&raw));
         let native = is_native_metadata_result(&raw);
         let mut reader = raw.reader;
         let read: Result<Vec<arrow_array::RecordBatch>> = async {
@@ -1061,14 +1057,8 @@ impl Metadata {
             Ok(out)
         }
         .await;
-        // Best-effort close on every exit (success or error), unless the
-        // statement was already closed server-side.
-        if !stmt_id.is_empty() {
-            self.session
-                .transport()
-                .close_statement(&stmt_id)
-                .await
-                .ok();
+        if let Some(guard) = close_guard {
+            guard.close().await;
         }
         read
     }

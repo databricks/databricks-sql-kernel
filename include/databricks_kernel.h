@@ -61,15 +61,14 @@
  *   If close fails, the kernel still schedules best-effort cleanup when the
  *   consumed session handle is dropped, but the status code reports the
  *   awaited close failure to the caller.
- * - **Close the session LAST.** Because close initiates the server-side
- *   delete, any handle still open against that session — a statement /
- *   executed handle, or a metadata result stream (which holds its own
- *   session reference and remains drivable) — must be drained and closed
- *   BEFORE `kernel_session_close`. Driving such a handle afterwards issues
- *   RPCs against a session whose delete has already been initiated and
- *   will surface server errors. Order teardown: result streams → executed
- *   handles → statements → session. (Statement cancellers are not in this
- *   chain — freeing one drives no RPC; see the next bullet.)
+ * - **Close the session LAST.** `kernel_session_close` initiates server-side
+ *   deletion even if handles retain client-side session state. For statements,
+ *   drain and close result streams, then close executed handles, then
+ *   statements. Close metadata operations and metadata result streams,
+ *   whether returned directly or transferred from an operation, before
+ *   closing the session. RPCs issued after session close will surface
+ *   server errors. (Freeing a statement canceller drives no RPC. See the
+ *   next bullet.)
  * - **Free statement cancellers too.** A `kernel_statement_canceller_t`
  *   holds its own session reference, so a leaked canceller pins the
  *   client-side session (and its connection pool) past
@@ -207,6 +206,7 @@ typedef struct kernel_executed_async_statement_t kernel_executed_async_statement
 typedef struct kernel_executed_async_statement_canceller_t
     kernel_executed_async_statement_canceller_t;
 typedef struct kernel_result_stream_t kernel_result_stream_t;
+typedef struct kernel_metadata_operation_t kernel_metadata_operation_t;
 /* Detached canceller for a sync-executing statement, returned by
  * kernel_statement_canceller_new. The returned handle is safe to use from
  * another thread concurrently with the blocking kernel_statement_execute on the
@@ -1076,8 +1076,8 @@ KernelStatusCode kernel_result_stream_canceller_free(
  *
  * NULL string args mean "unfiltered" for the list_* calls (catalogs /
  * schemas / tables / columns). The key/constraint calls differ:
- * `kernel_metadata_primary_keys` requires a non-NULL catalog, schema, AND
- * table (Databricks SHOW KEYS must target a fully-qualified table), while
+ * `kernel_metadata_primary_keys` requires a non-NULL table and resolves
+ * missing catalog or schema from the session, while
  * `kernel_metadata_foreign_keys` keys off the foreign (referencing) table
  * — a NULL foreign_table returns an empty result (0 rows, no wire call),
  * not an error. Passing NULL for a required identifier returns
@@ -1097,9 +1097,8 @@ KernelStatusCode kernel_metadata_list_columns(kernel_session_t* session, const c
                                               const char* schema_pattern, const char* table_pattern,
                                               const char* column_pattern,
                                               kernel_result_stream_t** out);
-/* `catalog`, `schema`, and `table` are all REQUIRED (non-NULL): the
- * underlying SHOW KEYS targets a fully-qualified table. NULL for any of
- * them returns `KernelStatusCode_InvalidArgument`. */
+/* `table` is required. A NULL `catalog` or `schema` uses the corresponding
+ * current session value. */
 KernelStatusCode kernel_metadata_primary_keys(kernel_session_t* session, const char* catalog,
                                               const char* schema, const char* table,
                                               kernel_result_stream_t** out);
@@ -1148,6 +1147,69 @@ KernelStatusCode kernel_metadata_procedure_columns(kernel_session_t* session, co
                                                    const char* procedure_pattern,
                                                    const char* column_pattern,
                                                    kernel_result_stream_t** out);
+
+/* Submit pollable versions of the metadata calls above. Inputs are copied
+ * during submit, and the operation owns the client-side session state it needs.
+ * The session handle must be valid throughout submit. Before
+ * `kernel_session_close`, close every successfully submitted operation
+ * (including after failure or cancellation) and any transferred stream.
+ * Cancel and close do not wait for the task to stop or for background statement
+ * cleanup. Cleanup is best effort and may race a subsequent session close.
+ * Argument validation failures may be reported through the operation's status. */
+/* Succeeded means the current catalog value has been read and the lookup
+ * statement's close attempt has finished. The result is an in-memory single
+ * TABLE_CAT row using the catalog-list schema. An empty string is valid.
+ * Missing, NULL, or non-string values report DataLoss. Taking or reading the
+ * result issues no network requests. The usual operation lifecycle applies. */
+KernelStatusCode kernel_metadata_submit_current_catalog(kernel_session_t* session,
+                                                        kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_list_catalogs(kernel_session_t* session,
+                                                      kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_list_schemas(kernel_session_t* session, const char* catalog,
+                                                     const char* schema_pattern,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_list_tables(kernel_session_t* session, const char* catalog,
+                                                    const char* schema_pattern, const char* table_pattern,
+                                                    const char* table_types_csv,
+                                                    kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_list_columns(kernel_session_t* session, const char* catalog,
+                                                     const char* schema_pattern, const char* table_pattern,
+                                                     const char* column_pattern,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_primary_keys(kernel_session_t* session, const char* catalog,
+                                                     const char* schema, const char* table,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_foreign_keys(kernel_session_t* session, const char* parent_catalog,
+                                                     const char* parent_schema, const char* parent_table,
+                                                     const char* foreign_catalog, const char* foreign_schema,
+                                                     const char* foreign_table,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_procedures(kernel_session_t* session, const char* catalog,
+                                                   const char* schema_pattern, const char* procedure_pattern,
+                                                   kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_procedure_columns(kernel_session_t* session, const char* catalog,
+                                                          const char* schema_pattern, const char* procedure_pattern,
+                                                          const char* column_pattern,
+                                                          kernel_metadata_operation_t** out);
+
+/* Poll without waiting. Pending and Succeeded return Success. Failed and
+ * Cancelled return the corresponding error code and set the caller's last
+ * error. Cancelled uses SQLSTATE HY008. */
+KernelStatusCode kernel_metadata_operation_status(kernel_metadata_operation_t* op,
+                                                  KernelStatementStatusKind* out);
+/* Poll status for readiness. Succeeded transfers the lazy result stream once;
+ * the caller owns it and may use it after closing the operation. Pending or an
+ * already-taken stream returns InvalidArgument. Failed and Cancelled return
+ * the same code and last error as status (HY008 for Cancelled). A writable
+ * out is set to NULL before checking the operation and stays NULL on error. */
+KernelStatusCode kernel_metadata_operation_get_result_stream(kernel_metadata_operation_t* op,
+                                                             kernel_result_stream_t** out);
+/* Cancel a pending operation. Safe to call concurrently with status polling.
+ * Repeated calls or calls after completion have no effect. */
+KernelStatusCode kernel_metadata_operation_cancel(kernel_metadata_operation_t* op);
+/* Consume the handle and abort any pending task. The caller must ensure no
+ * other thread is using the operation during close. */
+KernelStatusCode kernel_metadata_operation_close(kernel_metadata_operation_t* op);
 
 #ifdef __cplusplus
 }  /* extern "C" */

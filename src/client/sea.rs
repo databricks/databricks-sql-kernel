@@ -94,9 +94,41 @@ impl MetadataOperation {
     }
 }
 
-struct ExecutionRequest {
+struct ExecutionRequest<'a> {
     request_type: RequestType,
     metadata_operation: Option<MetadataOperation>,
+    status_request_in_flight: &'a AtomicBool,
+}
+
+/// Owns metadata cleanup while execution or reader creation can be dropped.
+struct MetadataAbortGuard<'a> {
+    transport: &'a SeaRestTransport,
+    statement: Option<(String, StatementState)>,
+}
+
+impl Drop for MetadataAbortGuard<'_> {
+    fn drop(&mut self) {
+        let Some((statement_id, state)) = self.statement.take() else {
+            return;
+        };
+        if state == StatementState::Closed {
+            return;
+        }
+        let (Some(runtime), Ok(transport)) = (
+            self.transport.runtime_handle.get(),
+            self.transport
+                .reader_factory()
+                .and_then(ResultReaderFactory::transport),
+        ) else {
+            return;
+        };
+        runtime.spawn(async move {
+            if matches!(state, StatementState::Pending | StatementState::Running) {
+                let _ = transport.cancel_statement(&statement_id).await;
+            }
+            let _ = transport.close_statement(&statement_id).await;
+        });
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -816,9 +848,9 @@ impl SeaRestTransport {
         session_id: &str,
         sql: &str,
         params: &ExecutionParams,
-        request: ExecutionRequest,
+        request: ExecutionRequest<'_>,
         timeout: ExecutionTimeout,
-        status_request_in_flight: &AtomicBool,
+        mut metadata_abort: Option<&mut MetadataAbortGuard<'_>>,
     ) -> std::result::Result<TerminalExecution, TerminalExecutionFailure> {
         let response = self
             .call_execute_api(
@@ -836,6 +868,10 @@ impl SeaRestTransport {
             })?;
         let statement_id = response.statement_id.clone();
 
+        if let Some(guard) = metadata_abort.as_mut().filter(|_| !statement_id.is_empty()) {
+            guard.statement = Some((statement_id.clone(), response.status.state));
+        }
+
         // Publish the server statement id to the caller's canceller slot before
         // polling so a concurrent canceller can target a running sync query.
         if let Some(observer) = params.scalar.inflight_id_observer.as_ref() {
@@ -845,13 +881,16 @@ impl SeaRestTransport {
         }
 
         let (response, response_from_poll) = self
-            .wait_for_terminal(response, timeout, status_request_in_flight)
+            .wait_for_terminal(response, timeout, request.status_request_in_flight)
             .await
             .map_err(|error| TerminalExecutionFailure {
                 statement_id: Some(statement_id.clone()),
                 error,
             })?;
 
+        if let Some((_, state)) = metadata_abort.and_then(|guard| guard.statement.as_mut()) {
+            *state = response.status.state;
+        }
         let outcome = match Self::terminal_outcome(response) {
             StatementOutcome::Done(response) => TerminalExecutionOutcome::Succeeded(response),
             StatementOutcome::Err(error) => TerminalExecutionOutcome::Failed(error),
@@ -930,9 +969,7 @@ impl SeaRestTransport {
         //
         //   - wait_for_terminal times out (`Error::timeout`) while
         //     the server still considers the statement live in
-        //     PENDING / RUNNING. (Terminal FAILED / CANCELED is the
-        //     server's own cleanup signal — no CloseStatement
-        //     needed.)
+        //     PENDING / RUNNING.
         //   - create_reader fails. The most likely sub-failure today
         //     is `ResultPostProcessor::new ->
         //     StreamingCloudFetchProvider::get_schema` eagerly
@@ -940,51 +977,61 @@ impl SeaRestTransport {
         //     non-retriable 4xx / 5xx on that GET propagates up.
         //
         let status_request_in_flight = AtomicBool::new(false);
-        let execution = self.execute_to_terminal(
-            session_id,
-            sql,
-            params,
-            ExecutionRequest {
-                request_type,
-                metadata_operation,
-            },
-            timeout,
-            &status_request_in_flight,
-        );
-        tokio::pin!(execution);
-        let execution_result = match timeout {
-            ExecutionTimeout::Deadline(deadline) => {
-                let deadline = tokio::time::Instant::from_std(deadline);
-                match tokio::time::timeout_at(deadline, &mut execution).await {
-                    Ok(result) => result,
-                    Err(_) if status_request_in_flight.load(Ordering::Acquire) => {
-                        let grace_deadline = deadline
-                            .checked_add(
-                                crate::statement::timeout::CLIENT_QUERY_TIMEOUT_STATUS_GRACE,
-                            )
-                            .unwrap_or(deadline);
-                        match tokio::time::timeout_at(grace_deadline, &mut execution).await {
-                            // Terminal server errors are mapped into a successful
-                            // TerminalExecution, so only that shape may beat the
-                            // client timeout during grace.
-                            Ok(Ok(terminal)) => Ok(terminal),
-                            Ok(Err(_)) | Err(_) => {
-                                let query_id = timeout_query_id(params);
-                                return Err(crate::statement::timeout::client_query_timeout_error(
-                                    query_id.as_deref(),
-                                ));
+        let mut metadata_abort =
+            (request_type == RequestType::ExecuteMetadataQuery).then(|| MetadataAbortGuard {
+                transport: self,
+                statement: None,
+            });
+        let execution_result = {
+            let execution = self.execute_to_terminal(
+                session_id,
+                sql,
+                params,
+                ExecutionRequest {
+                    request_type,
+                    metadata_operation,
+                    status_request_in_flight: &status_request_in_flight,
+                },
+                timeout,
+                metadata_abort.as_mut(),
+            );
+            tokio::pin!(execution);
+            match timeout {
+                ExecutionTimeout::Deadline(deadline) => {
+                    let deadline = tokio::time::Instant::from_std(deadline);
+                    match tokio::time::timeout_at(deadline, &mut execution).await {
+                        Ok(result) => result,
+                        Err(_) if status_request_in_flight.load(Ordering::Acquire) => {
+                            let grace_deadline = deadline
+                                .checked_add(
+                                    crate::statement::timeout::CLIENT_QUERY_TIMEOUT_STATUS_GRACE,
+                                )
+                                .unwrap_or(deadline);
+                            match tokio::time::timeout_at(grace_deadline, &mut execution).await {
+                                // Terminal server errors are mapped into a successful
+                                // TerminalExecution, so only that shape may beat the
+                                // client timeout during grace.
+                                Ok(Ok(terminal)) => Ok(terminal),
+                                Ok(Err(_)) | Err(_) => {
+                                    let query_id = timeout_query_id(params);
+                                    return Err(
+                                        crate::statement::timeout::client_query_timeout_error(
+                                            query_id.as_deref(),
+                                        ),
+                                    );
+                                }
                             }
                         }
-                    }
-                    Err(_) => {
-                        let query_id = timeout_query_id(params);
-                        return Err(crate::statement::timeout::client_query_timeout_error(
-                            query_id.as_deref(),
-                        ));
+                        Err(_) => {
+                            let query_id = timeout_query_id(params);
+                            return Err(crate::statement::timeout::client_query_timeout_error(
+                                query_id.as_deref(),
+                            ));
+                        }
                     }
                 }
+                ExecutionTimeout::Default | ExecutionTimeout::Unlimited => execution.await,
             }
-            ExecutionTimeout::Default | ExecutionTimeout::Unlimited => execution.await,
         };
         let terminal = match execution_result {
             Ok(terminal) => terminal,
@@ -1000,8 +1047,12 @@ impl SeaRestTransport {
                     return Err(error);
                 }
                 if let Some(statement_id) = statement_id {
-                    self.close_orphaned_statement(&statement_id, "wait_for_terminal")
-                        .await;
+                    self.close_orphaned_statement(
+                        &statement_id,
+                        "wait_for_terminal",
+                        metadata_abort.as_mut(),
+                    )
+                    .await;
                 }
                 return Err(error);
             }
@@ -1015,8 +1066,12 @@ impl SeaRestTransport {
         let mut response = match outcome {
             TerminalExecutionOutcome::Succeeded(response) => response,
             TerminalExecutionOutcome::Failed(error) => {
-                self.close_orphaned_statement(&statement_id, "terminal_outcome")
-                    .await;
+                self.close_orphaned_statement(
+                    &statement_id,
+                    "terminal_outcome",
+                    metadata_abort.as_mut(),
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -1031,10 +1086,21 @@ impl SeaRestTransport {
 
         let reader_factory = self.reader_factory()?;
         match self.materialise_response(reader_factory, response).await {
-            Ok(result) => Ok(result),
+            Ok(result) => {
+                // Metadata callers adopt the close in this same poll, before
+                // awaiting schema or batches.
+                if let Some(guard) = &mut metadata_abort {
+                    guard.statement = None;
+                }
+                Ok(result)
+            }
             Err(error) => {
-                self.close_orphaned_statement(&statement_id, "create_reader")
-                    .await;
+                self.close_orphaned_statement(
+                    &statement_id,
+                    "create_reader",
+                    metadata_abort.as_mut(),
+                )
+                .await;
                 Err(error)
             }
         }
@@ -1043,12 +1109,12 @@ impl SeaRestTransport {
     /// Best-effort close for a server-side statement we opened but
     /// can't hand off to an `ExecutedStatement` because of a failure
     /// in `wait_for_terminal`, terminal outcome handling, or `create_reader`.
-    /// The trait method
-    /// `close_statement` already swallows its own errors (line 797);
-    /// the wrapper here is just a logging seam so a future failure
-    /// to clean up shows up in traces with the failing-phase
-    /// attribution (`wait_for_terminal` vs `terminal_outcome` vs `create_reader`).
-    async fn close_orphaned_statement(&self, statement_id: &str, phase: &str) {
+    async fn close_orphaned_statement(
+        &self,
+        statement_id: &str,
+        phase: &str,
+        metadata_abort: Option<&mut MetadataAbortGuard<'_>>,
+    ) {
         // A synchronously-rejected request (e.g. a `BAD_REQUEST`
         // parameter-binding failure) returns FAILED with no
         // `statement_id` — nothing was opened server-side, so there is
@@ -1063,11 +1129,6 @@ impl SeaRestTransport {
             "execute_and_read: closing orphaned statement after failure"
         );
         if let Err(e) = <Self as Transport>::close_statement(self, statement_id).await {
-            // `close_statement` is documented as best-effort and
-            // returns Ok even on inner failure (see body), but the
-            // signature is fallible so future implementations can
-            // surface real errors. Demote to warn — the caller is
-            // already returning the originating error.
             warn!(
                 statement_id = %statement_id,
                 phase = %phase,
@@ -1075,6 +1136,11 @@ impl SeaRestTransport {
                 "execute_and_read: orphan-close failed; statement may linger \
                  until SQL Gateway CommandInactivityTimeout"
             );
+        }
+        // The foreground close finished its HTTP attempts. If its future is
+        // dropped during the await, the guard still owns the fallback close.
+        if let Some(guard) = metadata_abort {
+            guard.statement = None;
         }
     }
 }
@@ -1372,8 +1438,12 @@ impl Transport for SeaRestTransport {
                 {
                     Ok(reader) => reader,
                     Err(e) => {
-                        self.close_orphaned_statement(&statement_id, "create_reader (direct)")
-                            .await;
+                        self.close_orphaned_statement(
+                            &statement_id,
+                            "create_reader (direct)",
+                            None,
+                        )
+                        .await;
                         return Err(e);
                     }
                 };
@@ -1393,7 +1463,7 @@ impl Transport for SeaRestTransport {
             StatementOutcome::NotReady(r) => Ok(DirectOutcome::Running(r)),
             // Inline terminal failure/cancel → surface it (close the orphan).
             StatementOutcome::Err(e) => {
-                self.close_orphaned_statement(&statement_id, "execute_statement_direct")
+                self.close_orphaned_statement(&statement_id, "execute_statement_direct", None)
                     .await;
                 Err(e)
             }
@@ -2109,9 +2179,10 @@ mod tests {
                 ExecutionRequest {
                     request_type: RequestType::ExecuteStatement,
                     metadata_operation: None,
+                    status_request_in_flight: &AtomicBool::new(false),
                 },
                 ExecutionTimeout::Unlimited,
-                &AtomicBool::new(false),
+                None,
             )
             .await
             .expect("terminal server failure is a mapped execution outcome");
@@ -2148,8 +2219,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/api/2.0/sql/statements/stmt-default-timeout"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-            .expect(0)
+            .respond_with(ResponseTemplate::new(200).set_body_json(running))
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -2167,22 +2237,29 @@ mod tests {
                 ..TransportConfig::default()
             },
         );
-        let error = match transport
-            .execute_and_read(
+        let error = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.execute_and_read(
                 "sess-test",
                 "SELECT 1",
                 &ExecutionParams::default(),
                 RequestType::ExecuteStatement,
                 None,
                 ExecutionTimeout::Default,
-            )
-            .await
+            ),
+        )
+        .await
+        .expect("default execution exceeded the test timeout")
         {
             Ok(_) => panic!("default execution must retain the transport poll timeout"),
             Err(error) => error,
         };
 
-        assert_eq!(error.code, crate::kernel_error::ErrorCode::Timeout);
+        assert_eq!(
+            error.code,
+            crate::kernel_error::ErrorCode::Timeout,
+            "{error:?}"
+        );
         assert_eq!(error.message, "Statement execution timed out");
         assert!(error.retryable);
         assert_eq!(error.sql_state, None);
@@ -2251,14 +2328,13 @@ mod tests {
         });
         Mock::given(method("POST"))
             .and(path("/api/2.0/sql/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(running))
+            .respond_with(ResponseTemplate::new(200).set_body_json(running.clone()))
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/2.0/sql/statements/stmt-metadata-timeout"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-            .expect(0)
+            .respond_with(ResponseTemplate::new(200).set_body_json(running))
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -2276,22 +2352,29 @@ mod tests {
                 ..TransportConfig::default()
             },
         );
-        let error = match transport
-            .execute_and_read(
+        let error = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.execute_and_read(
                 "sess-test",
                 "SHOW CATALOGS",
                 &ExecutionParams::default(),
                 RequestType::ExecuteMetadataQuery,
                 Some(MetadataOperation::Catalogs),
                 ExecutionTimeout::Default,
-            )
-            .await
+            ),
+        )
+        .await
+        .expect("metadata execution exceeded the test timeout")
         {
             Ok(_) => panic!("metadata execution must retain its poll timeout"),
             Err(error) => error,
         };
 
-        assert_eq!(error.code, crate::kernel_error::ErrorCode::Timeout);
+        assert_eq!(
+            error.code,
+            crate::kernel_error::ErrorCode::Timeout,
+            "{error:?}"
+        );
         assert_eq!(error.message, "Statement execution timed out");
         server.verify().await;
     }

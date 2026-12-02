@@ -45,6 +45,698 @@ use std::sync::Arc;
 use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+mod c_abi_operation {
+    use super::*;
+    use arrow_array::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+    use arrow_array::StructArray;
+    use databricks_sql_kernel::c_abi::error::{kernel_get_last_error, KernelError};
+    use databricks_sql_kernel::c_abi::metadata::{
+        kernel_metadata_operation_cancel, kernel_metadata_operation_close,
+        kernel_metadata_operation_get_result_stream, kernel_metadata_operation_status,
+        kernel_metadata_operation_t, kernel_metadata_submit_current_catalog,
+        kernel_metadata_submit_foreign_keys, kernel_metadata_submit_list_catalogs,
+        kernel_metadata_submit_list_schemas, kernel_metadata_submit_list_tables,
+        kernel_metadata_submit_primary_keys,
+    };
+    use databricks_sql_kernel::c_abi::result::{
+        kernel_result_stream_close, kernel_result_stream_next_batch, kernel_result_stream_t,
+    };
+    use databricks_sql_kernel::c_abi::session::{
+        kernel_session_close, kernel_session_config_new, kernel_session_config_set_auth_pat,
+        kernel_session_config_set_http_path, kernel_session_open, kernel_session_t,
+    };
+    use databricks_sql_kernel::c_abi::statement::KernelStatementStatusKind as Status;
+    use databricks_sql_kernel::c_abi::KernelStatusCode as Code;
+    use std::ffi::{CStr, CString};
+    use std::ptr;
+    use std::time::{Duration, Instant};
+
+    const STATEMENT: &str = "/api/2.0/sql/statements/stmt-test";
+    const CANCEL: &str = "/api/2.0/sql/statements/stmt-test/cancel";
+
+    fn server(sql: &str, response: ResponseTemplate) -> (tokio::runtime::Runtime, MockServer) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            mount_create_session(&server).await;
+            mount_delete_session(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .and(body_string_contains(sql))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            server
+        });
+        (rt, server)
+    }
+
+    fn open(server: &MockServer) -> *mut kernel_session_t {
+        let host = CString::new(server.uri()).unwrap();
+        unsafe {
+            let mut config = ptr::null_mut();
+            assert_eq!(kernel_session_config_new(&mut config), Code::Success);
+            assert_eq!(
+                kernel_session_config_set_http_path(
+                    config,
+                    host.as_ptr(),
+                    c"/sql/1.0/warehouses/test_wh".as_ptr(),
+                ),
+                Code::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_auth_pat(config, c"dapi_test_token".as_ptr()),
+                Code::Success
+            );
+            let mut session = ptr::null_mut();
+            assert_eq!(kernel_session_open(config, &mut session), Code::Success);
+            session
+        }
+    }
+
+    unsafe fn poll(op: *mut kernel_metadata_operation_t) -> (Status, Code) {
+        let mut status = Status::Pending;
+        let code = kernel_metadata_operation_status(op, &mut status);
+        (status, code)
+    }
+
+    unsafe fn await_terminal(op: *mut kernel_metadata_operation_t) -> (Status, Code) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            let result = poll(op);
+            if result != (Status::Pending, Code::Success) {
+                return result;
+            }
+            assert!(Instant::now() < limit, "metadata operation never completed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    unsafe fn next_batch(stream: *mut kernel_result_stream_t) -> RecordBatch {
+        let mut array = FFI_ArrowArray::empty();
+        let mut schema = FFI_ArrowSchema::empty();
+        assert_eq!(
+            kernel_result_stream_next_batch(stream, &mut array, &mut schema),
+            Code::Success
+        );
+        RecordBatch::from(StructArray::from(from_ffi(array, &schema).unwrap()))
+    }
+
+    unsafe fn last_error() -> (i32, Option<String>, String) {
+        let mut error = std::mem::MaybeUninit::<KernelError>::uninit();
+        assert!(kernel_get_last_error(error.as_mut_ptr()));
+        let error = error.assume_init();
+        assert!(!error.message.is_null());
+        (
+            error.code,
+            (!error.sql_state.is_null())
+                .then(|| CStr::from_ptr(error.sql_state).to_str().unwrap().to_owned()),
+            CStr::from_ptr(error.message).to_str().unwrap().to_owned(),
+        )
+    }
+
+    async fn mount_cloudfetch_execute(
+        server: &MockServer,
+        sql: &str,
+        chunk: &str,
+        batch: &RecordBatch,
+        delay: Duration,
+    ) {
+        let bytes = arrow_ipc_bytes(batch);
+        let mut response: serde_json::Value =
+            serde_json::from_str(&succeeded_inline_response_body(batch)).unwrap();
+        response["result"] = json!({"external_links": [{
+            "external_link": format!("{}{chunk}", server.uri()),
+            "expiration": "2099-01-01T00:00:00.000Z",
+            "chunk_index": 0, "row_offset": 0, "row_count": 1, "byte_count": bytes.len(),
+        }]});
+        mount_execute_expecting_sql(server, sql, response.to_string()).await;
+        Mock::given(method("GET"))
+            .and(path(chunk))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(bytes)
+                    .set_delay(delay),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_cleanup(server: &MockServer, cancel_count: u64) {
+        for (verb, route, count) in [("POST", CANCEL, cancel_count), ("DELETE", STATEMENT, 1)] {
+            Mock::given(method(verb))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .expect(count)
+                .mount(server)
+                .await;
+        }
+    }
+
+    async fn await_request(server: &MockServer, verb: &str, route: &str) -> Vec<wiremock::Request> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let requests = server.received_requests().await.unwrap();
+            if requests
+                .iter()
+                .any(|request| request.method.as_str() == verb && request.url.path() == route)
+            {
+                return requests;
+            }
+            assert!(Instant::now() < deadline, "missing {verb} {route}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn current_catalog_is_materialized_and_closed_before_the_operation_succeeds() {
+        const CHUNK: &str = "/cloud/current-catalog.arrow";
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            mount_create_session(&server).await;
+            mount_delete_session(&server).await;
+            let batch = string_batch(vec![("current_catalog()", vec![Some("main_prod")])]);
+            mount_cloudfetch_execute(
+                &server,
+                "SELECT CURRENT_CATALOG()",
+                CHUNK,
+                &batch,
+                Duration::from_millis(300),
+            )
+            .await;
+            Mock::given(method("DELETE"))
+                .and(path(STATEMENT))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string("{}")
+                        .set_delay(Duration::from_millis(300)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
+
+        let requests = || rt.block_on(server.received_requests()).unwrap();
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_current_catalog(session, &mut op),
+                Code::Success
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            for target in [CHUNK, STATEMENT] {
+                while !requests()
+                    .iter()
+                    .any(|request| request.url.path() == target)
+                {
+                    assert_eq!(poll(op), (Status::Pending, Code::Success));
+                    assert!(Instant::now() < deadline, "missing request to {target}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(poll(op), (Status::Pending, Code::Success));
+            }
+            assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
+
+            let before = requests().len();
+            let mut stream = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::Success
+            );
+            let batch = next_batch(stream);
+            assert_eq!(
+                batch,
+                string_batch(vec![("TABLE_CAT", vec![Some("main_prod")])])
+            );
+            let mut array = FFI_ArrowArray::empty();
+            let mut schema = FFI_ArrowSchema::empty();
+            assert_eq!(
+                kernel_result_stream_next_batch(stream, &mut array, &mut schema),
+                Code::Success
+            );
+            assert!(array.is_released());
+            assert_eq!(kernel_result_stream_close(stream), Code::Success);
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(requests().len(), before);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    fn assert_running_metadata_cancel(
+        sql: &str,
+        submit: unsafe extern "C" fn(
+            *mut kernel_session_t,
+            *mut *mut kernel_metadata_operation_t,
+        ) -> Code,
+    ) {
+        let running = ResponseTemplate::new(200)
+            .set_body_json(json!({"statement_id": "stmt-test", "status": {"state": "RUNNING"}}));
+        let (rt, server) = server(sql, running.clone());
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path(STATEMENT))
+                .respond_with(running)
+                .mount(&server)
+                .await;
+            mount_cleanup(&server, 1).await;
+        });
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(submit(session, &mut op), Code::Success);
+            rt.block_on(await_request(&server, "GET", STATEMENT));
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            let mut stream = ptr::dangling_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::InvalidArgument
+            );
+            assert!(stream.is_null());
+            assert_eq!(kernel_metadata_operation_cancel(op), Code::Success);
+            assert_eq!(poll(op), (Status::Cancelled, Code::Cancelled));
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            let requests = rt.block_on(await_request(&server, "DELETE", STATEMENT));
+            let cleanup: Vec<_> = requests
+                .iter()
+                .filter_map(|request| {
+                    let route = (request.method.as_str(), request.url.path());
+                    matches!(route, ("POST", CANCEL) | ("DELETE", STATEMENT)).then_some(route)
+                })
+                .collect();
+            assert_eq!(cleanup, [("POST", CANCEL), ("DELETE", STATEMENT)]);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
+    fn cancel_running_metadata_cancels_then_closes_the_known_statement() {
+        assert_running_metadata_cancel("SHOW CATALOGS", kernel_metadata_submit_list_catalogs);
+    }
+
+    #[test]
+    fn cancel_current_catalog_cancels_then_closes_the_known_statement() {
+        assert_running_metadata_cancel(
+            "SELECT CURRENT_CATALOG()",
+            kernel_metadata_submit_current_catalog,
+        );
+    }
+
+    #[test]
+    fn close_during_metadata_materialization_closes_the_succeeded_statement() {
+        const CHUNK: &str = "/cloud/catalogs.arrow";
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            mount_create_session(&server).await;
+            mount_delete_session(&server).await;
+            let batch = string_batch(vec![("catalog", vec![Some("main")])]);
+            mount_cloudfetch_execute(
+                &server,
+                "SHOW CATALOGS",
+                CHUNK,
+                &batch,
+                Duration::from_secs(10),
+            )
+            .await;
+            mount_cleanup(&server, 0).await;
+            server
+        });
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session, &mut op),
+                Code::Success
+            );
+            rt.block_on(await_request(&server, "GET", CHUNK));
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            rt.block_on(await_request(&server, "DELETE", STATEMENT));
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
+    fn submit_primary_keys_reports_null_table_in_operation_status() {
+        let (rt, server) = server("SHOW KEYS", ResponseTemplate::new(500));
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_primary_keys(
+                    session,
+                    c"main".as_ptr(),
+                    c"default".as_ptr(),
+                    ptr::null(),
+                    &mut op
+                ),
+                Code::Success
+            );
+            assert_eq!(await_terminal(op), (Status::Failed, Code::InvalidArgument));
+            assert_eq!(
+                last_error(),
+                (
+                    Code::InvalidArgument as i32,
+                    None,
+                    "table must not be null".into()
+                )
+            );
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        assert!(requests
+            .iter()
+            .all(|request| request.url.path() != "/api/2.0/sql/statements"));
+    }
+
+    #[test]
+    fn submit_current_catalog_reports_null_as_data_loss_and_closes_the_lookup() {
+        let batch = string_batch(vec![("current_catalog()", vec![None])]);
+        let (rt, server) = server(
+            "SELECT CURRENT_CATALOG()",
+            ResponseTemplate::new(200).set_body_string(succeeded_inline_response_body(&batch)),
+        );
+        rt.block_on(mount_cleanup(&server, 0));
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_current_catalog(session, &mut op),
+                Code::Success
+            );
+            assert_eq!(await_terminal(op), (Status::Failed, Code::DataLoss));
+            assert_eq!(
+                last_error(),
+                (
+                    Code::DataLoss as i32,
+                    None,
+                    "CURRENT_CATALOG() returned null".into()
+                )
+            );
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
+    fn submit_snapshots_inputs_and_returns_an_owned_take_once_stream() {
+        let batch = string_batch(vec![("databaseName", vec![Some("expected_schema")])]);
+        let expected = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("TABLE_SCHEM", DataType::Utf8, false),
+                Field::new("TABLE_CATALOG", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec![Some("expected_schema")])),
+                Arc::new(StringArray::from(vec![Some("main")])),
+            ],
+        )
+        .unwrap();
+        let (rt, server) = server(
+            "SHOW SCHEMAS IN `main`",
+            ResponseTemplate::new(200).set_body_string(closed_inline_response_body(&batch)),
+        );
+        let session = open(&server);
+        let mut arg = b"main\0".to_vec();
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_schemas(
+                    session,
+                    arg.as_ptr().cast(),
+                    ptr::null(),
+                    &mut op
+                ),
+                Code::Success
+            );
+            arg[0] = b'x';
+            std::hint::black_box(&arg);
+            drop(arg);
+            assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
+            let mut stream = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::Success
+            );
+            let mut second_stream = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut second_stream),
+                Code::InvalidArgument
+            );
+            assert!(second_stream.is_null());
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(next_batch(stream), expected);
+            let mut array = FFI_ArrowArray::empty();
+            let mut schema = FFI_ArrowSchema::empty();
+            assert_eq!(
+                kernel_result_stream_next_batch(stream, &mut array, &mut schema),
+                Code::Success
+            );
+            assert!(array.is_released());
+            assert_eq!(kernel_result_stream_close(stream), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+        assert_eq!(
+            rt.block_on(server.received_requests())
+                .unwrap()
+                .iter()
+                .filter(|request| {
+                    request.method == "POST" && request.url.path() == "/api/2.0/sql/statements"
+                })
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn submit_list_tables_applies_the_table_types_filter() {
+        let raw = string_batch(vec![
+            ("namespace", vec![Some("d"), Some("d")]),
+            ("tableName", vec![Some("t1"), Some("v1")]),
+            ("catalogName", vec![Some("main"), Some("main")]),
+            ("tableType", vec![Some("TABLE"), Some("VIEW")]),
+        ]);
+        let (_rt, server) = server(
+            "SHOW TABLES IN ALL CATALOGS",
+            ResponseTemplate::new(200).set_body_string(closed_inline_response_body(&raw)),
+        );
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_tables(
+                    session,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    c"VIEW".as_ptr(),
+                    &mut op,
+                ),
+                Code::Success
+            );
+            assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
+            let mut stream = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::Success
+            );
+            let batch = next_batch(stream);
+            assert_eq!(batch.num_rows(), 1);
+            for (column, expected) in [
+                ("TABLE_CAT", "main"),
+                ("TABLE_SCHEM", "d"),
+                ("TABLE_NAME", "v1"),
+                ("TABLE_TYPE", "VIEW"),
+            ] {
+                let values = batch.column_by_name(column).unwrap().as_string::<i32>();
+                assert!(!values.is_null(0));
+                assert_eq!(values.value(0), expected);
+            }
+            let mut array = FFI_ArrowArray::empty();
+            let mut schema = FFI_ArrowSchema::empty();
+            assert_eq!(
+                kernel_result_stream_next_batch(stream, &mut array, &mut schema),
+                Code::Success
+            );
+            assert!(array.is_released());
+            assert_eq!(kernel_result_stream_close(stream), Code::Success);
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
+    fn submit_foreign_keys_routes_all_six_identifiers() {
+        let (pk_cat, pk_db, pk_tbl) = (Some("pk_cat"), Some("pk_db"), Some("pk_tbl"));
+        let other = Some("other");
+        let raw = string_batch(vec![
+            ("catalogName", vec![Some("fk_cat"); 4]),
+            ("namespace", vec![Some("fk_db"); 4]),
+            ("tableName", vec![Some("fk_tbl"); 4]),
+            ("col_name", vec![Some("parent_id"); 4]),
+            ("constraintName", vec![Some("fk_child"); 4]),
+            ("parentCatalogName", vec![pk_cat, other, pk_cat, pk_cat]),
+            ("parentNamespace", vec![pk_db, pk_db, other, pk_db]),
+            ("parentTableName", vec![pk_tbl, pk_tbl, pk_tbl, other]),
+            ("parentColName", vec![Some("id"); 4]),
+        ]);
+        let (_rt, server) = server(
+            "\"statement\":\"SHOW FOREIGN KEYS IN CATALOG `fk_cat` \
+             IN SCHEMA `fk_db` IN TABLE `fk_tbl`\"",
+            ResponseTemplate::new(200).set_body_string(closed_inline_response_body(&raw)),
+        );
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_foreign_keys(
+                    session,
+                    c"pk_cat".as_ptr(),
+                    c"pk_db".as_ptr(),
+                    c"pk_tbl".as_ptr(),
+                    c"fk_cat".as_ptr(),
+                    c"fk_db".as_ptr(),
+                    c"fk_tbl".as_ptr(),
+                    &mut op,
+                ),
+                Code::Success
+            );
+            assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
+            let mut stream = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::Success
+            );
+            let batch = next_batch(stream);
+            assert_eq!(batch.num_rows(), 1);
+            for (column, expected) in [
+                ("PKTABLE_CAT", "pk_cat"),
+                ("PKTABLE_SCHEM", "pk_db"),
+                ("PKTABLE_NAME", "pk_tbl"),
+                ("PKCOLUMN_NAME", "id"),
+                ("FKTABLE_CAT", "fk_cat"),
+                ("FKTABLE_SCHEM", "fk_db"),
+                ("FKTABLE_NAME", "fk_tbl"),
+                ("FKCOLUMN_NAME", "parent_id"),
+                ("FK_NAME", "fk_child"),
+            ] {
+                let values = batch.column_by_name(column).unwrap().as_string::<i32>();
+                assert!(!values.is_null(0));
+                assert_eq!(values.value(0), expected);
+            }
+            let mut array = FFI_ArrowArray::empty();
+            let mut schema = FFI_ArrowSchema::empty();
+            assert_eq!(
+                kernel_result_stream_next_batch(stream, &mut array, &mut schema),
+                Code::Success
+            );
+            assert!(array.is_released());
+            assert_eq!(kernel_result_stream_close(stream), Code::Success);
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
+    fn terminal_failure_republishes_the_server_error_on_each_polling_thread() {
+        let (_rt, server) = server(
+            "SHOW CATALOGS",
+            ResponseTemplate::new(200)
+                .set_body_string(failed_response_body("42501", "metadata denied")),
+        );
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session, &mut op),
+                Code::Success
+            );
+            let getter_error = |op, code| {
+                let mut stream = ptr::dangling_mut();
+                let getter_code = kernel_metadata_operation_get_result_stream(op, &mut stream);
+                let getter_error = last_error();
+                assert_eq!(getter_code, code);
+                assert!(stream.is_null());
+                getter_error
+            };
+            let addr = op as usize;
+            let first = std::thread::spawn(move || {
+                let op = addr as *mut kernel_metadata_operation_t;
+                let status = await_terminal(op);
+                let error = last_error();
+                assert_eq!(status.0, Status::Failed);
+                assert_ne!(status.1, Code::Success);
+                assert_eq!(getter_error(op, status.1), error);
+                (status, error)
+            })
+            .join()
+            .unwrap();
+            let status = poll(op);
+            let error = last_error();
+            assert_eq!(status, first.0);
+            assert_eq!(error, first.1);
+            assert_eq!(getter_error(op, status.1), error);
+            assert_eq!(first.1 .1.as_deref(), Some("42501"));
+            assert!(first.1 .2.contains("metadata denied"));
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+
+    #[test]
+    fn cancel_interrupts_pending_metadata_and_exclusive_close_consumes_it() {
+        let batch = string_batch(vec![("catalog", vec![Some("main")])]);
+        let (_rt, server) = server(
+            "SHOW CATALOGS",
+            ResponseTemplate::new(200)
+                .set_body_string(closed_inline_response_body(&batch))
+                .set_delay(Duration::from_secs(10)),
+        );
+        let session = open(&server);
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session, &mut op),
+                Code::Success
+            );
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            let addr = op as usize;
+            let cancel = std::thread::spawn(move || {
+                assert_eq!(
+                    kernel_metadata_operation_cancel(addr as *mut kernel_metadata_operation_t),
+                    Code::Success
+                );
+            });
+            let status = await_terminal(op);
+            let error = last_error();
+            assert_eq!(status, (Status::Cancelled, Code::Cancelled));
+            assert_eq!(error.1.as_deref(), Some("HY008"));
+            let mut stream = ptr::dangling_mut();
+            let getter_code = kernel_metadata_operation_get_result_stream(op, &mut stream);
+            let getter_error = last_error();
+            assert_eq!(getter_code, status.1);
+            assert!(stream.is_null());
+            assert_eq!(getter_error, error);
+            cancel.join().unwrap();
+            assert_eq!(kernel_metadata_operation_cancel(op), Code::Success);
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session, &mut op),
+                Code::Success
+            );
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(kernel_session_close(session), Code::Success);
+        }
+    }
+}
+
 // ─── Helpers ────────────────────────────────────────────────────────
 
 async fn open_session(server: &MockServer) -> Session {
@@ -488,7 +1180,7 @@ async fn native_functions_header_and_result_match_jdbc() {
             Some(""),
         ),
     ] {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         mount_create_session(&server).await;
         mount_delete_session(&server).await;
 
@@ -1669,7 +2361,7 @@ async fn foreign_keys_reshaped_to_jdbc_columns() {
 #[tokio::test]
 async fn foreign_keys_preserves_rules_for_show_and_native_responses() {
     for native in [false, true] {
-        let server = MockServer::start().await;
+        let server = MockServer::builder().start().await;
         mount_create_session(&server).await;
         mount_delete_session(&server).await;
 
