@@ -151,9 +151,24 @@ binding additionally exposes `azure-sp-m2m` via `auth_type="azure-sp-m2m"` with
 the `azure_client_id` / `azure_client_secret` / `azure_tenant_id` (optional)
 kwargs.
 
-Two further variants are reserved but not usable in v0:
+**`External`** — a caller-supplied credentials provider
+(`Box<dyn TokenProvider>`). The kernel calls `TokenProvider::headers` once per
+authenticated request, retries included, with no kernel cache; the default
+returns `Authorization: Bearer <token()>`, and a provider may return extra
+headers or omit `Authorization`. Its headers replace configured custom headers
+of the same name (case-insensitive). Values with CR, LF or NUL fail the request,
+and `User-Agent`, `Content-Type`, `Content-Length`, `Host`, `Transfer-Encoding`,
+`Connection` and `x-databricks-org-id` are ignored. A provider error fails the
+request with `Unauthenticated`, without a retry. The kernel's token-federation
+exchange does not run for this variant. Bindings: pyo3
+`auth_type="external"` + `header_provider` (a callable returning a
+`dict[str, str]`); napi `authMode: External` + an async `headerProvider`
+(second `openSession` argument) returning `HeaderEntry[]`; C ABI
+`kernel_session_config_set_auth_external` with a `KernelAuthHeadersCallback`.
+
+One further variant is reserved but not usable in v0:
 `OAuthFederation` (RFC 8693 token exchange — returns `InvalidArgument`
-until implemented) and `External` (a caller-supplied `TokenProvider`).
+until implemented).
 
 ## `DefaultOpts` — session defaults (optional)
 

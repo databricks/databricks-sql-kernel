@@ -33,12 +33,15 @@ use napi::bindgen_prelude::Buffer;
 #[cfg(test)]
 type Buffer = Vec<u8>;
 
-use databricks_sql_kernel::config::{port_from_value, PortValue};
+use databricks_sql_kernel::config::{port_from_value, HeaderProviderFn, PortValue};
 use databricks_sql_kernel::{
     AuthConfig, ConnectionConfig, DefaultOpts, DriverSystemConfiguration, Error as KernelError,
     GeospatialResultRepresentation, HttpConfig, ProxyConfig, ResultConfig, Session,
     TelemetryConfig, TlsConfig, TokenCacheConfig,
 };
+use napi::bindgen_prelude::Promise;
+use napi::threadsafe_function::ThreadsafeFunction;
+use napi::Status;
 
 /// NodeJS-driver-appropriate default for `pool_max_idle_per_host`.
 ///
@@ -67,9 +70,8 @@ use crate::util::guarded;
 /// `'OAuthM2m'`, `'OAuthU2m'`, `'AzureSpM2m'`).
 ///
 /// Mirrors the kernel [`AuthConfig`] variants this binding supports.
-/// `OAuthFederation` / `External` are intentionally not exposed yet — the
-/// kernel marks federation as not-yet-implemented and `External` is a
-/// Rust-trait escape hatch with no JS-callback bridge.
+/// `OAuthFederation` is intentionally not exposed yet — the kernel marks
+/// federation as not-yet-implemented.
 #[napi(string_enum)]
 #[derive(Default, Clone, Copy)]
 pub enum AuthMode {
@@ -92,6 +94,49 @@ pub enum AuthMode {
     /// `azureWorkspaceResourceId` is set — additionally sends the SP
     /// management token for an RBAC-only service principal.
     AzureSpM2m,
+    /// Caller-supplied credentials: the `headerProvider` passed to
+    /// `openSession`, called once per authenticated request.
+    External,
+}
+
+/// The JS `headerProvider` callback: an async function, called with no
+/// arguments, that resolves to the request headers. Weak (unref'd), like the
+/// log sink, so an idle connection does not keep the Node event loop alive;
+/// the pending napi call of an in-flight request keeps it alive meanwhile.
+pub type HeaderProvider =
+    ThreadsafeFunction<(), Promise<Vec<HeaderEntry>>, (), Status, false, true>;
+
+/// Map the auth options plus the optional `headerProvider` onto the kernel
+/// [`AuthConfig`]. `External` requires a provider; any other mode rejects one.
+fn resolve_auth_config(
+    options: &ConnectionOptions,
+    header_provider: Option<HeaderProvider>,
+) -> napi::Result<AuthConfig> {
+    match (options.auth_mode.unwrap_or_default(), header_provider) {
+        (AuthMode::External, Some(provider)) => Ok(external_auth_config(provider)),
+        (_, Some(_)) => Err(napi_err_from_kernel(
+            KernelError::invalid_argument().message("headerProvider requires authMode External"),
+        )),
+        (_, None) => build_auth_config(options),
+    }
+}
+
+/// `AuthConfig::External` over the JS callback. The kernel awaits the
+/// callback from its runtime thread; the JS thread is never blocked. A
+/// rejection fails that request with `Unauthenticated` carrying its message.
+/// No caching or federation is added: the Node driver passes its own chain.
+fn external_auth_config(provider: HeaderProvider) -> AuthConfig {
+    let provider = Arc::new(provider);
+    AuthConfig::External(Box::new(HeaderProviderFn(move || {
+        let provider = Arc::clone(&provider);
+        async move {
+            // The kernel adds the "Custom credentials provider failed" prefix.
+            let to_kernel = |e: napi::Error| KernelError::unauthenticated().message(e.reason);
+            let pending = provider.call_async_catch(()).await.map_err(to_kernel)?;
+            let headers = pending.await.map_err(to_kernel)?;
+            Ok(headers.into_iter().map(|h| (h.name, h.value)).collect())
+        }
+    })))
 }
 
 /// A single extra HTTP header as an explicit `{ name, value }` pair.
@@ -584,6 +629,11 @@ fn build_auth_config(options: &ConnectionOptions) -> napi::Result<AuthConfig> {
             options.identity_federation_client_id.clone(),
         )
         .map_err(napi_err_from_kernel),
+        // The callback arrives as `openSession`'s second argument; see
+        // `resolve_auth_config`.
+        AuthMode::External => Err(napi_err_from_kernel(
+            KernelError::invalid_argument().message("authMode External requires a headerProvider"),
+        )),
     }
 }
 
@@ -820,6 +870,12 @@ fn geospatial_result_representation(enabled: Option<bool>) -> GeospatialResultRe
 /// `options.auth_mode` (PAT / OAuth M2M / OAuth U2M) — see
 /// [`build_auth_config`].
 ///
+/// `headerProvider` is required for, and only allowed with, `authMode`
+/// `External`. It is an async function returning `HeaderEntry[]` (usually an
+/// `Authorization` entry plus any extra headers), called once per
+/// authenticated request with no caching; the kernel's token-federation
+/// exchange does not run for it. A rejection fails that request.
+///
 /// The JS-visible name is `openSession` (napi-rs converts snake_case
 /// to camelCase for free functions).
 #[allow(
@@ -827,7 +883,11 @@ fn geospatial_result_representation(enabled: Option<bool>) -> GeospatialResultRe
     reason = "exported via napi macro codegen; not called from Rust"
 )]
 #[napi]
-pub async fn open_session(mut options: ConnectionOptions) -> napi::Result<Connection> {
+pub async fn open_session(
+    mut options: ConnectionOptions,
+    #[napi(ts_arg_type = "(() => Promise<Array<HeaderEntry>>) | undefined | null")]
+    header_provider: Option<HeaderProvider>,
+) -> napi::Result<Connection> {
     guarded(async move {
         // Cache the napi-rs tokio Handle on the very first async call
         // so Drop impls (which run on the V8 GC thread, outside any
@@ -837,7 +897,7 @@ pub async fn open_session(mut options: ConnectionOptions) -> napi::Result<Connec
 
         // Resolve auth before the builder moves `host_name` / `http_path`
         // out of `options` (validation can fail fast, before any network).
-        let auth_config = build_auth_config(&options)?;
+        let auth_config = resolve_auth_config(&options, header_provider)?;
         // Resolve host + port + http path before the builder moves them out
         // of `options`, so a bad port fails fast, before any network I/O.
         let connection = build_connection(&options)?;
@@ -1030,6 +1090,17 @@ mod tests {
         assert!(
             reason.contains(substr),
             "expected message to contain {substr:?}, got: {reason}"
+        );
+    }
+
+    #[test]
+    fn external_mode_requires_a_header_provider() {
+        let mut o = base();
+        o.auth_mode = Some(AuthMode::External);
+        o.token = Some("dapi-xxx".to_owned());
+        assert_invalid_arg(
+            resolve_auth_config(&o, None).unwrap_err(),
+            "requires a headerProvider",
         );
     }
 

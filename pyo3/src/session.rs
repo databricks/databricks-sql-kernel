@@ -20,7 +20,7 @@
 //! they `block_on` the same pool without keeping the `Session`
 //! pyclass alive longer than the user keeps a reference.
 
-use crate::auth::{build_auth_config, OAuthParams};
+use crate::auth::{build_auth_config, build_external_auth_config, OAuthParams, ProviderLink};
 use crate::executed_async::ExecutedAsyncStatement;
 use crate::metadata::Metadata;
 use crate::runtime::KernelRuntime;
@@ -31,6 +31,7 @@ use databricks_sql_kernel::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt};
+use pyo3::{PyTraverseError, PyVisit};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -48,6 +49,9 @@ pub(crate) struct Session {
     /// `None` after `close()`. Methods return a clean Python error
     /// rather than panicking on a closed session.
     inner: Option<SessionInner>,
+    /// `auth_type="external"` only: the GC-visible link to the
+    /// `header_provider` callable, cloned into every child handle.
+    header_provider: ProviderLink,
 }
 
 pub(crate) struct SessionInner {
@@ -332,6 +336,11 @@ impl Session {
     ///   (optional `client_id`, `redirect_ports`, `oauth_scopes`,
     ///   `token_url`, `oauth_callback_timeout_secs`).
     ///
+    /// - `"external"`: `header_provider`, a callable returning the request
+    ///   headers (`dict[str, str]`, usually `{"Authorization": ...}`). It is
+    ///   called once per authenticated request with no kernel caching, and
+    ///   the kernel's token-federation exchange does not run for it.
+    ///
     /// OAuth is kernel-owned: the kernel acquires and transparently
     /// refreshes tokens itself.
     ///
@@ -395,6 +404,7 @@ impl Session {
         port=None,
         auth_type=None,
         access_token=None,
+        header_provider=None,
         client_id=None,
         client_secret=None,
         oauth_scopes=None,
@@ -461,6 +471,7 @@ impl Session {
         port: Option<Bound<'_, PyAny>>,
         auth_type: Option<String>,
         access_token: Option<String>,
+        header_provider: Option<Py<PyAny>>,
         client_id: Option<String>,
         client_secret: Option<String>,
         oauth_scopes: Option<Vec<String>>,
@@ -566,7 +577,18 @@ impl Session {
             token_cache_enabled,
             token_cache_passphrase,
         };
-        let auth_config = build_auth_config(&resolved_auth_type, access_token, oauth)?;
+        let (auth_config, header_provider) = match (resolved_auth_type.as_str(), header_provider) {
+            ("external", provider) => build_external_auth_config(provider)?,
+            (_, Some(_)) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "header_provider requires auth_type='external'",
+                ))
+            }
+            (_, None) => (
+                build_auth_config(&resolved_auth_type, access_token, oauth)?,
+                ProviderLink::default(),
+            ),
+        };
 
         // Build a TLS config only when the caller relaxed or extended
         // the secure default — otherwise leave the builder on its
@@ -701,7 +723,16 @@ impl Session {
 
         Ok(Self {
             inner: Some(SessionInner { session, runtime }),
+            header_provider,
         })
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.header_provider.traverse(&visit)
+    }
+
+    fn __clear__(&mut self) {
+        self.header_provider.clear();
     }
 
     /// Server-issued session id.
@@ -712,19 +743,21 @@ impl Session {
     }
 
     /// Build a new `Statement` bound to this session.
-    fn statement(&self) -> PyResult<Statement> {
+    fn statement(&self, py: Python<'_>) -> PyResult<Statement> {
         let inner = alive!(self, "Session");
         let kstmt = inner.session.statement();
-        Ok(Statement::new(kstmt, inner.runtime.clone()))
+        let provider = self.header_provider.clone_ref(py);
+        Ok(Statement::new(kstmt, inner.runtime.clone(), provider))
     }
 
     /// Metadata operations bound to this session (flat per-method,
     /// ODBC-shaped). Returns a fresh `Metadata` handle on every call;
     /// the handle is cheap to construct and throw away.
-    fn metadata(&self) -> PyResult<Metadata> {
+    fn metadata(&self, py: Python<'_>) -> PyResult<Metadata> {
         let inner = alive!(self, "Session");
         let kmeta = inner.session.metadata();
-        Ok(Metadata::new(kmeta, inner.runtime.clone()))
+        let provider = self.header_provider.clone_ref(py);
+        Ok(Metadata::new(kmeta, inner.runtime.clone(), provider))
     }
 
     /// Re-attach to an already-submitted server statement by its id,
@@ -755,7 +788,8 @@ impl Session {
             runtime,
             inner.session.attach_async_statement(statement_id)
         )?;
-        Ok(ExecutedAsyncStatement::new(exec, runtime))
+        let provider = self.header_provider.clone_ref(py);
+        Ok(ExecutedAsyncStatement::new(exec, runtime, provider))
     }
 
     /// Explicitly close the session. Idempotent. Subsequent calls on

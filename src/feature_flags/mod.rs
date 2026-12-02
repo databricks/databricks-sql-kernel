@@ -201,7 +201,7 @@ impl FeatureFlagResolver {
             CacheLookup::Missing => {
                 // Token acquisition can include an interactive login and must
                 // finish before the connector-service timeout starts.
-                let request = match self.authenticated_request() {
+                let request = match self.authenticated_request().await {
                     Ok(request) => request,
                     Err(error) => {
                         self.warn_fetch_failure(error);
@@ -229,7 +229,7 @@ impl FeatureFlagResolver {
             }
             CacheLookup::Stale(stale) => {
                 let loader = async {
-                    let request = self.authenticated_request()?;
+                    let request = self.authenticated_request().await?;
                     self.fetch_values(request).await
                 };
                 match self.cache.refresh(key, loader).await {
@@ -327,7 +327,7 @@ impl FeatureFlagResolver {
         REQUEST_TIMEOUT.min(self.http_client.config().read_timeout)
     }
 
-    fn authenticated_request(&self) -> Result<reqwest::RequestBuilder> {
+    async fn authenticated_request(&self) -> Result<reqwest::RequestBuilder> {
         let url = build_endpoint(&self.host, &self.identity)?;
         let mut request = self
             .http_client
@@ -336,15 +336,19 @@ impl FeatureFlagResolver {
             .timeout(self.request_timeout());
 
         // Match the authenticated request header contract without routing this
-        // simple GET through the SQL request retry/idempotency machinery.
+        // simple GET through the SQL request retry/idempotency machinery. Auth
+        // headers replace same-named custom headers.
+        let auth_headers = self.http_client.auth_request_headers().await?;
         for (name, value) in &self.http_client.config().custom_headers {
             let lower_name = name.to_ascii_lowercase();
-            if lower_name != "authorization" && lower_name != "x-databricks-org-id" {
+            if lower_name != "authorization"
+                && lower_name != "x-databricks-org-id"
+                && !crate::auth::replaced_by_auth(&auth_headers, name)
+            {
                 request = request.header(name, value);
             }
         }
-        request = request.header("Authorization", self.http_client.auth_header()?);
-        for (name, value) in self.http_client.auth_extra_headers()? {
+        for (name, value) in auth_headers {
             request = request.header(name, value);
         }
         if let Some(org_id) = &self.http_client.config().org_id {
@@ -617,6 +621,86 @@ mod tests {
         assert_eq!(resolver.get_bool("example.flag").await, Some(true));
     }
 
+    /// Auth headers replace same-named custom headers (case-insensitive) on the
+    /// feature-flag GET too, keeping the provider's own multiple values.
+    #[tokio::test]
+    async fn auth_headers_replace_same_named_custom_headers() {
+        #[derive(Debug)]
+        struct FixedAuthHeaders(Vec<(String, String)>);
+
+        impl AuthProvider for FixedAuthHeaders {
+            fn get_auth_header(&self) -> Result<String> {
+                unreachable!("request_headers() is overridden")
+            }
+
+            fn request_headers(&self) -> Result<Vec<(String, String)>> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect()
+        };
+        // (custom headers, auth headers, expected values per header name)
+        let cases = [
+            (
+                pairs(&[("X-Credential", "old"), ("X-Static", "keep")]),
+                pairs(&[("Authorization", "Bearer t"), ("x-credential", "fresh")]),
+                vec![
+                    ("x-credential", vec!["fresh"]),
+                    ("authorization", vec!["Bearer t"]),
+                    ("x-static", vec!["keep"]),
+                ],
+            ),
+            (
+                pairs(&[("x-token", "stale")]),
+                pairs(&[("X-Token", "new")]),
+                vec![("x-token", vec!["new"]), ("authorization", vec![])],
+            ),
+            (
+                pairs(&[("X-Multi", "stale")]),
+                pairs(&[("X-Multi", "a"), ("x-multi", "b")]),
+                vec![("x-multi", vec!["a", "b"])],
+            ),
+        ];
+        for (custom, auth, expected) in cases {
+            let http_client = Arc::new(
+                DatabricksHttpClient::new(
+                    HttpClientConfig {
+                        custom_headers: custom.clone(),
+                        ..HttpClientConfig::default()
+                    },
+                    HashMap::new(),
+                )
+                .unwrap(),
+            );
+            http_client.set_auth_provider(Arc::new(FixedAuthHeaders(auth.clone())));
+            let resolver = FeatureFlagResolver::with_cache(
+                "https://workspace.example.com",
+                http_client,
+                ClientIdentity::new(ClientType::Go, "1.2.3"),
+                Arc::new(FeatureFlagCache::default()),
+            );
+            let request = resolver
+                .authenticated_request()
+                .await
+                .unwrap()
+                .build()
+                .unwrap();
+            for (name, want) in expected {
+                let got: Vec<&str> = request
+                    .headers()
+                    .get_all(name)
+                    .iter()
+                    .map(|v| v.to_str().unwrap())
+                    .collect();
+                assert_eq!(got, want, "{name}: custom {custom:?}, auth {auth:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn feature_flag_transport_timeout_preserves_timeout_code() {
         let server = MockServer::start().await;
@@ -648,7 +732,7 @@ mod tests {
         );
 
         let error = resolver
-            .fetch(resolver.authenticated_request().unwrap())
+            .fetch(resolver.authenticated_request().await.unwrap())
             .await
             .err()
             .expect("delayed response should exceed the request timeout");

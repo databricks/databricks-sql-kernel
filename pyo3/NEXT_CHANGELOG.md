@@ -16,6 +16,8 @@ changes go in the root `NEXT_CHANGELOG.md`.
 - `Session(..., port=None)`: an optional connection port. A value outside
   `0..=65535` raises `ValueError`; a host the kernel can't combine with the port
   raises `KernelError` (`InvalidArgument`).
+- `Session(..., auth_type="external", header_provider=...)`: a callable that
+  returns the request headers, called for every request.
 
 ### Changed
 
