@@ -230,6 +230,9 @@ impl adbc_core::Optionable for Connection {
         match key {
             OptionConnection::AutoCommit => {
                 let requested = bool::try_from(value)?;
+                if self.session()?.autocommit() == requested {
+                    return Ok(());
+                }
                 self.runtime
                     .block_on_safe(self.session()?.set_autocommit(requested))
                     .map_err(map_kernel_error)?;
@@ -345,11 +348,23 @@ impl adbc_core::Connection for Connection {
         Err(unsupported("get_statistics"))
     }
     fn commit(&mut self) -> Result<()> {
+        if self.session()?.autocommit() {
+            return Err(adbc_error(
+                "cannot commit while autocommit is enabled",
+                Status::InvalidState,
+            ));
+        }
         self.runtime
             .block_on_safe(self.session()?.commit())
             .map_err(map_kernel_error)
     }
     fn rollback(&mut self) -> Result<()> {
+        if self.session()?.autocommit() {
+            return Err(adbc_error(
+                "cannot roll back while autocommit is enabled",
+                Status::InvalidState,
+            ));
+        }
         self.runtime
             .block_on_safe(self.session()?.rollback())
             .map_err(map_kernel_error)
@@ -365,6 +380,175 @@ impl adbc_core::Connection for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adbc_core::options::{OptionConnection::AutoCommit, OptionDatabase};
+    use adbc_core::{Connection as _, Database as _, Driver as _, Optionable as _};
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::config::{ACCESS_TOKEN, HTTP_PATH, IGNORE_TRANSACTIONS};
+
+    fn autocommit(connection: &Connection) -> String {
+        connection.get_option_string(AutoCommit).unwrap()
+    }
+
+    async fn transaction_database(server: &MockServer, ignored: Option<bool>) -> crate::Database {
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/warehouses/test_wh/sessions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "session_id": "sess-txn", "warehouse_id": "test_wh"
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/2.0/sql/sessions/sess-txn"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(server)
+            .await;
+        let mut database = crate::Driver
+            .new_database_with_opts([
+                (OptionDatabase::Uri, server.uri().into()),
+                (
+                    OptionDatabase::Other(HTTP_PATH.into()),
+                    "/sql/1.0/warehouses/test_wh".into(),
+                ),
+                (
+                    OptionDatabase::Other(ACCESS_TOKEN.into()),
+                    "test-token".into(),
+                ),
+            ])
+            .unwrap();
+        if let Some(ignored) = ignored {
+            database
+                .set_option(
+                    OptionDatabase::Other(IGNORE_TRANSACTIONS.into()),
+                    ignored.into(),
+                )
+                .unwrap();
+        }
+        database
+    }
+
+    #[test]
+    fn transaction_policy_preserves_initial_autocommit_and_rejects_misuse_without_sql() {
+        let runtime = RuntimeHandle::create().unwrap();
+        runtime.block_on(async {
+            for ignored in [None, Some(true), Some(false)] {
+                let server = MockServer::start().await;
+                let database = transaction_database(&server, ignored).await;
+                let mut connection = database.new_connection().unwrap();
+                assert_eq!(autocommit(&connection), "true");
+                connection.set_option(AutoCommit, true.into()).unwrap();
+                assert_eq!(
+                    connection.commit().unwrap_err().status,
+                    Status::InvalidState
+                );
+                assert_eq!(
+                    connection.rollback().unwrap_err().status,
+                    Status::InvalidState
+                );
+                if ignored != Some(false) {
+                    assert_eq!(
+                        connection
+                            .set_option(AutoCommit, false.into())
+                            .unwrap_err()
+                            .status,
+                        Status::NotImplemented
+                    );
+                    assert_eq!(autocommit(&connection), "true");
+                }
+                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+                drop(connection);
+                server.verify().await;
+            }
+        });
+    }
+
+    #[test]
+    fn transaction_hooks_preserve_state_on_errors_and_skip_repeated_settings() {
+        let runtime = RuntimeHandle::create().unwrap();
+        runtime.block_on(async {
+            let server = MockServer::start().await;
+            let database = transaction_database(&server, Some(false)).await;
+            Mock::given(method("DELETE"))
+                .and(path("/api/2.0/sql/statements/stmt-txn"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            let mut connection = database.new_connection().unwrap();
+            for requested in [false, true] {
+                let sql = if requested {
+                    "SET AUTOCOMMIT = TRUE"
+                } else {
+                    "SET AUTOCOMMIT = FALSE"
+                };
+                let rejected = Mock::given(method("POST"))
+                    .and(path("/api/2.0/sql/statements"))
+                    .and(body_partial_json(json!({"statement": sql})))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "statement_id": "stmt-txn",
+                        "status": {"state": "FAILED", "sql_state": "25001", "error": {
+                            "error_code": "INVALID_STATE", "message": "transaction mode change rejected"
+                        }}
+                    })))
+                    .expect(1)
+                    .mount_as_scoped(&server)
+                    .await;
+                let error = connection
+                    .set_option(AutoCommit, requested.into())
+                    .unwrap_err();
+                assert_eq!(error.status, Status::InvalidState);
+                assert_eq!(error.sqlstate, (*b"25001").map(|byte| byte as std::ffi::c_char));
+                assert_eq!(autocommit(&connection), (!requested).to_string());
+                drop(rejected);
+
+                let accepted = Mock::given(method("POST"))
+                    .and(path("/api/2.0/sql/statements"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "statement_id": "stmt-txn", "status": {"state": "SUCCEEDED"},
+                        "manifest": {
+                            "format": "ARROW_STREAM",
+                            "schema": {"column_count": 0, "columns": []},
+                            "total_chunk_count": 0
+                        }
+                    })))
+                    .expect(if requested { 1 } else { 3 })
+                    .mount_as_scoped(&server)
+                    .await;
+                connection
+                    .set_option(AutoCommit, requested.into())
+                    .unwrap();
+                connection
+                    .set_option(AutoCommit, requested.into())
+                    .unwrap();
+                assert_eq!(autocommit(&connection), requested.to_string());
+                if !requested {
+                    connection.commit().unwrap();
+                    assert_eq!(autocommit(&connection), "false");
+                    connection.rollback().unwrap();
+                    assert_eq!(autocommit(&connection), "false");
+                }
+                drop(accepted);
+            }
+            let sql: Vec<String> = server.received_requests().await.unwrap().iter()
+                .filter(|request| {
+                    request.method == "POST" && request.url.path() == "/api/2.0/sql/statements"
+                })
+                .map(|request| {
+                    request.body_json::<serde_json::Value>().unwrap()["statement"]
+                        .as_str().unwrap().to_owned()
+                })
+                .collect();
+            assert_eq!(sql, [
+                "SET AUTOCOMMIT = FALSE", "SET AUTOCOMMIT = FALSE", "COMMIT", "ROLLBACK",
+                "SET AUTOCOMMIT = TRUE", "SET AUTOCOMMIT = TRUE"
+            ]);
+            drop(connection);
+            server.verify().await;
+        });
+    }
 
     #[test]
     fn session_identifiers_are_quoted_and_validated() {
