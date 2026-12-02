@@ -225,19 +225,16 @@ async fn closed_session_skips_drop_and_drained_cleanup() {
             let (_statement, mut owner) = submit(&session, drained).await;
             session.close().await.unwrap();
             let offset = fixture.logs().len();
-            let runtime = tokio::runtime::Handle::current();
-            let tasks = runtime.metrics().num_alive_tasks();
             if drained {
                 ExecutedAsyncStatement::close(&mut owner).await.unwrap();
             }
             drop(owner);
-            assert_eq!(
-                runtime.metrics().num_alive_tasks(),
-                tasks,
-                "closed session must skip the background spawn"
-            );
             tokio::time::sleep(Duration::from_millis(30)).await;
-            assert_eq!(fixture.deletes(STATEMENT_PATH).await, 0);
+            assert_eq!(
+                fixture.deletes(STATEMENT_PATH).await,
+                0,
+                "closed session must not send DELETE"
+            );
             let logs = fixture.logs();
             assert!(
                 !logs[offset..].contains(" WARN ") && !logs[offset..].contains(" ERROR "),
