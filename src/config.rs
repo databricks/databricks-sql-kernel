@@ -1037,12 +1037,12 @@ impl Default for HttpConfig {
 
 // ─── HTTP proxy ───────────────────────────────────────────────────────────
 
-/// Programmatic HTTP/HTTPS proxy configuration.
+/// Programmatic HTTP/HTTPS or SOCKS proxy configuration.
 ///
 /// When [`url`](Self::url) is `None` (the default), the kernel does **not**
 /// configure a proxy explicitly and `reqwest`'s standard behaviour applies —
-/// the `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` environment variables are
-/// honoured automatically. Setting [`url`](Self::url) **overrides** those env
+/// the `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` environment
+/// variables (SOCKS URLs included) are honoured automatically. Setting [`url`](Self::url) **overrides** those env
 /// vars with the supplied proxy, routing all (`http://` and `https://`)
 /// traffic through it.
 ///
@@ -1063,12 +1063,17 @@ impl Default for HttpConfig {
 #[derive(Clone, Default)]
 pub struct ProxyConfig {
     /// Proxy URL, e.g. `http://proxy.corp.example.com:8080` or
-    /// `http://user:pass@proxy:8080`. Must use the `http://` or
-    /// `https://` scheme. `None` ⇒ env-var behaviour (no override).
+    /// `socks5h://user:pass@proxy:1080`. The scheme must be `http`,
+    /// `https`, `socks4`, `socks4a`, `socks5` or `socks5h`; `socks5` and
+    /// `socks4` resolve the target locally, `socks5h` and `socks4a` at the
+    /// proxy. `None` ⇒ env-var behaviour (no override).
     pub url: Option<String>,
 
-    /// Username for proxy basic-auth. Overrides any credentials
-    /// embedded in [`url`](Self::url) when set.
+    /// Username for proxy basic-auth (SOCKS5: RFC 1929). Overrides any
+    /// credentials embedded in [`url`](Self::url) when set. With SOCKS5
+    /// credentials only username/password authentication is offered, so the
+    /// proxy can't downgrade to no authentication. SOCKS4 ignores credentials:
+    /// it has no password, and the user ID is not sent yet.
     pub username: Option<String>,
 
     /// Password for proxy basic-auth. Secret material — redacted in

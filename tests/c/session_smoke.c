@@ -260,6 +260,39 @@ static void test_proxy_and_tls_setters(void) {
   kernel_session_config_free(config);
 }
 
+/* A socks5h:// proxy passes the scheme check and a dead one fails the open
+ * at the SOCKS transport;
+ * bare socks:// fails the open with an error that names the accepted schemes
+ * and hides the userinfo. */
+static void test_socks_proxy_url(void) {
+  const char* urls[] = {"socks5h://127.0.0.1:1", "socks://user:s3cret@127.0.0.1:1"};
+  for (int i = 0; i < 2; i++) {
+    KernelSessionConfig* config = NULL;
+    (void)kernel_session_config_new(&config);
+    (void)kernel_session_config_set_warehouse(config, "https://example.databricks.com", "wh123");
+    (void)kernel_session_config_set_auth_pat(config, "dapi-not-a-real-token");
+    (void)kernel_session_config_set_retry_config(config, 1, 1, 0, 0);
+    KernelStatusCode rc = kernel_session_config_set_proxy(config, urls[i], NULL, NULL, NULL);
+    CHECK(rc == KernelStatusCode_Success, "set_proxy(socks URL) succeeds");
+
+    kernel_session_t* session = NULL;
+    rc = kernel_session_open(config, &session); /* consumes config */
+    CHECK(rc != KernelStatusCode_Success && session == NULL, "open through a dead/invalid SOCKS proxy fails");
+    KernelError err;
+    memset(&err, 0, sizeof(err));
+    CHECK(kernel_get_last_error(&err) && err.message != NULL, "SOCKS open failure populates last error");
+    if (i == 1) {
+      CHECK(err.message != NULL && strstr(err.message, "socks5h://") != NULL,
+            "socks:// error names the accepted schemes");
+      CHECK(err.message != NULL && strstr(err.message, "s3cret") == NULL,
+            "socks:// error redacts the proxy userinfo");
+    } else {
+      CHECK(err.message != NULL && strstr(err.message, "error connecting to socks proxy") != NULL,
+            "socks5h:// reaches the SOCKS transport and fails connecting to the dead proxy");
+    }
+  }
+}
+
 /* U2M + custom-header setters accept valid input; header requires args. */
 static void test_u2m_and_header_setters(void) {
   KernelSessionConfig* config = NULL;
@@ -447,6 +480,7 @@ int main(void) {
   test_setter_null_arg_rejected();
   test_proxy_and_tls_setters();
   test_tls_certificate_revocation_setter();
+  test_socks_proxy_url();
   test_u2m_and_header_setters();
   test_identity_federation_client_id_setter();
   test_client_conf_setter();
