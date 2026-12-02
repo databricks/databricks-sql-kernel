@@ -28,7 +28,7 @@ use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
 use crate::metadata::sql::SqlCommandBuilder;
 use crate::reader::ResultReaderFactory;
-use crate::telemetry::ExecutionResultFormat;
+use crate::telemetry::{ExecutionResultFormat, StatementTelemetry};
 use crate::types::cloudfetch::CloudFetchLink;
 use crate::types::sea::{
     CompressionCodec, CreateSessionRequest, CreateSessionResponse, ExecuteParams,
@@ -603,6 +603,7 @@ impl SeaRestTransport {
         response: ExecuteResponse,
         timeout: ExecutionTimeout,
         status_request_in_flight: &AtomicBool,
+        poll_telemetry: Option<&StatementTelemetry>,
     ) -> Result<(ExecuteResponse, bool)> {
         let started = std::time::Instant::now();
         let mut current_response = response;
@@ -643,6 +644,7 @@ impl SeaRestTransport {
                         "Polling statement status"
                     );
                     status_request_in_flight.store(true, Ordering::Release);
+                    let status_started = std::time::Instant::now();
                     let status_result = self
                         .get_statement_status_raw(
                             &current_response.statement_id,
@@ -651,6 +653,9 @@ impl SeaRestTransport {
                         .await;
                     status_request_in_flight.store(false, Ordering::Release);
                     current_response = status_result?;
+                    if let Some(telemetry) = poll_telemetry {
+                        telemetry.record_poll(status_started.elapsed());
+                    }
                     response_from_poll = true;
                 }
                 StatementState::Succeeded
@@ -845,7 +850,12 @@ impl SeaRestTransport {
         }
 
         let (response, response_from_poll) = self
-            .wait_for_terminal(response, timeout, status_request_in_flight)
+            .wait_for_terminal(
+                response,
+                timeout,
+                status_request_in_flight,
+                params.status_poll_telemetry.as_ref(),
+            )
             .await
             .map_err(|error| TerminalExecutionFailure {
                 statement_id: Some(statement_id.clone()),
