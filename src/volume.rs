@@ -166,40 +166,32 @@ impl VolumeState {
         options: &VolumeOptions,
         input_bytes: Option<Vec<u8>>,
     ) -> Result<VolumeCompletion> {
-        let outcome = self
-            .outcome
-            .get_or_try_init(|| async {
-                let transfer = async {
-                    let batch =
-                        instruction?.ok_or_else(|| invalid("Missing Volume instruction row"))?;
-                    let instruction = Instruction::decode(&batch)?;
-                    if matches!(instruction.operation, Operation::Put(None))
-                        && input_bytes.is_none()
-                    {
-                        return Ok(VolumeCompletion::NeedsInputStream);
-                    }
-                    if self.started.swap(true, Ordering::AcqRel) {
-                        return Err(cancelled());
-                    }
-                    self.transfer(instruction, options, input_bytes).await?;
-                    Ok(VolumeCompletion::Completed)
-                };
-                let result = tokio::select! {
+        if let Some(outcome) = self.outcome() {
+            return outcome;
+        }
+        // Nothing before the transfer is cached: another result stream of the
+        // execution may still read the instruction, and a PUT waiting for its
+        // bytes is called again with them.
+        let batch = instruction?.ok_or_else(|| invalid("Missing Volume instruction row"))?;
+        let instruction = Instruction::decode(&batch)?;
+        if matches!(instruction.operation, Operation::Put(None)) && input_bytes.is_none() {
+            return Ok(VolumeCompletion::NeedsInputStream);
+        }
+        self.outcome
+            .get_or_init(|| async {
+                if self.started.swap(true, Ordering::AcqRel) {
+                    return Err(cancelled());
+                }
+                tokio::select! {
                     biased;
                     _ = self.cancellation.cancelled() => Err(cancelled()),
-                    result = transfer => result,
-                };
-                match result {
-                    // Not cached, so the caller can call again with the bytes.
-                    Ok(VolumeCompletion::NeedsInputStream) => Err(()),
-                    result => Ok(result),
+                    result = self.transfer(instruction, options, input_bytes) => {
+                        result.map(|()| VolumeCompletion::Completed)
+                    }
                 }
             })
-            .await;
-        match outcome {
-            Ok(outcome) => outcome.clone(),
-            Err(()) => Ok(VolumeCompletion::NeedsInputStream),
-        }
+            .await
+            .clone()
     }
 
     async fn transfer(
@@ -1166,10 +1158,13 @@ mod tests {
             let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode(&new), mode(&source));
         }
+        // A failed read of the instruction is not kept for the execution.
+        let remove_state = state(0, None);
+        let options = VolumeOptions::new(Vec::new(), false);
+        let read = remove_state.complete(Err(Error::network_error()), &options, None);
+        assert!(read.await.is_err());
         let remove = instruction("REMOVE", &url("remove"), Path::new(""));
-        run(&state(0, None), remove, dir.path(), None)
-            .await
-            .unwrap();
+        run(&remove_state, remove, dir.path(), None).await.unwrap();
     }
 
     #[tokio::test]
