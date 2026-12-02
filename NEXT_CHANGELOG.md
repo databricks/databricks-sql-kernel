@@ -24,6 +24,8 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
+- `client::ProxyConfig`, the advanced HTTP-client proxy settings, has a new `auth` field. Code that builds it with a struct literal must add `..Default::default()`.
+
 ### Updated
 
 ### Fixed
