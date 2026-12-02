@@ -66,7 +66,7 @@ jobs:
     environment: azure-prod
     env:
       DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
-      DATABRICKS_HTTP_PATH: ${{ secrets.TEST_PECO_WAREHOUSE_HTTP_PATH }}
+      DATABRICKS_HTTP_PATH: ${{ secrets.DATABRICKS_HTTP_PATH }}
       DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
       RUST_LOG: databricks_sql_kernel=info
       RUSTC_WRAPPER: sccache
@@ -84,6 +84,15 @@ jobs:
         # in pyproject.toml, exercising that path in CI.)
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
+      - name: Verify live test configuration
+        run: |
+          for name in DATABRICKS_HOST DATABRICKS_HTTP_PATH DATABRICKS_TOKEN; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing $name"
+              exit 1
+            fi
+          done
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/setup-jfrog
