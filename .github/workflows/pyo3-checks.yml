@@ -85,6 +85,7 @@ jobs:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - name: Verify live test configuration
+        if: github.actor != 'dependabot[bot]'
         run: |
           for name in DATABRICKS_HOST DATABRICKS_HTTP_PATH DATABRICKS_TOKEN; do
             if [[ -z "${!name}" ]]; then
