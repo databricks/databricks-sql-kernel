@@ -24,21 +24,18 @@ authors = [{ name = "Databricks" }]
 # Split by interpreter via PEP 508 environment markers because the
 # two ends of the supported range need different pyarrow floors:
 #
-#  * Python 3.10+: `>=23.0.1` matches databricks-sql-connector 5.0.0
-#    (databricks/databricks-sql-python#818). pyarrow only ships cp314
-#    (Python 3.14) wheels from 23.x onward, so an older ceiling forces
-#    a from-source build that fails on 3.14. Keeping the floor aligned
-#    with the connector also keeps the two surfaces installable side
-#    by side.
+#  * Python 3.10+: retain the connector's >=23.0.1 floor; <27 admits
+#    the CVE-2026-92287 fix in 26.x, which requires Python 3.11+.
+#    Python 3.10 resolves to 25.x.
 #  * Python 3.9: pyarrow 23.x dropped 3.9 wheels, so 3.9 takes the
 #    last series that still ships them (`>=14,<19`). 3.9 never sees
 #    3.14, so the cp314 concern does not apply here.
 #
-# Both `<24` / `<19` ceilings preserve the major-version upper bound
+# Both `<27` / `<19` ceilings preserve the major-version upper bound
 # the go/pinning-python-deps policy requires (a future pyarrow major
 # then surfaces as a deliberate bump, not a silent auto-resolve).
 dependencies = [
-    "pyarrow>=23.0.1,<24; python_version >= '3.10'",
+    "pyarrow>=23.0.1,<27; python_version >= '3.10'",
     "pyarrow>=14,<19; python_version < '3.10'",
 ]
 
@@ -53,6 +50,9 @@ dependencies = [
 dev = [
     "maturin>=1.7,<2.0",
     "pytest>=8.3,<9.0",
+    # tests/test_dependency_bounds.py parses Requires-Dist with it; pytest
+    # happens to pull it in, but the test must not rely on that.
+    "packaging>=24,<27",
 ]
 
 [tool.maturin]
