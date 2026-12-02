@@ -164,7 +164,7 @@ impl VolumeState {
         &self,
         instruction: Result<Option<RecordBatch>>,
         options: &VolumeOptions,
-        input_bytes: Option<Vec<u8>>,
+        input_bytes: Option<Bytes>,
     ) -> Result<VolumeCompletion> {
         if let Some(outcome) = self.outcome() {
             return outcome;
@@ -198,7 +198,7 @@ impl VolumeState {
         &self,
         instruction: Instruction,
         options: &VolumeOptions,
-        input_bytes: Option<Vec<u8>>,
+        input_bytes: Option<Bytes>,
     ) -> Result<()> {
         let local = prepare(
             instruction.operation.clone(),
@@ -656,11 +656,11 @@ enum Destination {
 async fn prepare(
     operation: Operation,
     roots: Vec<PathBuf>,
-    input_bytes: Option<Vec<u8>>,
+    input_bytes: Option<Bytes>,
 ) -> Result<Local> {
     tokio::task::spawn_blocking(move || match operation {
         Operation::Put(None) => Ok(Local::Upload(Upload::Bytes(
-            input_bytes.unwrap_or_default().into(),
+            input_bytes.unwrap_or_default(),
         ))),
         Operation::Put(Some(requested)) => {
             let path = allowed_path(&requested, &roots)?;
@@ -1083,7 +1083,9 @@ mod tests {
         input_bytes: Option<Vec<u8>>,
     ) -> Result<VolumeCompletion> {
         let options = VolumeOptions::new(vec![root.to_owned()], false);
-        state.complete(Ok(Some(batch)), &options, input_bytes).await
+        state
+            .complete(Ok(Some(batch)), &options, input_bytes.map(Bytes::from))
+            .await
     }
 
     #[tokio::test]

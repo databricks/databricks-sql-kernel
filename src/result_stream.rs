@@ -690,7 +690,7 @@ impl ResultStream {
     pub async fn complete_volume_operation(
         &mut self,
         options: &crate::volume::VolumeOptions,
-        input_bytes: Option<Vec<u8>>,
+        input_bytes: Option<tokio_util::bytes::Bytes>,
     ) -> Result<crate::volume::VolumeCompletion> {
         let Some(volume) = self.volume.clone() else {
             return Ok(crate::volume::VolumeCompletion::NotVolume);
