@@ -320,7 +320,7 @@ impl VolumeState {
             return Err(self.http_failure(response, strategy).await);
         }
         Err((
-            network("Volume storage request was redirected too many times"),
+            network("Volume storage request was redirected too many times").with_retryable(false),
             None,
         ))
     }
@@ -836,7 +836,11 @@ impl Local {
                                 .map_err(local_error)?;
                             std::io::copy(&mut source, &mut file)
                                 .map(drop)
-                                .map_err(local_error)
+                                .map_err(|e| {
+                                    // A failed GET leaves no new file behind.
+                                    let _ = std::fs::remove_file(&destination);
+                                    local_error(e)
+                                })
                         }
                         result => result.map_err(|e| local_error(e.error)),
                     }
@@ -916,11 +920,13 @@ fn redirect_target(
         .to_str()
         .ok()
         .and_then(|location| url.join(location).ok())
-        .ok_or_else(|| network("Volume storage redirect has an invalid location"))?;
+        .ok_or_else(|| {
+            network("Volume storage redirect has an invalid location").with_retryable(false)
+        })?;
     if url.scheme() == "https" && next.scheme() != "https" {
-        return Err(network(
-            "Volume storage redirect cannot downgrade HTTPS to HTTP",
-        ));
+        return Err(
+            network("Volume storage redirect cannot downgrade HTTPS to HTTP").with_retryable(false),
+        );
     }
     Ok(Some(next))
 }
@@ -1469,6 +1475,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.message.contains("downgrade"));
+        assert!(!error.retryable);
     }
 
     #[test]
