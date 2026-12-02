@@ -680,9 +680,9 @@ impl ResultStream {
     /// a failure after the first bytes reach it is not retried.
     /// A call abandoned mid-transfer makes later calls return `Cancelled`. A
     /// result from [`Session::attach_async_statement`](crate::Session::attach_async_statement)
-    /// cannot transfer and returns an error. Keep an
-    /// [`ExecutedAsyncStatement`](crate::ExecutedAsyncStatement) open until its
-    /// transfer finishes: cancelling, closing or dropping it stops the transfer.
+    /// cannot transfer and returns an error. Cancelling or closing the
+    /// [`ExecutedAsyncStatement`](crate::ExecutedAsyncStatement) it came from
+    /// stops the transfer.
     /// A PUT reads a regular file. A PUT of caller-supplied bytes, such as a
     /// pipe's content, returns `NeedsInputStream` until called with
     /// `input_bytes`. Cancelling stops the transfer but cannot undo a PUT

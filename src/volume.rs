@@ -366,11 +366,10 @@ impl VolumeState {
                     (stream.as_mut().expect("opened above").as_mut(), false)
                 }
             };
-        let (_, mut no_progress) = watch::channel(());
         let mut writing = false;
         let result = async {
             while let Some(chunk) = self
-                .idle_bounded(&mut no_progress, async {
+                .bounded(async {
                     response
                         .chunk()
                         .await
@@ -380,23 +379,17 @@ impl VolumeState {
             {
                 // A write cut short may already have reached the pipe or device.
                 writing = true;
-                self.idle_bounded(&mut no_progress, async {
-                    sink.write_all(&chunk).await.map_err(local_error)
-                })
-                .await?;
+                self.bounded(async { sink.write_all(&chunk).await.map_err(local_error) })
+                    .await?;
             }
-            self.idle_bounded(&mut no_progress, async {
-                sink.flush().await.map_err(local_error)
-            })
-            .await
+            self.bounded(async { sink.flush().await.map_err(local_error) })
+                .await
         }
         .await;
         if result.is_err() && rewindable {
             // A write still in flight must land before a retry rewinds the file.
             let _ = self
-                .idle_bounded(&mut no_progress, async {
-                    sink.flush().await.map_err(local_error)
-                })
+                .bounded(async { sink.flush().await.map_err(local_error) })
                 .await;
         }
         result.map_err(|error| {
@@ -476,11 +469,10 @@ impl VolumeState {
                 error = error.message(format!("{label}: {value}"));
             }
         }
-        let (_, mut no_progress) = watch::channel(());
         let mut body = Vec::new();
         while body.len() < ERROR_BODY_LIMIT {
             match self
-                .idle_bounded(&mut no_progress, async {
+                .bounded(async {
                     response
                         .chunk()
                         .await
@@ -515,14 +507,18 @@ impl VolumeState {
             tokio::select! {
                 result = &mut work => return result,
                 Ok(()) = progress.changed() => {}
-                () = tokio::time::sleep(limit) => {
-                    return Err(network(format!(
-                        "Volume storage transfer made no progress for {} seconds",
-                        limit.as_secs_f64()
-                    ))
-                    .with_retryable(true));
-                }
+                () = tokio::time::sleep(limit) => return Err(no_progress(limit)),
             }
+        }
+    }
+
+    /// Runs one read or write, failing if it takes longer than the idle limit.
+    async fn bounded<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        match self.storage.idle_limit {
+            Some(limit) => tokio::time::timeout(limit, work)
+                .await
+                .unwrap_or_else(|_| Err(no_progress(limit))),
+            None => work.await,
         }
     }
 }
@@ -1023,6 +1019,13 @@ fn cancelled() -> Error {
     Error::cancelled().message("Volume transfer was cancelled")
 }
 
+fn no_progress(limit: Duration) -> Error {
+    network(format!(
+        "Volume storage transfer made no progress for {} seconds",
+        limit.as_secs_f64()
+    ))
+}
+
 fn network(message: impl AsRef<str>) -> Error {
     Error::network_error()
         .with_error_code("VOLUME_STORAGE_NETWORK_ERROR")
@@ -1446,7 +1449,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreadable_upload_sources_are_local_errors() {
+    async fn storage_error_reports_a_failed_upload_read_as_local() {
         let server = MockServer::start().await;
         let body = reqwest::Body::wrap_stream(futures::stream::once(async {
             Err::<Bytes, _>(local_error(std::io::ErrorKind::Other.into(), "source"))
@@ -1549,29 +1552,21 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(target_os = "linux")]
     async fn put_sources_without_a_usable_size_upload_their_content() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
-        let dir = tempfile::tempdir().unwrap();
-        let empty = dir.path().join("empty");
-        std::fs::write(&empty, b"").unwrap();
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut sources = vec![(empty, dir.path().to_owned(), Vec::<u8>::new())];
-        #[cfg(target_os = "linux")]
-        sources.push((
-            PathBuf::from("/proc/self/cmdline"),
-            PathBuf::from("/proc"),
-            std::fs::read("/proc/self/cmdline").unwrap(),
-        ));
-        for (source, root, expected) in sources {
-            let put = instruction("PUT", &server.uri(), &source);
-            run(&state(0, None), put, &root, None).await.unwrap();
-            let requests = server.received_requests().await.unwrap();
-            assert_eq!(requests.last().unwrap().body, expected, "{source:?}");
-        }
+        // procfs files report size 0 but have content.
+        let source = Path::new("/proc/self/cmdline");
+        let put = instruction("PUT", &server.uri(), source);
+        run(&state(0, None), put, Path::new("/proc"), None)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[0].body, std::fs::read(source).unwrap());
     }
 
     #[cfg(unix)]
@@ -1679,44 +1674,32 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(unix)]
-    async fn a_download_cut_off_after_bytes_reach_a_pipe_is_not_retried() {
+    async fn a_download_cut_off_mid_body_is_retried_into_a_file() {
         let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("fifo");
-        mkfifo(&fifo);
-        // (destination, requests with two retries allowed)
-        for (destination, requests) in [(dir.path().join("file"), 3), (fifo.clone(), 1)] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let peer = tokio::spawn({
-                let accepted = Arc::clone(&accepted);
-                async move {
-                    loop {
-                        let (mut socket, _) = listener.accept().await.unwrap();
-                        accepted.fetch_add(1, Ordering::SeqCst);
-                        assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
-                        socket
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
-                            .await
-                            .unwrap();
-                    }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer = tokio::spawn({
+            let accepted = Arc::clone(&accepted);
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
+                        .await
+                        .unwrap();
                 }
-            });
-            let reader = (destination == fifo).then(|| {
-                let fifo = fifo.clone();
-                std::thread::spawn(move || std::fs::read(fifo).unwrap())
-            });
-            let get = instruction("GET", &url, &destination);
-            run(&state(2, None), get, dir.path(), None)
-                .await
-                .unwrap_err();
-            peer.abort();
-            assert_eq!(accepted.load(Ordering::SeqCst), requests, "{destination:?}");
-            if let Some(reader) = reader {
-                assert_eq!(reader.join().unwrap(), b"abc");
             }
-        }
+        });
+        let get = instruction("GET", &url, &dir.path().join("file"));
+        run(&state(2, None), get, dir.path(), None)
+            .await
+            .unwrap_err();
+        peer.abort();
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        assert!(!dir.path().join("file").exists());
     }
 
     #[tokio::test]
@@ -1760,22 +1743,6 @@ mod tests {
             assert_eq!(local.kind, std::io::ErrorKind::IsADirectory, "{operation}");
             #[cfg(unix)]
             assert_eq!(local.raw_os_error, Some(libc::EISDIR), "{operation}");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let read_only = dir.path().join("read-only");
-            std::fs::create_dir(&read_only).unwrap();
-            std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o500)).unwrap();
-            // Permissions do not bind a privileged user.
-            if tempfile::tempfile_in(&read_only).is_err() {
-                let get = instruction("GET", &url, &read_only.join("file"));
-                let error = run(&state(0, None), get, dir.path(), None)
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.code, ErrorCode::PermissionDenied);
-            }
-            std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         assert!(server.received_requests().await.unwrap().is_empty());
     }

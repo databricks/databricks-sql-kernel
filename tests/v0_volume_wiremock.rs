@@ -285,14 +285,15 @@ async fn cancellers_and_session_close_stop_a_running_transfer() {
                     let executed = statement.submit().await.unwrap();
                     let canceller = executed.canceller();
                     let mut stream = executed.await_result().await.unwrap();
-                    // The transfer stops even after the parent statement is gone.
+                    // The transfer outlives its parent statement and, for the
+                    // canceller, the handle too.
                     drop(statement);
+                    let executed = (case == "async handle").then_some(executed);
                     let stop = async {
                         object_requested(&server).await;
-                        let error = if case == "async handle" {
-                            executed.cancel().await
-                        } else {
-                            canceller.cancel().await
+                        let error = match &executed {
+                            Some(executed) => executed.cancel().await,
+                            None => canceller.cancel().await,
                         }
                         .unwrap_err();
                         assert_eq!(error.code, ErrorCode::InvalidStatementHandle);

@@ -1303,13 +1303,6 @@ pub struct AsyncStatementCanceller {
 }
 
 impl AsyncStatementCanceller {
-    /// Stops a running Volume transfer without a server request.
-    pub fn cancel_volume_operation(&self) {
-        if let Some(volume) = &self.volume {
-            volume.cancel();
-        }
-    }
-
     /// Server-side cancel via `cancel_statement(statement_id)`.
     ///
     /// Short-circuits to `InvalidStatementHandle` (no wire round-trip)
@@ -1322,7 +1315,9 @@ impl AsyncStatementCanceller {
     /// `await_result` on the same statement. A running Volume transfer
     /// stops too, even after the parent `Statement` is dropped.
     pub async fn cancel(&self) -> Result<()> {
-        self.cancel_volume_operation();
+        if let Some(volume) = &self.volume {
+            volume.cancel();
+        }
         async {
             self.valid.check()?;
             if !self.owning {
@@ -1349,7 +1344,6 @@ impl AsyncStatementCanceller {
 
 impl Drop for ExecutedAsyncStatement {
     fn drop(&mut self) {
-        self.cancel_volume();
         if self.owning {
             self.owner_released.store(true, Ordering::Release);
             self.clear_pending_result();

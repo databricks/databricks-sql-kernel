@@ -385,6 +385,8 @@ impl Session {
         crate::client::http::check_revocation_support(&http_client_config.tls, revocation)?;
         validate_revocation_endpoint_scheme(&config, revocation)?;
         let retry_configs = build_retry_configs_for_session(&config);
+        // Volume transfers retry with the SQL settings; the CloudFetch ones
+        // disable retries because its chunk loop retries on its own.
         let storage_retry = retry_configs[&RequestCategory::Sea].clone();
         let http_client = Arc::new(
             DatabricksHttpClient::with_revocation(http_client_config, retry_configs, revocation)
