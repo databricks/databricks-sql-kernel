@@ -87,105 +87,50 @@ fn telemetry_enabled(config: &TelemetryConfig, feature_flag: Option<bool>) -> bo
 
 #[derive(Default)]
 struct PendingStatementCloses {
-    pending: AtomicBool,
-    entries: Mutex<HashMap<String, PendingStatementCloseEntry>>,
-}
-
-struct PendingStatementCloseEntry {
-    completion: tokio::sync::watch::Sender<()>,
-    remaining: usize,
+    entries: Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>,
 }
 
 impl PendingStatementCloses {
-    fn register(self: &Arc<Self>, statement_id: &str) -> PendingStatementClose {
+    fn register(self: &Arc<Self>, statement_id: &str) -> Option<PendingStatementClose> {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let entry = entries.entry(statement_id.to_owned()).or_insert_with(|| {
-            let (completion, _) = tokio::sync::watch::channel(());
-            PendingStatementCloseEntry {
-                completion,
-                remaining: 0,
-            }
-        });
-        entry.remaining += 1;
-        let completion = entry.completion.clone();
-        self.pending.store(true, Ordering::Release);
-        PendingStatementClose {
+        if entries.contains_key(statement_id) {
+            return None;
+        }
+        entries.insert(statement_id.to_owned(), tokio::sync::watch::channel(()).0);
+        Some(PendingStatementClose {
             registry: Arc::clone(self),
             statement_id: statement_id.to_owned(),
-            completion,
-        }
+        })
     }
 
     async fn wait(&self, statement_id: &str, budget: Duration) {
-        if !self.pending.load(Ordering::Acquire) {
-            return;
-        }
         let completion = self
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(statement_id)
-            .map(|entry| entry.completion.subscribe());
+            .map(|completion| completion.subscribe());
         if let Some(mut completion) = completion {
             let _ = tokio::time::timeout(budget, completion.changed()).await;
         }
-    }
-
-    fn clear(&self) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for entry in entries.values() {
-            entry.completion.send_replace(());
-        }
-        entries.clear();
-        self.pending.store(false, Ordering::Release);
     }
 }
 
 pub(crate) struct PendingStatementClose {
     registry: Arc<PendingStatementCloses>,
     statement_id: String,
-    completion: tokio::sync::watch::Sender<()>,
 }
 
 impl Drop for PendingStatementClose {
     fn drop(&mut self) {
-        let mut entries = self
-            .registry
+        self.registry
             .entries
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let finished = entries.get_mut(&self.statement_id).is_some_and(|entry| {
-            if !entry.completion.same_channel(&self.completion) {
-                return false;
-            }
-            entry.remaining -= 1;
-            entry.remaining == 0
-        });
-        if finished {
-            entries.remove(&self.statement_id);
-        }
-        self.registry
-            .pending
-            .store(!entries.is_empty(), Ordering::Release);
-    }
-}
-
-struct SessionCloseAttempt {
-    close_initiated: Arc<AtomicBool>,
-    delete_succeeded: Arc<AtomicBool>,
-}
-
-impl Drop for SessionCloseAttempt {
-    fn drop(&mut self) {
-        if !self.delete_succeeded.load(Ordering::Acquire) {
-            self.close_initiated.store(false, Ordering::Release);
-        }
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.statement_id);
     }
 }
 
@@ -243,11 +188,8 @@ pub(crate) struct SessionInner {
     /// side session.
     closed: AtomicBool,
 
-    /// Quiets background cleanup while closing or after successful deletion.
+    /// Quiets background cleanup once session closure starts.
     close_initiated: Arc<AtomicBool>,
-
-    /// Records successful server deletion before statement cleanup can be skipped.
-    delete_succeeded: Arc<AtomicBool>,
 
     /// Completion signals for statement closes still running in the background.
     pending_statement_closes: Arc<PendingStatementCloses>,
@@ -288,11 +230,14 @@ impl SessionInner {
         Arc::clone(&self.close_initiated)
     }
 
-    pub(crate) fn is_deleted(&self) -> bool {
-        self.delete_succeeded.load(Ordering::Acquire)
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
-    pub(crate) fn register_statement_close(&self, statement_id: &str) -> PendingStatementClose {
+    pub(crate) fn register_statement_close(
+        &self,
+        statement_id: &str,
+    ) -> Option<PendingStatementClose> {
         self.pending_statement_closes.register(statement_id)
     }
 
@@ -308,15 +253,6 @@ impl SessionInner {
         self.pending_statement_closes
             .wait(statement_id, self.statement_close_budget())
             .await;
-    }
-
-    fn mark_close_initiated(&self) -> SessionCloseAttempt {
-        self.close_initiated.store(true, Ordering::Release);
-        self.pending_statement_closes.clear();
-        SessionCloseAttempt {
-            close_initiated: Arc::clone(&self.close_initiated),
-            delete_succeeded: Arc::clone(&self.delete_succeeded),
-        }
     }
 
     /// Typed feature-flag reader for kernel-internal consumers such as
@@ -387,16 +323,10 @@ impl SessionInner {
         {
             return; // already closed / closing
         }
-        let close_attempt = self.mark_close_initiated();
+        self.close_initiated.store(true, Ordering::Release);
         let transport = Arc::clone(&self.transport);
-        let delete_succeeded = Arc::clone(&self.delete_succeeded);
-        let pending_statement_closes = Arc::clone(&self.pending_statement_closes);
         self.runtime_handle.spawn(async move {
-            let _close_attempt = close_attempt;
-            if matches!(transport.delete_session().await, Ok(true)) {
-                delete_succeeded.store(true, Ordering::Release);
-                pending_statement_closes.clear();
-            }
+            let _ = transport.delete_session().await;
         });
     }
 }
@@ -647,7 +577,6 @@ impl Session {
                 feature_flags,
                 closed: AtomicBool::new(false),
                 close_initiated: Arc::new(AtomicBool::new(false)),
-                delete_succeeded: Arc::new(AtomicBool::new(false)),
                 pending_statement_closes: Arc::default(),
                 // Autocommit defaults to on (every statement commits); a
                 // caller opts into explicit transactions via set_autocommit.
@@ -953,26 +882,19 @@ impl Session {
         if self.inner.closed.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
-        let _close_attempt = self.inner.mark_close_initiated();
+        self.inner.close_initiated.store(true, Ordering::Release);
         let span = self.inner.log_span.clone();
         async {
             let telemetry = self.inner.telemetry.connection();
             let delete_started = Instant::now();
-            match self.inner.transport.delete_session().await {
-                Ok(true) => {
-                    self.inner.delete_succeeded.store(true, Ordering::Release);
-                    self.inner.pending_statement_closes.clear();
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    telemetry.emit_operation(
-                        OperationType::DeleteSession,
-                        delete_started.elapsed(),
-                        Some(&error),
-                    );
-                    telemetry.finish().await;
-                    return Err(error);
-                }
+            if let Err(error) = self.inner.transport.delete_session().await {
+                telemetry.emit_operation(
+                    OperationType::DeleteSession,
+                    delete_started.elapsed(),
+                    Some(&error),
+                );
+                telemetry.finish().await;
+                return Err(error);
             }
             telemetry.emit_operation(OperationType::DeleteSession, delete_started.elapsed(), None);
             telemetry.finish().await;
@@ -2352,108 +2274,27 @@ mod is_open_tests {
     use super::*;
 
     #[tokio::test]
-    async fn pending_statement_closes_wait_for_every_registration() {
-        for first_finishes_first in [false, true] {
-            let registry = Arc::new(PendingStatementCloses::default());
-            let first = registry.register("statement");
-            let second = registry.register("statement");
-            let mut waiter = Box::pin(registry.wait("statement", Duration::from_secs(5)));
-            assert!(futures::poll!(&mut waiter).is_pending());
-            let (finishing, remaining) = if first_finishes_first {
-                (first, second)
-            } else {
-                (second, first)
-            };
-            drop(finishing);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), &mut waiter)
-                    .await
-                    .is_err(),
-                "a waiter must wait until every registration finishes"
-            );
-            assert!(registry.pending.load(Ordering::Acquire));
-            drop(remaining);
-            tokio::time::timeout(Duration::from_millis(100), waiter)
-                .await
-                .expect("last registration must release waiters");
-            assert!(registry.entries.lock().unwrap().is_empty());
-            assert!(!registry.pending.load(Ordering::Acquire));
-        }
-    }
-
-    #[tokio::test]
-    async fn pending_statement_closes_ignore_old_registrations_after_clear() {
+    async fn pending_statement_close_deduplicates_and_releases_waiters_on_abort() {
         let registry = Arc::new(PendingStatementCloses::default());
-        let old = registry.register("statement");
+        let pending = registry.register("statement").unwrap();
+        assert!(registry.register("statement").is_none());
         let mut waiter = Box::pin(registry.wait("statement", Duration::from_secs(5)));
         assert!(futures::poll!(&mut waiter).is_pending());
-        registry.clear();
-        tokio::time::timeout(Duration::from_millis(100), waiter)
-            .await
-            .expect("clearing must release waiters while cleanup remains alive");
-        let current = registry.register("statement");
-        let mut waiter = Box::pin(registry.wait("statement", Duration::from_secs(5)));
-        assert!(futures::poll!(&mut waiter).is_pending());
-        drop(old);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut waiter)
-                .await
-                .is_err(),
-            "old cleanup must not remove a new registration after session clear"
-        );
-        assert!(registry.pending.load(Ordering::Acquire));
-        drop(current);
-        tokio::time::timeout(Duration::from_millis(100), waiter)
-            .await
-            .expect("current cleanup must release its own waiters");
-        assert!(registry.entries.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn pending_statement_close_wait_timeout_keeps_cleanup_registered() {
-        let registry = Arc::new(PendingStatementCloses::default());
-        let pending = registry.register("statement");
-        registry.wait("statement", Duration::from_millis(5)).await;
-        assert!(registry.pending.load(Ordering::Acquire));
+        registry.wait("statement", Duration::from_millis(1)).await;
         assert_eq!(registry.entries.lock().unwrap().len(), 1);
-        drop(pending);
-        assert!(!registry.pending.load(Ordering::Acquire));
+        let cleanup = tokio::spawn(async move {
+            let _pending = pending;
+            std::future::pending::<()>().await;
+        });
+        cleanup.abort();
+        assert!(cleanup.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_millis(100), waiter)
+            .await
+            .expect("aborted cleanup must release waiters");
         assert!(registry.entries.lock().unwrap().is_empty());
+        assert!(registry.register("statement").is_some());
     }
 
-    #[tokio::test]
-    async fn pending_statement_closes_release_waiters_on_abort_and_session_close() {
-        let registry = Arc::new(PendingStatementCloses::default());
-        for abort_cleanup in [true, false] {
-            let pending = registry.register("statement");
-            assert!(registry.pending.load(Ordering::Acquire));
-            let waiting = Arc::clone(&registry);
-            let waiter = tokio::spawn(async move {
-                waiting.wait("statement", Duration::from_secs(5)).await;
-            });
-            let cleanup = tokio::spawn(async move {
-                let _pending = pending;
-                std::future::pending::<()>().await;
-            });
-            tokio::task::yield_now().await;
-            assert!(!waiter.is_finished());
-            if abort_cleanup {
-                cleanup.abort();
-                assert!(cleanup.await.unwrap_err().is_cancelled());
-            } else {
-                registry.clear();
-                assert!(!cleanup.is_finished());
-                cleanup.abort();
-                assert!(cleanup.await.unwrap_err().is_cancelled());
-            }
-            tokio::time::timeout(Duration::from_millis(100), waiter)
-                .await
-                .expect("completion or session close must wake status waiters")
-                .unwrap();
-            assert!(!registry.pending.load(Ordering::Acquire));
-            assert!(registry.entries.lock().unwrap().is_empty());
-        }
-    }
     use crate::telemetry::test_support::CapturingTelemetryExporter;
     use crate::telemetry::{TelemetryExportResult, TelemetryExporter, TelemetryRequest};
     use crate::ResultBatch;

@@ -302,8 +302,8 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
         session_config: HashMap<String, String>,
     ) -> Result<SessionInfo>;
 
-    /// Close the session, reporting whether the server accepted the deletion.
-    async fn delete_session(&self) -> Result<bool>;
+    /// Close the session.
+    async fn delete_session(&self) -> Result<()>;
 
     // --- Statement Execution ---
 

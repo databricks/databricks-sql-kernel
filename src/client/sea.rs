@@ -1259,7 +1259,7 @@ impl Transport for SeaRestTransport {
         })
     }
 
-    async fn delete_session(&self) -> Result<bool> {
+    async fn delete_session(&self) -> Result<()> {
         let route = self.session_route.get().ok_or_else(|| {
             Error::invalid_state().message("SQL transport has not created a session")
         })?;
@@ -1297,11 +1297,10 @@ impl Transport for SeaRestTransport {
                 error = %e,
                 "delete_session failed after HTTP retries; server-side session will be reclaimed by idle timeout"
             );
-            Ok(false)
         } else {
             debug!("Deleted session at {}", url);
-            Ok(true)
         }
+        Ok(())
     }
 
     async fn execute_statement(

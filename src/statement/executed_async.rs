@@ -1266,10 +1266,12 @@ impl ExecutedAsyncStatement {
             return;
         }
         let close_initiated = self.session.close_initiated_flag();
-        if self.session.is_deleted() {
+        if self.session.is_closed() {
             return;
         }
-        let pending_close = self.session.register_statement_close(&self.statement_id);
+        let Some(pending_close) = self.session.register_statement_close(&self.statement_id) else {
+            return;
+        };
         let transport = Arc::clone(self.session.transport());
         let runtime = self.session.runtime_handle().clone();
         let stmt_id = self.statement_id.clone();

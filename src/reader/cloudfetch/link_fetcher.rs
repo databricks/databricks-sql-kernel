@@ -1126,8 +1126,8 @@ mod tests {
             })
         }
 
-        async fn delete_session(&self) -> Result<bool> {
-            Ok(true)
+        async fn delete_session(&self) -> Result<()> {
+            Ok(())
         }
 
         async fn execute_statement(
