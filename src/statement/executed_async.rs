@@ -1022,7 +1022,7 @@ impl ExecutedAsyncStatement {
                 let mut stream = ResultStream::from_reader(result.reader).await?;
                 stream.attach_telemetry(self.statement_telemetry.clone());
                 stream
-                    .complete_volume(result.manifest.as_ref(), self.volume.as_ref())
+                    .complete_volume(result.manifest.as_ref(), self.volume.as_ref(), self.owning)
                     .await?;
                 // SEA carries no row count on the async status either; for a
                 // DML the count rides in the result set. Derive it once
@@ -1096,7 +1096,8 @@ impl AsyncStatementReader {
     /// Poll until terminal and return a fresh result stream.
     ///
     /// The session's polling timeout applies to this read. Timing out or
-    /// dropping the future leaves the server statement running.
+    /// dropping the future leaves the server statement and any Volume transfer
+    /// running.
     pub async fn await_result(&self) -> Result<ResultStream> {
         self.inner.await_result().await
     }

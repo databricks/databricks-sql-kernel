@@ -647,11 +647,12 @@ impl ResultStream {
 
     /// Records whether the server marked this result as a Volume PUT, GET or
     /// REMOVE and, if so, runs the transfer `volume` holds before any row is
-    /// read.
+    /// read. Dropping an `owner` call cancels the transfer.
     pub(crate) async fn complete_volume(
         &mut self,
         manifest: Option<&crate::types::sea::ResultManifest>,
         volume: Option<&Arc<crate::volume::VolumeState>>,
+        owner: bool,
     ) -> Result<()> {
         self.is_volume_operation = manifest.is_some_and(|manifest| manifest.is_volume_operation);
         let Some(volume) = volume.filter(|_| self.is_volume_operation) else {
@@ -661,7 +662,7 @@ impl ResultStream {
             .peek_first_batch()
             .await
             .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
-        let result = volume.complete(instruction).await;
+        let result = volume.complete(instruction, owner).await;
         if let Err(error) = &result {
             self.finalize_telemetry(Some(error));
         }

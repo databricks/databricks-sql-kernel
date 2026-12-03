@@ -482,7 +482,7 @@ impl Statement {
             let mut result_stream = ResultStream::from_reader(result.reader).await?;
             result_stream.attach_telemetry(telemetry_for_body.clone());
             result_stream
-                .complete_volume(result.manifest.as_ref(), Some(&volume))
+                .complete_volume(result.manifest.as_ref(), Some(&volume), true)
                 .await?;
             // SEA puts no row count on the status envelope; for a DML it
             // returns the count as the result set. If the server didn't
@@ -733,7 +733,7 @@ impl Statement {
                     let mut result_stream = ResultStream::from_reader(result.reader).await?;
                     result_stream.attach_telemetry(telemetry_for_body.clone());
                     result_stream
-                        .complete_volume(result.manifest.as_ref(), Some(&volume))
+                        .complete_volume(result.manifest.as_ref(), Some(&volume), true)
                         .await?;
                     let mut status = result.status;
                     let parameter_set_count = exec_params.parameter_sets.len();

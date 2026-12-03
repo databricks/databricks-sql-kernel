@@ -405,7 +405,7 @@ mod tests {
         ));
         let volume = storage.transfer_state(Some(Default::default()));
         let error = stream
-            .complete_volume(Some(&manifest), Some(&volume))
+            .complete_volume(Some(&manifest), Some(&volume), true)
             .await
             .unwrap_err();
 

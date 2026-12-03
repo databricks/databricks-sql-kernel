@@ -24,13 +24,13 @@ use crate::kernel_error::{Error, LocalFileError, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::DataType;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, RETRY_AFTER};
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use std::io::Seek;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{watch, OnceCell};
@@ -67,11 +67,11 @@ const PIPE_READER_POLL: Duration = Duration::from_millis(50);
 /// [`HttpConfig::request_timeout`](crate::HttpConfig::request_timeout): a
 /// transfer fails after that long without progress.
 ///
-/// Cancelling the execution stops the transfer but cannot undo a PUT or REMOVE
-/// that storage already applied. A GET whose download is already being copied
-/// into an existing file finishes that copy; if the call is dropped meanwhile,
-/// the copy keeps running after the call returns, and later calls for that
-/// execution report `Cancelled`.
+/// Cancelling the execution stops the transfer, and so does dropping a call
+/// that waits on it, unless an [`AsyncStatementReader`](crate::AsyncStatementReader)
+/// made the call. Stopping cannot undo a PUT or REMOVE that storage already
+/// applied, and a GET whose download is already being copied into an existing
+/// file finishes that copy.
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct VolumeOptions {
@@ -158,8 +158,7 @@ impl Storage {
             options,
             input_bytes: std::sync::Mutex::new(input_bytes),
             cancellation: self.cancellation.child_token(),
-            outcome: OnceCell::new(),
-            started: AtomicBool::new(false),
+            outcome: OnceLock::new(),
         })
     }
 
@@ -176,13 +175,7 @@ impl Storage {
     }
 }
 
-struct AbortOnDrop(tokio::task::AbortHandle);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
+type Outcome = Shared<BoxFuture<'static, Result<()>>>;
 
 /// One execution's transfer. Every result stream of the execution shares it,
 /// so the transfer runs at most once.
@@ -192,10 +185,8 @@ pub(crate) struct VolumeState {
     /// Taken when the transfer starts, so the upload does not outlive it.
     input_bytes: std::sync::Mutex<Option<Bytes>>,
     cancellation: CancellationToken,
-    outcome: OnceCell<Result<()>>,
-    /// Set when a transfer starts. A call abandoned mid-transfer caches
-    /// nothing, and the transfer must not run again.
-    started: AtomicBool,
+    /// The spawned transfer. Every call waits on it, and only cancellation stops it.
+    outcome: OnceLock<Outcome>,
 }
 
 impl VolumeState {
@@ -203,63 +194,74 @@ impl VolumeState {
         self.cancellation.cancel();
     }
 
-    /// Runs the transfer `instruction` describes, once per execution.
+    /// Runs the transfer `instruction` describes, once per execution. Dropping an
+    /// `owner` call cancels the transfer; dropping any other call leaves it running.
     pub(crate) async fn complete(
         self: &Arc<Self>,
         instruction: Result<Option<RecordBatch>>,
+        owner: bool,
     ) -> Result<()> {
         let Some(options) = &self.options else {
             return Ok(());
         };
-        if let Some(outcome) = self.outcome.get() {
-            return outcome.clone();
+        let outcome = match self.outcome.get() {
+            Some(outcome) => outcome.clone(),
+            None => {
+                // Nothing before the transfer is kept: another result stream of the
+                // execution may still read the instruction.
+                let batch =
+                    instruction?.ok_or_else(|| invalid("Missing Volume instruction row"))?;
+                let instruction = Instruction::decode(&batch)?;
+                self.outcome
+                    .get_or_init(|| self.spawn(instruction, options.clone()))
+                    .clone()
+            }
+        };
+        let cancel_on_drop = owner.then(|| self.cancellation.clone().drop_guard());
+        let outcome = outcome.await;
+        if let Some(guard) = cancel_on_drop {
+            guard.disarm();
         }
-        // Nothing before the transfer is cached: another result stream of the
-        // execution may still read the instruction.
-        let batch = instruction?.ok_or_else(|| invalid("Missing Volume instruction row"))?;
-        let instruction = Instruction::decode(&batch)?;
-        self.outcome
-            .get_or_init(|| async {
-                if self.started.swap(true, Ordering::AcqRel) {
-                    return Err(cancelled());
-                }
-                let input_bytes = self
-                    .input_bytes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                if matches!(instruction.operation, Operation::Put(None)) && input_bytes.is_none() {
-                    return Err(Error::invalid_argument()
-                        .message("A Volume PUT of __input_stream__ needs input bytes"));
-                }
-                // On the session runtime's threads, which kernel-owned runtimes set to
-                // block SIGPIPE, a pipe whose reader exits fails the write instead of
-                // killing the host.
-                let (state, options) = (Arc::clone(self), options.clone());
-                let mut task = self
-                    .storage
-                    .runtime
-                    .spawn(async move { state.transfer(instruction, &options, input_bytes).await });
-                let _abort = AbortOnDrop(task.abort_handle());
-                let local = tokio::select! {
-                    biased;
-                    _ = self.cancellation.cancelled() => {
-                        // Waiting for the aborted transfer to drop removes a new GET
-                        // destination before the call returns.
-                        task.abort();
-                        let _ = (&mut task).await;
-                        return Err(cancelled());
-                    }
-                    joined = &mut task => joined.map_err(|e| {
-                        Error::internal().message(format!("Volume transfer failed: {e}"))
-                    })??,
-                };
-                // Copying a download into an existing file cannot be stopped midway, so
-                // it runs to the end and the outcome reports the file it left.
-                local.publish().await
+        outcome
+    }
+
+    fn spawn(self: &Arc<Self>, instruction: Instruction, options: VolumeOptions) -> Outcome {
+        let state = Arc::clone(self);
+        // On the session runtime's threads, which kernel-owned runtimes set to
+        // block SIGPIPE, a pipe whose reader exits fails the write instead of
+        // killing the host.
+        let task = self
+            .storage
+            .runtime
+            .spawn(async move { state.run(instruction, &options).await });
+        async move {
+            task.await.unwrap_or_else(|e| {
+                Err(Error::internal().message(format!("Volume transfer failed: {e}")))
             })
-            .await
-            .clone()
+        }
+        .boxed()
+        .shared()
+    }
+
+    async fn run(&self, instruction: Instruction, options: &VolumeOptions) -> Result<()> {
+        let input_bytes = self
+            .input_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if matches!(instruction.operation, Operation::Put(None)) && input_bytes.is_none() {
+            return Err(Error::invalid_argument()
+                .message("A Volume PUT of __input_stream__ needs input bytes"));
+        }
+        // Stopping the transfer drops it, which removes a new GET destination.
+        let local = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => return Err(cancelled()),
+            local = self.transfer(instruction, options, input_bytes) => local?,
+        };
+        // Copying a download into an existing file cannot be stopped midway, so
+        // it runs to the end and the outcome reports the file it left.
+        local.publish().await
     }
 
     async fn transfer(
@@ -1056,7 +1058,7 @@ mod tests {
     }
 
     async fn run(storage: &Arc<Storage>, batch: RecordBatch, root: &Path) -> Result<()> {
-        state(storage, root).complete(Ok(Some(batch))).await
+        state(storage, root).complete(Ok(Some(batch)), true).await
     }
 
     /// An instruction row as the server sends it, with headers as a map.
@@ -1186,12 +1188,15 @@ mod tests {
         let put = instruction("PUT", &server.uri(), Path::new("__input_stream__"));
         let storage = storage(0, None);
         let without = storage.transfer_state(Some(VolumeOptions::default()));
-        let error = without.complete(Ok(Some(put.clone()))).await.unwrap_err();
+        let error = without
+            .complete(Ok(Some(put.clone())), true)
+            .await
+            .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         let bytes = Bytes::from(b"caller bytes".to_vec());
         let options = VolumeOptions::default().with_input_bytes(bytes.clone());
         let with = storage.transfer_state(Some(options));
-        with.complete(Ok(Some(put))).await.unwrap();
+        with.complete(Ok(Some(put)), true).await.unwrap();
         // The finished transfer no longer holds the upload.
         assert!(bytes.is_unique());
     }
@@ -1232,10 +1237,10 @@ mod tests {
         mount(&server, "DELETE", "/", ResponseTemplate::new(200)).await;
         let dir = tempfile::tempdir().unwrap();
         let state = state(&storage(0, None), dir.path());
-        let read = state.complete(Err(Error::network_error())).await;
+        let read = state.complete(Err(Error::network_error()), true).await;
         assert!(read.is_err());
         state
-            .complete(Ok(Some(remove(&server.uri()))))
+            .complete(Ok(Some(remove(&server.uri()))), true)
             .await
             .unwrap();
     }
@@ -1288,7 +1293,7 @@ mod tests {
             let options = VolumeOptions::new(Vec::new(), remove_not_found_is_success);
             let result = storage
                 .transfer_state(Some(options))
-                .complete(Ok(Some(remove(&server.uri()))))
+                .complete(Ok(Some(remove(&server.uri()))), true)
                 .await;
             assert_eq!(result.is_ok(), remove_not_found_is_success);
         }
@@ -1587,7 +1592,7 @@ mod tests {
             async move {
                 loop {
                     let (mut socket, _) = listener.accept().await.unwrap();
-                    accepted.fetch_add(1, Ordering::SeqCst);
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
                     socket
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
@@ -1599,7 +1604,7 @@ mod tests {
         let get = instruction("GET", &url, &dir.path().join("file"));
         run(&storage(2, None), get, dir.path()).await.unwrap_err();
         peer.abort();
-        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert!(!dir.path().join("file").exists());
     }
 
@@ -1707,7 +1712,7 @@ mod tests {
             })
         };
         let get = instruction("GET", &server.uri(), &destination);
-        state.complete(Ok(Some(get))).await.unwrap();
+        state.complete(Ok(Some(get)), true).await.unwrap();
         watcher.join().unwrap();
         assert_eq!(std::fs::read(&destination).unwrap().len(), body.len());
     }
@@ -1732,7 +1737,7 @@ mod tests {
             let state = state(&storage(0, None), dir.path());
             let requested = requested(&server);
             tokio::time::timeout(Duration::from_secs(10), async {
-                let transfer = state.complete(Ok(Some(get.clone())));
+                let transfer = state.complete(Ok(Some(get.clone())), true);
                 if abandon {
                     tokio::select! {
                         result = transfer => panic!("transfer finished early: {result:?}"),
@@ -1748,7 +1753,7 @@ mod tests {
             })
             .await
             .unwrap();
-            let repeated = state.complete(Ok(Some(get))).await.unwrap_err();
+            let repeated = state.complete(Ok(Some(get)), true).await.unwrap_err();
             assert_eq!(repeated.code, ErrorCode::Cancelled, "abandon={abandon}");
             assert_eq!(std::fs::read(&destination).unwrap(), b"old");
         }
