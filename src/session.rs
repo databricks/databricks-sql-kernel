@@ -403,13 +403,13 @@ impl Session {
         // 2. Auth provider — async because OAuth flows hit the OIDC
         //    discovery endpoint.
         let auth_provider: Arc<dyn AuthProvider> =
-            build_auth_provider(&config.auth, &host, &http_client).await?;
-        http_client.set_auth_provider(auth_provider);
+            build_auth_provider(&mut config.auth, &host, &http_client).await?;
+        http_client.set_auth_provider(Arc::clone(&auth_provider));
         // Authenticate before the feature-flag prefetch, which swallows its
         // errors: otherwise a failed token request is sent again by
-        // CreateSession. Both reuse the token cached here.
-        http_client.auth_header()?;
-        http_client.auth_extra_headers()?;
+        // CreateSession. Both reuse the token cached here; an External
+        // provider hands these headers to the first request instead.
+        auth_provider.preflight().await?;
 
         // 3. Transport. Two-phase: the result-reader factory needs a
         //    reference back to the transport, which owns the factory via
@@ -1427,10 +1427,23 @@ fn resolve_u2m_bundle(
 /// Build the auth provider for a given [`AuthConfig`]. `host` is the
 /// workspace URL — used for OIDC discovery on M2M / U2M flows.
 async fn build_auth_provider(
-    auth: &AuthConfig,
+    auth: &mut AuthConfig,
     host: &str,
     http_client: &Arc<DatabricksHttpClient>,
 ) -> Result<Arc<dyn AuthProvider>> {
+    // A host-supplied provider runs per request and is not wrapped by the
+    // kernel federation exchange: a host that federates does it in its own
+    // provider, so wrapping it here would exchange twice. The session takes
+    // the provider; the config keeps a placeholder for telemetry.
+    if let AuthConfig::External(provider) = auth {
+        let provider = std::mem::replace(
+            provider,
+            Box::new(crate::auth::external::ConsumedTokenProvider),
+        );
+        return Ok(Arc::new(crate::auth::external::ExternalAuthProvider::new(
+            provider,
+        )));
+    }
     // Build the base provider for the configured auth flow, then wrap it with
     // mandatory OIDC token exchange (BYOT federation). The wrapper is a no-op
     // for non-JWT and same-host-issuer tokens, so it is safe to apply
@@ -1601,8 +1614,10 @@ async fn build_base_auth_provider(
         }
         AuthConfig::OAuthFederation { .. } => Err(Error::invalid_argument()
             .message("AuthConfig::OAuthFederation is reserved for v0.1; not yet wired")),
-        AuthConfig::External(_) => Err(Error::invalid_argument()
-            .message("AuthConfig::External is reserved; v0 wires PAT + OAuthM2M + OAuthU2M only")),
+        AuthConfig::External(_) => {
+            Err(Error::invalid_state()
+                .message("AuthConfig::External is built by build_auth_provider"))
+        }
     }
 }
 

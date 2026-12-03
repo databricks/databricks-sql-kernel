@@ -131,9 +131,8 @@ export interface NamedTypedValueInput {
  * `'OAuthM2m'`, `'OAuthU2m'`, `'AzureSpM2m'`).
  *
  * Mirrors the kernel [`AuthConfig`] variants this binding supports.
- * `OAuthFederation` / `External` are intentionally not exposed yet — the
- * kernel marks federation as not-yet-implemented and `External` is a
- * Rust-trait escape hatch with no JS-callback bridge.
+ * `OAuthFederation` is intentionally not exposed yet — the kernel marks
+ * federation as not-yet-implemented.
  */
 export const enum AuthMode {
   /** Personal access token (`token`). */
@@ -159,7 +158,12 @@ export const enum AuthMode {
    * `azureWorkspaceResourceId` is set — additionally sends the SP
    * management token for an RBAC-only service principal.
    */
-  AzureSpM2m = 'AzureSpM2m'
+  AzureSpM2m = 'AzureSpM2m',
+  /**
+   * Caller-supplied credentials: the `headerProvider` passed to
+   * `openSession`, called once per authenticated request.
+   */
+  External = 'External'
 }
 /**
  * A single extra HTTP header as an explicit `{ name, value }` pair.
@@ -241,7 +245,7 @@ export interface ConnectionOptions {
   authMode?: AuthMode
   /**
    * Personal access token. Required (and non-empty) for
-   * [`AuthMode::Pat`]; ignored otherwise.
+   * [`AuthMode::Pat`]; rejected for [`AuthMode::External`], ignored otherwise.
    */
   token?: string
   /**
@@ -654,10 +658,17 @@ export interface ConnectionOptions {
  * `options.auth_mode` (PAT / OAuth M2M / OAuth U2M) — see
  * [`build_auth_config`].
  *
+ * `headerProvider` is required for, and only allowed with, `authMode`
+ * `External`. It is an async function returning `HeaderEntry[]` (usually an
+ * `Authorization` entry plus any extra headers), called once per
+ * authenticated request with no caching; the kernel's token-federation
+ * exchange does not run for it. A rejection fails that request. Conflicting
+ * token, OAuth, JWT, Azure, federation or token-cache options are rejected.
+ *
  * The JS-visible name is `openSession` (napi-rs converts snake_case
  * to camelCase for free functions).
  */
-export declare function openSession(options: ConnectionOptions): Promise<Connection>
+export declare function openSession(options: ConnectionOptions, headerProvider?: (() => Promise<Array<HeaderEntry>>) | undefined | null): Promise<Connection>
 /**
  * One kernel log event, as handed to JS. `level` is a lower-case string
  * (`error`/`warn`/`info`/`debug`/`trace`) the Node side maps onto its

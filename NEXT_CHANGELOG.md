@@ -22,6 +22,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
   if the host has credentials, a path, query or fragment.
 - `ProxyConfig.url`, the Rust ADBC driver's `adbc.databricks.proxy.url`,
   `HTTPS_PROXY` and `ALL_PROXY` accept SOCKS4 and SOCKS5 proxy URLs.
+- Custom credentials providers: `AuthConfig::External` and the C ABI
+  `kernel_session_config_set_auth_external` call the caller's provider for the
+  auth headers of every request, so the host can refresh credentials.
 - Volume `PUT`, `GET` and `REMOVE`: with `StatementSpec::volume` set, executing
   a statement the server marks as a Volume operation also runs its file
   transfer. Local paths, with symlinks resolved, must be inside the caller's

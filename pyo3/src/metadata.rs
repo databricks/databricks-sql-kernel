@@ -41,11 +41,13 @@
 //! The outer-scaffolding macro is where the win lives; the inner
 //! conversions stay explicit and grep-able.
 
+use crate::auth::ProviderLink;
 use crate::result_stream::ResultStream;
 use crate::runtime::KernelRuntime;
 use databricks_sql_kernel::metadata_v0::exact_catalog_and_pattern;
 use databricks_sql_kernel::{Identifier, LikePattern, Metadata as KMetadata};
 use pyo3::prelude::*;
+use pyo3::{PyTraverseError, PyVisit};
 use std::sync::Arc;
 
 /// Python-facing metadata handle.
@@ -57,11 +59,24 @@ use std::sync::Arc;
 pub(crate) struct Metadata {
     inner: KMetadata,
     runtime: Arc<KernelRuntime>,
+    provider: ProviderLink,
 }
 
 impl Metadata {
-    pub(crate) fn new(inner: KMetadata, runtime: Arc<KernelRuntime>) -> Self {
-        Self { inner, runtime }
+    pub(crate) fn new(
+        inner: KMetadata,
+        runtime: Arc<KernelRuntime>,
+        provider: ProviderLink,
+    ) -> Self {
+        Self {
+            inner,
+            runtime,
+            provider,
+        }
+    }
+
+    fn stream(&self, py: Python<'_>, stream: databricks_sql_kernel::ResultStream) -> ResultStream {
+        ResultStream::new(stream, self.runtime.clone(), self.provider.clone_ref(py))
     }
 }
 
@@ -70,10 +85,18 @@ impl Metadata {
 
 #[pymethods]
 impl Metadata {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.provider.traverse(&visit)
+    }
+
+    fn __clear__(&mut self) {
+        self.provider.clear();
+    }
+
     /// All catalogs visible to the session.
     fn list_catalogs(&self, py: Python<'_>) -> PyResult<ResultStream> {
         let stream = run_kernel_block!(py, self.runtime, { self.inner.list_catalogs().await })?;
-        Ok(ResultStream::new(stream, self.runtime.clone()))
+        Ok(self.stream(py, stream))
     }
 
     /// Schemas filtered by catalog (exact) and schema name pattern. An empty
@@ -89,7 +112,7 @@ impl Metadata {
             let (cat, pat) = exact_catalog_and_pattern(&catalog, &schema_pattern)?;
             self.inner.list_schemas(cat, pat).await
         })?;
-        Ok(ResultStream::new(stream, self.runtime.clone()))
+        Ok(self.stream(py, stream))
     }
 
     /// Tables filtered by catalog (**pattern**), schema (pattern),
@@ -121,7 +144,7 @@ impl Metadata {
             let types_slice: Option<&[&str]> = types_owned.as_deref();
             self.inner.list_tables(cat, sch, tbl, types_slice).await
         })?;
-        Ok(ResultStream::new(stream, self.runtime.clone()))
+        Ok(self.stream(py, stream))
     }
 
     /// Columns of tables matching the filter. `catalog = None` emits
@@ -143,7 +166,7 @@ impl Metadata {
             let col = LikePattern::from_opt(&column_pattern)?;
             self.inner.list_columns(cat, sch, tbl, col).await
         })?;
-        Ok(ResultStream::new(stream, self.runtime.clone()))
+        Ok(self.stream(py, stream))
     }
 
     /// Primary keys for the given table. All identifiers are exact.
@@ -161,7 +184,7 @@ impl Metadata {
             let tbl = Identifier::new(&table)?;
             self.inner.primary_keys(cat, sch, tbl).await
         })?;
-        Ok(ResultStream::new(stream, self.runtime.clone()))
+        Ok(self.stream(py, stream))
     }
 
     /// Foreign-key relationships. The foreign side must be fully
@@ -190,7 +213,7 @@ impl Metadata {
             let ft = Some(Identifier::new(&foreign_table)?);
             self.inner.foreign_keys(pc, ps, pt, fc, fs, ft).await
         })?;
-        Ok(ResultStream::new(stream, self.runtime.clone()))
+        Ok(self.stream(py, stream))
     }
 
     /// Functions visible to the session.
@@ -208,7 +231,7 @@ impl Metadata {
             let nam = LikePattern::from_opt(&name_pattern)?;
             self.inner.functions(cat, sch, nam).await
         })?;
-        Ok(ResultStream::new(stream, self.runtime.clone()))
+        Ok(self.stream(py, stream))
     }
 
     /// Procedures visible to the session.
@@ -226,19 +249,19 @@ impl Metadata {
             let nam = LikePattern::from_opt(&name_pattern)?;
             self.inner.procedures(cat, sch, nam).await
         })?;
-        Ok(ResultStream::new(stream, self.runtime.clone()))
+        Ok(self.stream(py, stream))
     }
 
     /// SQL data types supported by the workspace. No filters; no
     /// wire call (static in-memory result).
     fn type_info(&self, py: Python<'_>) -> PyResult<ResultStream> {
         let stream = run_kernel_block!(py, self.runtime, { self.inner.type_info().await })?;
-        Ok(ResultStream::new(stream, self.runtime.clone()))
+        Ok(self.stream(py, stream))
     }
 
     /// All table types. No wire call.
     fn table_types(&self, py: Python<'_>) -> PyResult<ResultStream> {
         let stream = run_kernel_block!(py, self.runtime, { self.inner.table_types().await })?;
-        Ok(ResultStream::new(stream, self.runtime.clone()))
+        Ok(self.stream(py, stream))
     }
 }

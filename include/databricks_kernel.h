@@ -243,8 +243,8 @@ typedef struct kernel_result_stream_canceller_t kernel_result_stream_canceller_t
  *
  * Build a config, set exactly one connection form and exactly one auth
  * form, then hand it to `kernel_session_open` (which consumes it). Only
- * PAT, OAuth M2M, and OAuth U2M (interactive browser flow) auth are
- * exposed over the C ABI.
+ * PAT, OAuth M2M, OAuth U2M (interactive browser flow) and a host
+ * credentials callback are exposed over the C ABI.
  */
 KernelStatusCode kernel_session_config_new(KernelSessionConfig** out);
 void kernel_session_config_free(KernelSessionConfig* config);
@@ -324,6 +324,38 @@ KernelStatusCode kernel_session_config_set_auth_azure_sp(KernelSessionConfig* co
                                                          const char* azure_client_secret,
                                                          const char* azure_tenant_id,
                                                          const char* azure_workspace_resource_id);
+
+/* Host credentials callback. The kernel calls `callback` once per
+ * authenticated request (retries included, no kernel cache). The callback adds
+ * headers with kernel_auth_headers_add (usually `Authorization` plus any extra
+ * headers), which replace custom headers of the same name, and returns 0. Any
+ * other return fails that request with
+ * KernelStatusCode_Unauthenticated and no retry; call
+ * kernel_auth_headers_set_error first to give the reason (no credentials). The
+ * kernel copies every string before the callback returns. Values with CR, LF or
+ * NUL fail the request; User-Agent, Content-Type, Content-Length, Host,
+ * Transfer-Encoding, Connection, Accept-Encoding, x-databricks-org-id and the
+ * per-request x-databricks-metadata-operation-type,
+ * x-databricks-sea-can-run-fully-sync and
+ * x-databricks-require-thrift-native-metadata are ignored. The
+ * kernel's token-federation exchange does not run for this mode, and
+ * set_identity_federation_client_id does not apply to it.
+ *
+ * The callback runs on kernel threads, possibly concurrently, and must not call
+ * kernel entry points other than kernel_auth_headers_*. `release` (may be NULL)
+ * is called exactly once with `user_data` when the kernel no longer needs it:
+ * after the session is closed and dropped, when the config is freed without
+ * opening, or when a later set_auth_* call replaces this one. */
+typedef struct KernelAuthHeaders KernelAuthHeaders;
+typedef int32_t (*KernelAuthHeadersCallback)(void* user_data, KernelAuthHeaders* headers);
+typedef void (*KernelAuthReleaseCallback)(void* user_data);
+KernelStatusCode kernel_session_config_set_auth_external(KernelSessionConfig* config,
+                                                         KernelAuthHeadersCallback callback,
+                                                         KernelAuthReleaseCallback release,
+                                                         void* user_data);
+KernelStatusCode kernel_auth_headers_add(KernelAuthHeaders* headers, const char* name,
+                                         const char* value);
+KernelStatusCode kernel_auth_headers_set_error(KernelAuthHeaders* headers, const char* message);
 
 /* Optional SP-wide Workload Identity Federation client id used by mandatory
  * token exchange. Unset selects BYOT / account-wide WIF. */

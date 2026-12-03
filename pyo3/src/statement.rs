@@ -19,6 +19,7 @@
 //! (async-consumption). The fetch surface on `ExecutedStatement`
 //! returns Arrow record batches as pyarrow values.
 
+use crate::auth::ProviderLink;
 use crate::errors::to_py_err;
 use crate::executed_async::ExecutedAsyncStatement;
 use crate::fetch;
@@ -32,6 +33,7 @@ use databricks_sql_kernel::{
 };
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
+use pyo3::{PyTraverseError, PyVisit};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_util::bytes::Bytes;
@@ -44,6 +46,7 @@ use tokio_util::bytes::Bytes;
 #[pyclass(name = "Statement")]
 pub(crate) struct Statement {
     inner: Option<StatementInner>,
+    provider: ProviderLink,
 }
 
 struct StatementInner {
@@ -52,15 +55,28 @@ struct StatementInner {
 }
 
 impl Statement {
-    pub(crate) fn new(stmt: KStatement, runtime: Arc<KernelRuntime>) -> Self {
+    pub(crate) fn new(
+        stmt: KStatement,
+        runtime: Arc<KernelRuntime>,
+        provider: ProviderLink,
+    ) -> Self {
         Self {
             inner: Some(StatementInner { stmt, runtime }),
+            provider,
         }
     }
 }
 
 #[pymethods]
 impl Statement {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.provider.traverse(&visit)
+    }
+
+    fn __clear__(&mut self) {
+        self.provider.clear();
+    }
+
     /// Set the SQL text to execute. Replaces any previously-set SQL.
     fn set_sql(&mut self, sql: String) -> PyResult<()> {
         let inner = alive_mut!(self, "Statement");
@@ -247,11 +263,12 @@ impl Statement {
     /// Obtain a canceller **before** calling `execute()`; once the
     /// server issues the statement id mid-execute, `canceller.cancel()`
     /// reaches it. Cheap; safe to call from another thread.
-    fn canceller(&self) -> PyResult<StatementCanceller> {
+    fn canceller(&self, py: Python<'_>) -> PyResult<StatementCanceller> {
         let inner = alive!(self, "Statement");
         Ok(StatementCanceller {
             inner: inner.stmt.canceller(),
             runtime: inner.runtime.clone(),
+            provider: self.provider.clone_ref(py),
         })
     }
 
@@ -264,6 +281,7 @@ impl Statement {
     /// in-flight future is dropped, firing the kernel's mid-execute
     /// cancel guard so the server-side statement is cancelled too.
     fn execute(&mut self, py: Python<'_>) -> PyResult<ExecutedStatement> {
+        let provider = self.provider.clone_ref(py);
         let inner = alive_mut!(self, "Statement");
         let runtime = inner.runtime.clone();
         tracing::debug!(
@@ -271,7 +289,7 @@ impl Statement {
             "Statement.execute: running statement synchronously (GIL released, interruptible)"
         );
         let exec = run_kernel_interruptible!(py, &runtime, inner.stmt.execute())?;
-        Ok(ExecutedStatement::new(exec, runtime))
+        Ok(ExecutedStatement::new(exec, runtime, provider))
     }
 
     /// Submit-and-return. Sends `ExecuteStatement` with
@@ -283,6 +301,7 @@ impl Statement {
     /// Use this path when the caller needs a poll/cancel handle instead of
     /// waiting synchronously for a terminal state.
     fn submit(&mut self, py: Python<'_>) -> PyResult<ExecutedAsyncStatement> {
+        let provider = self.provider.clone_ref(py);
         let inner = alive_mut!(self, "Statement");
         let runtime = inner.runtime.clone();
         tracing::debug!(
@@ -290,7 +309,7 @@ impl Statement {
             "Statement.submit: submitting statement async (GIL released)"
         );
         let exec = run_kernel!(py, runtime, inner.stmt.submit())?;
-        Ok(ExecutedAsyncStatement::new(exec, runtime))
+        Ok(ExecutedAsyncStatement::new(exec, runtime, provider))
     }
 
     /// Explicit close — cancels and closes any executed handle this
@@ -338,6 +357,7 @@ pub(crate) struct ExecutedStatement {
     /// survives `close()`, like `statement_id` / `schema`. The connector
     /// surfaces this as `cursor.rowcount`.
     num_modified_rows: Option<i64>,
+    provider: ProviderLink,
 }
 
 struct ExecutedInner {
@@ -347,7 +367,7 @@ struct ExecutedInner {
 }
 
 impl ExecutedStatement {
-    fn new(exec: KExecutedStatement, runtime: Arc<KernelRuntime>) -> Self {
+    fn new(exec: KExecutedStatement, runtime: Arc<KernelRuntime>, provider: ProviderLink) -> Self {
         let statement_id = exec.statement_id().to_owned();
         let schema = exec.schema();
         let num_modified_rows = exec.num_modified_rows();
@@ -355,6 +375,7 @@ impl ExecutedStatement {
             statement_id,
             schema,
             num_modified_rows,
+            provider,
             inner: Some(ExecutedInner {
                 exec,
                 runtime,
@@ -366,6 +387,14 @@ impl ExecutedStatement {
 
 #[pymethods]
 impl ExecutedStatement {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.provider.traverse(&visit)
+    }
+
+    fn __clear__(&mut self) {
+        self.provider.clear();
+    }
+
     #[getter]
     fn statement_id(&self) -> &str {
         &self.statement_id
@@ -487,10 +516,19 @@ impl ExecutedStatement {
 pub(crate) struct StatementCanceller {
     inner: KStatementCanceller,
     runtime: Arc<KernelRuntime>,
+    provider: ProviderLink,
 }
 
 #[pymethods]
 impl StatementCanceller {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.provider.traverse(&visit)
+    }
+
+    fn __clear__(&mut self) {
+        self.provider.clear();
+    }
+
     /// Server-side cancel of the in-flight statement.
     ///
     /// No-op if nothing has executed yet, or the query is still in its

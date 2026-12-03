@@ -630,9 +630,11 @@ pub enum AuthConfig {
         audience: String,
     },
 
-    /// Caller-supplied token provider for custom auth flows. The
-    /// kernel calls [`TokenProvider::token`] whenever it needs an
-    /// Authorization header.
+    /// Caller-supplied credentials provider for custom auth flows. The
+    /// kernel calls [`TokenProvider::headers`] (by default `Authorization:
+    /// Bearer <token()>`) on every authenticated request and does not cache
+    /// the result. The kernel's token-federation exchange does not wrap this
+    /// variant: a host that federates does so inside its own provider.
     External(Box<dyn TokenProvider>),
 }
 
@@ -824,16 +826,64 @@ impl AuthConfig {
 /// mechanism (Azure AD MSAL, GCP ADC, AWS STS exchange, …) into the
 /// kernel without the kernel needing to know the protocol details.
 ///
-/// The kernel calls `token` whenever it needs to populate an
-/// `Authorization: Bearer …` header. Implementations should cache
-/// the token themselves and respect their own expiry; the kernel
-/// does not cache across calls.
+/// The kernel calls [`headers`](Self::headers) once per authenticated
+/// HTTP request. Implementations should cache the token themselves and
+/// respect their own expiry; the kernel does not cache across calls.
 #[async_trait::async_trait]
 pub trait TokenProvider: Send + Sync {
-    /// Return a fresh access token. Called once per HTTP request
-    /// that needs authentication; implementations are expected to
-    /// cache and refresh internally.
+    /// Return a fresh access token. Used by the default
+    /// [`headers`](Self::headers); implementations are expected to cache
+    /// and refresh internally.
     async fn token(&self) -> crate::kernel_error::Result<String>;
+
+    /// Return the headers for one authenticated request: usually
+    /// `Authorization`, plus any extra headers the provider sends with it.
+    /// Defaults to `Authorization: Bearer <token()>`.
+    ///
+    /// Names are case-insensitive, and these headers replace configured
+    /// custom headers of the same name. Values containing CR, LF or NUL fail the
+    /// request. Headers the kernel manages (`User-Agent`, `Content-Type`,
+    /// `Content-Length`, `Host`, `Transfer-Encoding`, `Connection`,
+    /// `Accept-Encoding`, `x-databricks-org-id`, and the per-request SEA routing
+    /// headers `x-databricks-metadata-operation-type`,
+    /// `x-databricks-sea-can-run-fully-sync`, and
+    /// `x-databricks-require-thrift-native-metadata`) are ignored. An error fails
+    /// the request without a retry. External authentication is async-only.
+    async fn headers(&self) -> crate::kernel_error::Result<Vec<(String, String)>> {
+        let token = self.token().await?;
+        Ok(vec![(
+            "Authorization".to_string(),
+            format!("Bearer {token}"),
+        )])
+    }
+}
+
+/// A [`TokenProvider`] from a closure that returns the request headers, for
+/// bindings that bridge a host-language callback. `token()` returns the
+/// `Authorization: Bearer` value of those headers.
+pub struct HeaderProviderFn<F>(pub F);
+
+#[async_trait::async_trait]
+impl<F, Fut> TokenProvider for HeaderProviderFn<F>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = crate::kernel_error::Result<Vec<(String, String)>>> + Send,
+{
+    async fn token(&self) -> crate::kernel_error::Result<String> {
+        self.headers()
+            .await?
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, value)| value.strip_prefix("Bearer ").map(str::to_owned))
+            .ok_or_else(|| {
+                crate::kernel_error::Error::unauthenticated()
+                    .message("custom credentials provider returned no bearer token")
+            })
+    }
+
+    async fn headers(&self) -> crate::kernel_error::Result<Vec<(String, String)>> {
+        (self.0)().await
+    }
 }
 
 impl std::fmt::Debug for AuthConfig {

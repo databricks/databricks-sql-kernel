@@ -17,8 +17,9 @@
 //! Auth over the C ABI: **PAT, OAuth M2M (shared-secret and JWT
 //! private-key), OAuth U2M** (interactive browser flow), and **Azure Entra
 //! service-principal M2M** are all exposed (`set_auth_pat` / `set_auth_m2m` /
-//! `set_auth_m2m_jwt` / `set_auth_u2m` / `set_auth_azure_sp`). A host may also
-//! drive its own token flow and inject it via PAT.
+//! `set_auth_m2m_jwt` / `set_auth_u2m` / `set_auth_azure_sp`). A host that
+//! drives its own token flow supplies headers per request with
+//! `set_auth_external`.
 //!
 //! Transaction control (autocommit / commit / rollback) is exposed via
 //! `kernel_session_set_autocommit` / `_get_autocommit` / `_commit` /
@@ -35,7 +36,7 @@ use crate::logging::{LoggingOutcome, LoggingSink};
 use crate::session::Session;
 use crate::telemetry::DriverSystemConfiguration;
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::time::Duration;
 
 /// Opaque session handle. Boxed [`Session`] on the Rust side.
@@ -69,8 +70,9 @@ enum ConnectionSpec {
 }
 
 /// Auth choice captured from the C-side setters. The C ABI wires PAT,
-/// OAuth M2M (shared-secret and JWT private-key), OAuth U2M, and Azure Entra
-/// service-principal M2M; other [`AuthConfig`] variants stay Rust-crate-only.
+/// OAuth M2M (shared-secret and JWT private-key), OAuth U2M, Azure Entra
+/// service-principal M2M and a host credentials callback; `OAuthFederation`
+/// stays Rust-crate-only.
 ///
 /// NOTE (secret handling): `token` / `client_secret` / `jwt_passphrase`
 /// are copied out of the C string into owned `String`s and are not
@@ -121,6 +123,129 @@ enum AuthSpec {
         azure_tenant_id: Option<String>,
         azure_workspace_resource_id: Option<String>,
     },
+    /// Host credentials callback, called once per authenticated request.
+    External(ExternalAuthCallback),
+}
+
+/// Kernel-owned header list that a [`KernelAuthHeadersCallback`] fills through
+/// [`kernel_auth_headers_add`]. Valid only for the duration of the callback.
+pub struct KernelAuthHeaders {
+    headers: Vec<(String, String)>,
+    error: Option<String>,
+}
+
+/// Host callback that supplies the auth headers for one request.
+///
+/// It fills `headers` with [`kernel_auth_headers_add`] (usually one
+/// `Authorization` entry plus any extra headers) and returns `0`. Any other
+/// return value fails the request; the callback may first describe the failure
+/// with [`kernel_auth_headers_set_error`]. The kernel copies every string before
+/// the callback returns. The callback runs on kernel threads, possibly
+/// concurrently, and must not call kernel entry points other than
+/// `kernel_auth_headers_*`.
+pub type KernelAuthHeadersCallback =
+    unsafe extern "C" fn(user_data: *mut c_void, headers: *mut KernelAuthHeaders) -> i32;
+
+/// Optional host callback that releases `user_data` once the kernel no longer
+/// needs it: when the session is closed and dropped, when the config is freed
+/// without opening, or when a later `set_auth_*` call replaces it.
+pub type KernelAuthReleaseCallback = unsafe extern "C" fn(user_data: *mut c_void);
+
+/// The callback registered by [`kernel_session_config_set_auth_external`].
+pub(crate) struct ExternalAuthCallback {
+    callback: KernelAuthHeadersCallback,
+    release: Option<KernelAuthReleaseCallback>,
+    user_data: *mut c_void,
+}
+
+// SAFETY: the setter's contract requires the callback and `user_data` to be
+// usable from any thread; the kernel never dereferences `user_data` itself.
+unsafe impl Send for ExternalAuthCallback {}
+unsafe impl Sync for ExternalAuthCallback {}
+
+impl Drop for ExternalAuthCallback {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            // SAFETY: called once, after the last use of `user_data`.
+            unsafe { release(self.user_data) };
+        }
+    }
+}
+
+impl ExternalAuthCallback {
+    fn call(&self) -> Result<Vec<(String, String)>, Error> {
+        let mut out = KernelAuthHeaders {
+            headers: Vec::new(),
+            error: None,
+        };
+        // SAFETY: the host's callback contract; `out` outlives the call.
+        let status = unsafe { (self.callback)(self.user_data, &mut out) };
+        if status != 0 {
+            let detail = out
+                .error
+                .unwrap_or_else(|| format!("callback returned status {status}"));
+            return Err(Error::unauthenticated().message(detail));
+        }
+        Ok(out.headers)
+    }
+}
+
+/// Add one header to the list a [`KernelAuthHeadersCallback`] is filling. Both
+/// strings are copied.
+///
+/// # Safety
+/// `headers` must be the pointer passed to the running callback; `name` and
+/// `value` must be NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_auth_headers_add(
+    headers: *mut KernelAuthHeaders,
+    name: *const c_char,
+    value: *const c_char,
+) -> KernelStatusCode {
+    on_auth_headers(headers, |h| {
+        let name = required_str(name, "name")?;
+        let value = required_str(value, "value")?;
+        h.headers.push((name, value));
+        Ok(())
+    })
+}
+
+/// Describe why a [`KernelAuthHeadersCallback`] is about to return non-zero.
+/// The message becomes the request's error. It is copied; do not include
+/// credentials.
+///
+/// # Safety
+/// `headers` must be the pointer passed to the running callback; `message` must
+/// be a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_auth_headers_set_error(
+    headers: *mut KernelAuthHeaders,
+    message: *const c_char,
+) -> KernelStatusCode {
+    on_auth_headers(headers, |h| {
+        h.error = Some(required_str(message, "message")?);
+        Ok(())
+    })
+}
+
+/// Shared body of the `kernel_auth_headers_*` functions.
+///
+/// # Safety
+/// `headers` must be null or the pointer passed to the running callback.
+unsafe fn on_auth_headers(
+    headers: *mut KernelAuthHeaders,
+    f: impl FnOnce(&mut KernelAuthHeaders) -> Result<(), Error>,
+) -> KernelStatusCode {
+    super::catch_ffi(|| {
+        let result = match headers.as_mut() {
+            Some(h) => f(h),
+            None => Err(Error::invalid_argument().message("headers must not be null")),
+        };
+        match result {
+            Ok(()) => KernelStatusCode::Success,
+            Err(e) => crate::c_abi::error::store_and_code(e),
+        }
+    })
 }
 
 /// C-side session config builder state.
@@ -604,6 +729,48 @@ pub unsafe extern "C" fn kernel_session_config_set_auth_azure_sp(
                 "azure_workspace_resource_id",
             )?,
         });
+        Ok(())
+    })
+}
+
+/// Set a host credentials callback. The kernel calls `callback` once per
+/// authenticated request (retries included, no kernel cache) and sends the
+/// headers it adds, replacing custom headers of the same name; see
+/// [`KernelAuthHeadersCallback`]. A non-zero return fails
+/// that request with `Unauthenticated` and no retry. Values with CR, LF or NUL
+/// fail the request; kernel-managed headers (`User-Agent`, `Content-Type`,
+/// `Content-Length`, `Host`, `Transfer-Encoding`, `Connection`,
+/// `Accept-Encoding`, `x-databricks-org-id`, `x-databricks-metadata-operation-type`,
+/// `x-databricks-sea-can-run-fully-sync`, and
+/// `x-databricks-require-thrift-native-metadata`) are ignored. The kernel's
+/// token-federation exchange does not run for this mode, and `set_identity_federation_client_id` does not
+/// apply to it. Mutually exclusive with the other `set_auth_*` setters — the
+/// last one called wins.
+///
+/// `release`, if non-null, is called exactly once with `user_data` when the
+/// kernel no longer needs it (see [`KernelAuthReleaseCallback`]). If this call
+/// fails, `release` is not called and the caller keeps `user_data`.
+///
+/// # Safety
+/// `config` must be a live config handle. `callback` and `release` must be
+/// safe to call from any thread with `user_data` until `release` runs.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_auth_external(
+    config: *mut KernelSessionConfig,
+    callback: Option<KernelAuthHeadersCallback>,
+    release: Option<KernelAuthReleaseCallback>,
+    user_data: *mut c_void,
+) -> KernelStatusCode {
+    // Built only after the checks pass, so a rejected call never runs `release`
+    // and the caller keeps `user_data`.
+    set_on_config(config, |c| {
+        let callback = callback
+            .ok_or_else(|| Error::invalid_argument().message("callback must not be null"))?;
+        c.auth = Some(AuthSpec::External(ExternalAuthCallback {
+            callback,
+            release,
+            user_data,
+        }));
         Ok(())
     })
 }
@@ -1735,6 +1902,24 @@ fn auth_spec_to_config(
             azure_workspace_resource_id,
             identity_federation_client_id,
         )?,
+        AuthSpec::External(callback) => {
+            // Dropping the provider drops the last `Arc`, which runs `release`.
+            let callback = std::sync::Arc::new(callback);
+            AuthConfig::External(Box::new(crate::config::HeaderProviderFn(move || {
+                let callback = std::sync::Arc::clone(&callback);
+                // The host call is synchronous: run it on the blocking pool so
+                // a slow callback never holds a runtime worker that other
+                // in-flight requests need.
+                async move {
+                    match tokio::task::spawn_blocking(move || callback.call()).await {
+                        Ok(headers) => headers,
+                        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                        Err(e) => Err(Error::io()
+                            .message(format!("custom credentials callback did not finish: {e}"))),
+                    }
+                }
+            })))
+        }
     };
     Ok(auth)
 }
@@ -2119,6 +2304,21 @@ pub unsafe extern "C" fn kernel_session_rollback(
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn auth_headers_catches_panics_and_stores_internal_error() {
+        let mut headers = KernelAuthHeaders {
+            headers: Vec::new(),
+            error: None,
+        };
+        let status = unsafe { on_auth_headers(&mut headers, |_| panic!("header panic")) };
+        assert_eq!(status, KernelStatusCode::Internal);
+        let mut out = std::mem::MaybeUninit::<crate::c_abi::error::KernelError>::uninit();
+        assert!(unsafe { crate::c_abi::error::kernel_get_last_error(out.as_mut_ptr()) });
+        let error = unsafe { out.assume_init() };
+        let message = unsafe { CStr::from_ptr(error.message) }.to_str().unwrap();
+        assert!(message.contains("header panic"));
+    }
 
     #[test]
     fn tls_client_certificate_setter_stores_both_values() {
@@ -2597,6 +2797,80 @@ mod tests {
             } => assert_eq!(token_url_override.as_deref(), Some(positional)),
             other => panic!("expected OAuthM2MPrivateKey, got {other:?}"),
         }
+    }
+
+    /// A slow host callback runs on the blocking pool, so it never holds the
+    /// runtime's only worker: another task keeps making progress meanwhile.
+    /// Bounded, so a regression fails instead of hanging.
+    #[test]
+    fn slow_external_callback_does_not_hold_a_runtime_worker() {
+        use std::sync::{mpsc, Mutex};
+
+        struct Gate {
+            entered: Mutex<mpsc::Sender<()>>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        unsafe extern "C" fn slow(user_data: *mut c_void, out: *mut KernelAuthHeaders) -> i32 {
+            let gate = &*(user_data as *const Gate);
+            let _ = gate.entered.lock().unwrap().send(());
+            let _ = gate
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+            let name = CString::new("Authorization").unwrap();
+            let value = CString::new("Bearer slow").unwrap();
+            assert_eq!(
+                kernel_auth_headers_add(out, name.as_ptr(), value.as_ptr()),
+                KernelStatusCode::Success
+            );
+            0
+        }
+
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let gate = Box::new(Gate {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        });
+        let auth = auth_spec_to_config(
+            AuthSpec::External(ExternalAuthCallback {
+                callback: slow,
+                release: None,
+                user_data: &*gate as *const Gate as *mut c_void,
+            }),
+            None,
+            None,
+            None,
+            TokenCacheConfig::default(),
+        )
+        .expect("external");
+        let provider = match auth {
+            AuthConfig::External(provider) => provider,
+            other => panic!("expected External, got {other:?}"),
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let slow_call = rt.spawn(async move { provider.headers().await });
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("callback started");
+        let (progress_tx, progress) = mpsc::channel();
+        rt.spawn(async move {
+            let _ = progress_tx.send(());
+        });
+        let progressed = progress.recv_timeout(Duration::from_secs(5)).is_ok();
+        let _ = release.send(());
+        let headers = rt.block_on(slow_call).unwrap().expect("headers");
+        assert!(progressed, "a slow callback held the only runtime worker");
+        assert_eq!(
+            headers,
+            vec![("Authorization".to_string(), "Bearer slow".to_string())]
+        );
     }
 
     #[test]

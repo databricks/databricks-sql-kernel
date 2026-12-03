@@ -116,6 +116,15 @@ jobs:
         # (built below) intentionally omits it and keeps link-time symbols.
         run: cargo test --locked --features dyn-symbols
 
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '20'
+
+      - name: Test external authentication from Node
+        run: |
+          cargo build --locked
+          node --test tests/auth-external.test.cjs
+
       # Drift guard for the committed loader (napi/index.js +
       # napi/index.d.ts). PR #146 review feedback: nothing in CI
       # detects when a contributor adds a top-level `#[napi]` symbol
