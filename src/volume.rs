@@ -56,15 +56,15 @@ const PIPE_READER_POLL: Duration = Duration::from_millis(50);
 /// readable.
 ///
 /// A PUT reads a regular file, or uploads [`input_bytes`](Self::input_bytes)
-/// for `PUT '__input_stream__'`. A GET writes the object's content: a gzip
-/// `Content-Encoding` is decoded, because it marks the stored bytes as a
-/// compressed form of that content. A GET into a file replaces it only after
-/// the download succeeds; a failure while copying into an existing file can
-/// leave it partly written. An existing file whose folder refuses a temporary
-/// file is written directly, so there a failed or cancelled download can leave
-/// it truncated or partly written. On Unix a GET also writes into an existing pipe or
-/// character device as the download arrives: a pipe waits for a reader up to
-/// the idle limit, and a failure after the first bytes reach it is not retried.
+/// for `PUT '__input_stream__'`. A GET writes the object's content, decoding
+/// a gzip `Content-Encoding`. A GET into a file replaces it only after the
+/// download succeeds; a failure while copying into an existing file can leave
+/// it partly written. An existing file whose folder refuses a temporary file
+/// is written directly, so there a failed or cancelled download can leave it
+/// truncated or partly written. On Unix a GET also writes into an existing
+/// pipe or character device as the download arrives: a pipe waits for a reader
+/// up to the idle limit, and a failure after the first bytes reach it is not
+/// retried.
 /// Cancelling the execution stops the transfer but cannot undo a PUT or REMOVE
 /// that storage already applied. A GET whose download is already being put in
 /// place finishes that step; if the call is dropped meanwhile, the step keeps
@@ -82,7 +82,7 @@ pub struct VolumeOptions {
     pub remove_not_found_is_success: bool,
     /// The content `PUT '__input_stream__'` uploads. Without it, that PUT fails.
     /// On a [`StatementSpec`](crate::StatementSpec), the next execution takes
-    /// them, even one that fails or is not a Volume PUT.
+    /// it, even one that fails or is not a Volume PUT.
     pub input_bytes: Option<Bytes>,
 }
 
@@ -123,7 +123,6 @@ pub(crate) struct Storage {
     retry: RetryConfig,
     idle_limit: Option<Duration>,
     cancellation: CancellationToken,
-    /// The session's runtime, which runs every transfer.
     runtime: tokio::runtime::Handle,
 }
 
@@ -146,8 +145,6 @@ impl Storage {
         }
     }
 
-    /// State for one execution's transfer. Without options, the execution
-    /// transfers nothing.
     pub(crate) fn transfer_state(
         self: &Arc<Self>,
         mut options: Option<VolumeOptions>,
@@ -165,7 +162,6 @@ impl Storage {
         })
     }
 
-    /// Stops every transfer of the session.
     pub(crate) fn cancel_all(&self) {
         self.cancellation.cancel();
     }
@@ -179,7 +175,6 @@ impl Storage {
     }
 }
 
-/// Stops a spawned transfer when the call driving it is dropped.
 struct AbortOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
@@ -207,8 +202,7 @@ impl VolumeState {
         self.cancellation.cancel();
     }
 
-    /// Runs the transfer `instruction` describes, once per execution. Without
-    /// options it does nothing.
+    /// Runs the transfer `instruction` describes, once per execution.
     pub(crate) async fn complete(
         self: &Arc<Self>,
         instruction: Result<Option<RecordBatch>>,
@@ -261,8 +255,6 @@ impl VolumeState {
             .clone()
     }
 
-    /// Prepares the local side and makes the storage request, returning the
-    /// local side for a GET to put its download in place.
     async fn transfer(
         &self,
         instruction: Instruction,
@@ -378,9 +370,8 @@ impl VolumeState {
         ))
     }
 
-    /// Writes a GET response body to the download's temporary file, or to its
-    /// pipe or device. Bytes a pipe or device already took cannot be taken
-    /// back, so a failure after the first write is not retried.
+    /// Writes a GET response body. Bytes a pipe or device already took cannot
+    /// be taken back, so a failure after the first write is not retried.
     async fn receive(
         &self,
         mut response: Response,
@@ -676,7 +667,6 @@ fn headers(column: &ArrayRef) -> Result<HeaderMap> {
     Ok(headers)
 }
 
-/// The local side of a transfer, prepared before the first storage request.
 enum Local {
     Upload(Upload),
     Download(Download),
@@ -684,7 +674,6 @@ enum Local {
 }
 
 enum Upload {
-    /// The validated file, read by offset for each request.
     File {
         file: Arc<std::fs::File>,
         length: u64,
@@ -698,8 +687,6 @@ struct Download {
     name: String,
 }
 
-/// A GET into a file downloads to `temp` first, so a failed download leaves
-/// the file unchanged.
 enum Destination {
     /// Overwritten with a copy of `temp`, keeping the file itself. Without
     /// `temp`, because the folder refuses one, the download writes into it.
@@ -904,7 +891,6 @@ impl Local {
                             std::io::copy(&mut source, &mut file)
                                 .map(drop)
                                 .map_err(|e| {
-                                    // A failed GET leaves no new file behind.
                                     let _ = std::fs::remove_file(&destination);
                                     local_error(e)
                                 })
@@ -964,7 +950,6 @@ fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result
     }
 }
 
-/// The URL to follow when a response is a redirect the request should take.
 fn redirect_target(
     status: StatusCode,
     location: Option<&HeaderValue>,
@@ -1024,9 +1009,6 @@ fn allowed_path(requested: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
     }
 }
 
-/// A PUT needs the length a regular file has. A GET also writes into a pipe
-/// or character device (see `is_stream`). A directory gets the error the OS
-/// gives for reading or writing one.
 fn unsupported_file(metadata: &std::fs::Metadata, name: &str, allowed: &str) -> Error {
     let error = if metadata.is_dir() {
         #[cfg(unix)]
@@ -1040,8 +1022,6 @@ fn unsupported_file(metadata: &std::fs::Metadata, name: &str, allowed: &str) -> 
     local_error(error, name)
 }
 
-/// A pipe or character device, which a GET writes as the download arrives.
-/// Block devices and sockets are refused.
 #[cfg(unix)]
 fn is_stream(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::FileTypeExt;
@@ -1168,12 +1148,10 @@ mod tests {
         ))
     }
 
-    /// One execution's transfer state with `root` allowed.
     fn state(storage: &Arc<Storage>, root: &Path) -> Arc<VolumeState> {
         storage.transfer_state(Some(VolumeOptions::new(vec![root.to_owned()], false)))
     }
 
-    /// Runs one execution's transfer of `batch` with `root` allowed.
     async fn run(storage: &Arc<Storage>, batch: RecordBatch, root: &Path) -> Result<()> {
         state(storage, root).complete(Ok(Some(batch))).await
     }
@@ -1226,14 +1204,12 @@ mod tests {
             .await;
     }
 
-    /// Returns once `server` has received a request.
     async fn requested(server: &MockServer) {
         while server.received_requests().await.unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
     }
 
-    /// True when the process can write where permissions say it cannot.
     #[cfg(unix)]
     fn privileged() -> bool {
         unsafe { libc::geteuid() == 0 }
@@ -1735,7 +1711,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("fifo");
         mkfifo(&fifo);
-        // The reader opens the pipe only after the download has started.
         let reader = async {
             requested(&server).await;
             let fifo = fifo.clone();
@@ -2058,7 +2033,6 @@ mod tests {
             ))
             .unwrap()
         };
-        // Headers may also arrive as a JSON object, and a blank string means none.
         let json = Instruction::decode(&replace("headers", r#"{"x-test":"yes"}"#)).unwrap();
         assert_eq!(json.headers["x-test"], "yes");
         let blank = Instruction::decode(&replace("headers", " ")).unwrap();

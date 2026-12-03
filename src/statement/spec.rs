@@ -234,9 +234,7 @@ pub struct StatementSpec {
     /// Result wire format.
     pub result_format: ResultFormat,
 
-    /// Volume transfer settings. With them, executing a Volume PUT, GET or
-    /// REMOVE also runs its storage transfer; see [`VolumeOptions`]. Their
-    /// `input_bytes` apply to the next execution only.
+    /// Volume transfer settings; see [`VolumeOptions`].
     pub volume: Option<VolumeOptions>,
 }
 
@@ -435,8 +433,7 @@ impl StatementSpec {
         self
     }
 
-    /// Set the Volume transfer settings. `None` returns a Volume instruction
-    /// row without transferring.
+    /// Set the Volume transfer settings. `None` clears them.
     pub fn volume(&mut self, options: Option<VolumeOptions>) -> &mut Self {
         self.volume = options;
         self

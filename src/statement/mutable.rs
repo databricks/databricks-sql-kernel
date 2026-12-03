@@ -307,8 +307,8 @@ pub struct Statement {
     /// new `execute()` / `submit()` so a canceller never targets a
     /// stale prior statement.
     inflight_id: InflightId,
-    /// Volume transfer state of the current execution, shared with any
-    /// [`StatementCanceller`]. Replaced at the start of each execution.
+    /// The current execution's Volume transfer state, shared with
+    /// [`StatementCanceller`].
     volume: VolumeSlot,
 }
 
@@ -901,9 +901,6 @@ impl Statement {
         }
     }
 
-    /// Installs the Volume transfer state of the execution starting now, with
-    /// the spec's options, and stops the previous execution's transfer. The
-    /// execution takes the spec's `input_bytes`.
     fn begin_volume(&mut self) -> Arc<crate::volume::VolumeState> {
         let options = self.spec.volume.as_mut().map(|options| {
             let input_bytes = options.input_bytes.take();
@@ -1144,7 +1141,6 @@ impl Drop for Statement {
         if let Some(valid) = self.last_valid.take() {
             valid.invalidate();
         }
-        // An invalidated handle cannot report a transfer, so stop it.
         self.current_volume().cancel();
         // `last_statement_id` is left as-is. By construction it is
         // only set immediately before `ExecutedStatement::new`

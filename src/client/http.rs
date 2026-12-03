@@ -847,8 +847,6 @@ impl DatabricksHttpClient {
 
     /// Build the client for Volume storage requests: the session's connection
     /// settings without a total deadline, and redirects left to the caller.
-    /// Response decoding stays on, so a GET of an object stored with a gzip
-    /// `Content-Encoding` writes the content that header says it holds.
     pub(crate) fn storage_client(
         config: &HttpClientConfig,
         revocation: Option<bool>,

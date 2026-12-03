@@ -647,7 +647,7 @@ impl ResultStream {
 
     /// Records whether the server marked this result as a Volume PUT, GET or
     /// REMOVE and, if so, runs the transfer `volume` holds before any row is
-    /// read. `None` transfers nothing.
+    /// read.
     pub(crate) async fn complete_volume(
         &mut self,
         manifest: Option<&crate::types::sea::ResultManifest>,
