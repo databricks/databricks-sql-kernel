@@ -248,6 +248,7 @@ pub struct ExecutedAsyncStatement {
     /// firing a wasted cancel+close against an already-finished
     /// statement.
     terminal_observed: AtomicBool,
+    volume: Option<Arc<crate::volume::VolumeState>>,
 }
 
 /// Map an [`ExecutionTimeout`] onto the async handle's two deadline
@@ -343,12 +344,24 @@ impl ExecutedAsyncStatement {
             poll_timeout_disabled,
             client_timeout_expired: AtomicBool::new(false),
             terminal_observed: AtomicBool::new(initial_terminal),
+            volume: None,
         }
     }
 
     pub(crate) fn with_parameter_set_count(mut self, count: usize) -> Self {
         self.parameter_set_count = count;
         self
+    }
+
+    pub(crate) fn with_volume(mut self, volume: Option<Arc<crate::volume::VolumeState>>) -> Self {
+        self.volume = volume;
+        self
+    }
+
+    fn cancel_volume(&self) {
+        if let Some(volume) = self.volume.as_ref().filter(|_| self.owning) {
+            volume.cancel();
+        }
     }
 
     /// Crate-internal constructor for a **non-owning** (read-only
@@ -409,6 +422,7 @@ impl ExecutedAsyncStatement {
             poll_timeout_disabled: false,
             client_timeout_expired: AtomicBool::new(false),
             terminal_observed: AtomicBool::new(initial_terminal),
+            volume: None,
         }
     }
 
@@ -430,7 +444,8 @@ impl ExecutedAsyncStatement {
                 self.session_attribution,
                 status,
             )
-            .with_parameter_set_count(self.parameter_set_count),
+            .with_parameter_set_count(self.parameter_set_count)
+            .with_volume(self.volume.clone()),
         })
     }
 
@@ -1006,6 +1021,9 @@ impl ExecutedAsyncStatement {
                 }
                 let mut stream = ResultStream::from_reader(result.reader).await?;
                 stream.attach_telemetry(self.statement_telemetry.clone());
+                stream
+                    .complete_volume(result.manifest.as_ref(), self.volume.as_ref(), self.owning)
+                    .await?;
                 // SEA carries no row count on the async status either; for a
                 // DML the count rides in the result set. Derive it once
                 // (non-consuming) and record it onto the latest status so
@@ -1078,7 +1096,8 @@ impl AsyncStatementReader {
     /// Poll until terminal and return a fresh result stream.
     ///
     /// The session's polling timeout applies to this read. Timing out or
-    /// dropping the future leaves the server statement running.
+    /// dropping the future leaves the server statement and any Volume transfer
+    /// running.
     pub async fn await_result(&self) -> Result<ResultStream> {
         self.inner.await_result().await
     }
@@ -1149,6 +1168,7 @@ impl ExecutedStatementHandle for ExecutedAsyncStatement {
     }
 
     async fn cancel(&self) -> Result<()> {
+        self.cancel_volume();
         async {
             self.valid.check()?;
             // A non-owning (attached) handle must not cancel a statement
@@ -1191,6 +1211,7 @@ impl ExecutedAsyncStatement {
     }
 
     async fn close_server_statement(&self) -> Result<()> {
+        self.cancel_volume();
         if self.owning {
             self.owner_released.store(true, Ordering::Release);
             self.clear_pending_result();
@@ -1252,20 +1273,21 @@ impl ExecutedAsyncStatement {
             // either — otherwise the footgun just moves to the detached
             // canceller.
             owning: self.owning,
+            volume: self.volume.clone().filter(|_| self.owning),
         }
     }
 }
 
 /// Detached canceller for an in-flight async statement.
 ///
-/// Holds only the shared session handle, the statement id, and the
-/// shared [`ValidityFlag`] — **not** the [`ExecutedAsyncStatement`]
-/// itself — so a binding can fire a server-side cancel while the handle
+/// Holds only the shared session handle, the statement id, the shared
+/// [`ValidityFlag`] and the Volume transfer state, **not** the [`ExecutedAsyncStatement`]
+/// itself, so a binding can fire a server-side cancel while the handle
 /// is borrowed elsewhere (e.g. parked inside a long-running
 /// [`ExecutedAsyncStatement::await_result`] that a binding-side lock is
 /// held across). Produced by [`ExecutedAsyncStatement::canceller`].
 ///
-/// Cheap to [`Clone`] (one `Arc` bump plus a `String` / flag clone).
+/// Cheap to [`Clone`] (`Arc` bumps plus a `String` / flag clone).
 #[derive(Clone)]
 pub struct AsyncStatementCanceller {
     session: Arc<SessionInner>,
@@ -1276,6 +1298,7 @@ pub struct AsyncStatementCanceller {
     /// cancel a statement it doesn't own. See
     /// [`ExecutedAsyncStatement::owning`].
     owning: bool,
+    volume: Option<Arc<crate::volume::VolumeState>>,
 }
 
 impl AsyncStatementCanceller {
@@ -1288,8 +1311,12 @@ impl AsyncStatementCanceller {
     /// there. Byte-for-byte the same operation as
     /// [`ExecutedAsyncStatement::cancel`]; the two share no mutable
     /// state, so this can run concurrently with an in-flight
-    /// `await_result` on the same statement.
+    /// `await_result` on the same statement. A running Volume transfer
+    /// stops too.
     pub async fn cancel(&self) -> Result<()> {
+        if let Some(volume) = &self.volume {
+            volume.cancel();
+        }
         async {
             self.valid.check()?;
             if !self.owning {
@@ -1316,6 +1343,7 @@ impl AsyncStatementCanceller {
 
 impl Drop for ExecutedAsyncStatement {
     fn drop(&mut self) {
+        self.cancel_volume();
         if self.owning {
             self.owner_released.store(true, Ordering::Release);
             self.clear_pending_result();

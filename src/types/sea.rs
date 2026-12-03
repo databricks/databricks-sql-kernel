@@ -211,6 +211,8 @@ pub struct ResultManifest {
     /// instead of the SQL statement's raw `SHOW` / information-schema shape.
     #[serde(default)]
     pub is_native_metadata_result: Option<bool>,
+    #[serde(default)]
+    pub is_volume_operation: bool,
 }
 
 /// Schema of the result set.

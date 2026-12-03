@@ -482,6 +482,7 @@ mod tests {
             chunks: None,
             result_compression: None,
             is_native_metadata_result: None,
+            is_volume_operation: false,
         }
     }
 

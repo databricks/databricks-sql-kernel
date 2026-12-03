@@ -941,6 +941,8 @@ pub struct HttpConfig {
     /// Total timeout for one HTTP request, from connection start through
     /// response-body completion. A separate 30-second connection timeout also
     /// applies, so connection establishment is bounded by the shorter limit.
+    /// For a Volume file transfer it is an idle limit instead: the transfer
+    /// fails after this long without progress.
     pub request_timeout: Duration,
 
     /// Maximum total time across retries for a single logical RPC.

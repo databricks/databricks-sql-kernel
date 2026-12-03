@@ -561,8 +561,14 @@ impl DatabricksHttpClient {
         let revocation = revocation.filter(|_| config.tls.allow_self_signed != Some(true));
 
         // Follow redirects for normal traffic (reqwest's default policy).
-        let client =
-            Self::build_reqwest_client(&config, reqwest::redirect::Policy::default(), revocation)?;
+        // `read_timeout` is a historical name; reqwest applies it as the
+        // total deadline from connect through response-body completion.
+        let client = Self::build_reqwest_client(
+            &config,
+            reqwest::redirect::Policy::default(),
+            revocation,
+            Some(config.read_timeout),
+        )?;
 
         // Surface which TLS backend was compiled in so oncall debugging
         // a handshake / unknown-CA report can tell at a glance whether
@@ -589,7 +595,8 @@ impl DatabricksHttpClient {
         })
     }
 
-    /// Build a `reqwest::Client` from `config` with the given redirect policy.
+    /// Build a `reqwest::Client` from `config` with the given redirect policy
+    /// and total request timeout.
     ///
     /// Factored out of `new()` so tenant discovery can obtain a client that
     /// does NOT follow redirects (to read the first `/aad/auth` hop's
@@ -599,16 +606,17 @@ impl DatabricksHttpClient {
         config: &HttpClientConfig,
         redirect: reqwest::redirect::Policy,
         revocation: Option<bool>,
+        timeout: Option<Duration>,
     ) -> Result<Client> {
         check_revocation_support(&config.tls, revocation)?;
         let mut builder = Client::builder()
             .connect_timeout(config.connect_timeout)
-            // `read_timeout` is a historical name; reqwest applies this as
-            // the total deadline from connect through response-body completion.
-            .timeout(config.read_timeout)
             .pool_max_idle_per_host(config.max_connections_per_host)
             .user_agent(&config.user_agent)
             .redirect(redirect);
+        if let Some(timeout) = timeout {
+            builder = builder.timeout(timeout);
+        }
 
         // Apply TLS configuration
         if config.tls.enabled == Some(false) {
@@ -837,6 +845,15 @@ impl DatabricksHttpClient {
             .expect("Auth provider can only be set once");
     }
 
+    /// Build the client for Volume storage requests: the session's connection
+    /// settings without a total deadline or redirect following.
+    pub(crate) fn storage_client(
+        config: &HttpClientConfig,
+        revocation: Option<bool>,
+    ) -> Result<Client> {
+        Self::build_reqwest_client(config, reqwest::redirect::Policy::none(), revocation, None)
+    }
+
     /// Returns the client configuration.
     pub fn config(&self) -> &HttpClientConfig {
         &self.config
@@ -926,6 +943,7 @@ impl DatabricksHttpClient {
             &self.config,
             reqwest::redirect::Policy::none(),
             self.revocation,
+            Some(self.config.read_timeout),
         )?;
         let response = client.get(url).send().await.map_err(|e| {
             Error::network_error().message(format!("Redirect-probe request to {url} failed: {e}"))

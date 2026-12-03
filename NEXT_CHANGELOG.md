@@ -22,11 +22,19 @@ changes go in their respective binding's NEXT_CHANGELOG.
   if the host has credentials, a path, query or fragment.
 - `ProxyConfig.url`, the Rust ADBC driver's `adbc.databricks.proxy.url`,
   `HTTPS_PROXY` and `ALL_PROXY` accept SOCKS4 and SOCKS5 proxy URLs.
+- Volume `PUT`, `GET` and `REMOVE`: with `StatementSpec::volume` set, executing
+  a statement the server marks as a Volume operation also runs its file
+  transfer. Local paths, with symlinks resolved, must be inside the caller's
+  allowed directories. A transfer fails after `HttpConfig::request_timeout`
+  without progress. On Unix a GET can also write into an existing pipe or
+  character device as the download arrives.
 
 ### Changed
 
 - Proxy credentials are redacted from proxy URLs in errors, logs and `Debug`
   output.
+- `Error` and `ResultManifest` have new public fields (`local_error`,
+  `is_volume_operation`). Code that builds them with struct literals must set them.
 
 ### Updated
 
