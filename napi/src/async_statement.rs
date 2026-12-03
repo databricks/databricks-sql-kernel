@@ -320,6 +320,7 @@ impl AsyncStatement {
                 .map_err(napi_err_from_kernel)?;
             let statement_id = inner_state.executed_async.statement_id().to_owned();
             let schema = stream.schema();
+            let is_volume_operation = stream.is_volume_operation();
             let stream = Arc::new(Mutex::new(Some(stream)));
             // Registered while `inner` is held, so a queued `close()` sees it.
             results
@@ -330,6 +331,7 @@ impl AsyncStatement {
                 inner: stream,
                 schema,
                 statement_id,
+                is_volume_operation,
             })
         })
         .await
@@ -376,7 +378,9 @@ impl AsyncStatement {
     ///
     /// Also invalidates the handles `awaitResult()` returned: their
     /// `fetchNextBatch()` then rejects with `InvalidStatementHandle`,
-    /// unless a fetch was in progress when `close()` ran.
+    /// unless a fetch was in progress when `close()` ran. If another call on
+    /// the statement is still running, such as an `awaitResult()` and its
+    /// Volume transfer, the statement is cancelled first.
     #[napi]
     pub async fn close(&self) -> napi::Result<()> {
         let inner = Arc::clone(&self.inner);
@@ -384,9 +388,20 @@ impl AsyncStatement {
         let canceller = Arc::clone(&self.canceller);
         let results = Arc::clone(&self.results);
         guarded(async move {
-            let taken = {
-                let mut guard = inner.lock().await;
-                guard.take()
+            let taken = match inner.try_lock() {
+                Ok(mut guard) => guard.take(),
+                // A call still running holds `inner` until it returns, such as an
+                // `awaitResult()` and its Volume transfer, so cancel it first.
+                Err(_) => {
+                    let in_flight = canceller
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    if let Some(in_flight) = in_flight {
+                        let _ = in_flight.cancel().await;
+                    }
+                    inner.lock().await.take()
+                }
             };
             let Some(mut inner_state) = taken else {
                 return Ok(());
@@ -459,6 +474,7 @@ pub struct AsyncResultHandle {
     inner: Arc<ResultSlot>,
     schema: SchemaRef,
     statement_id: String,
+    is_volume_operation: bool,
 }
 
 #[napi]
@@ -469,6 +485,12 @@ impl AsyncResultHandle {
     #[napi(getter)]
     pub fn statement_id(&self) -> &str {
         &self.statement_id
+    }
+
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    #[napi(getter)]
+    pub fn is_volume_operation(&self) -> bool {
+        self.is_volume_operation
     }
 
     /// Pull the next batch of results. Returns `null` when the

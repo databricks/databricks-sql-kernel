@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 
 @contextmanager
-def sql_api(session_type, arrow_bytes=None):
+def sql_api(session_type, arrow_bytes=None, statement_response=None):
     state = SimpleNamespace(
         batches=[[1, 2]] if arrow_bytes else [],
         mode="buffered",
@@ -37,12 +37,16 @@ def sql_api(session_type, arrow_bytes=None):
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self):
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             path = self.path.split("?")[0]
             state.requests.append((self.command, path))
             status, response = 200, {}
             if self.command == "POST" and path.endswith("/sessions"):
                 response = {"session_id": "00000000-0000-0000-0000-000000000001"}
+            elif self.command == "POST" and path.endswith("/statements") and statement_response:
+                response = state.response = statement_response(state.host)
+            elif self.command == "PUT" and path == "/storage/volume":
+                state.uploaded = body
             elif self.command == "POST" and path.endswith("/statements"):
                 pending = state.mode != "buffered"
                 raw = arrow_bytes(state.batches) if state.batches else b""
@@ -132,7 +136,7 @@ def sql_api(session_type, arrow_bytes=None):
                 "expiration": "2099-01-01T00:00:00Z",
             }
 
-        do_POST = do_GET = do_DELETE = reply
+        do_POST = do_GET = do_PUT = do_DELETE = reply
 
         def log_message(self, *args):
             pass

@@ -120,6 +120,26 @@ pub struct ExecuteOptions {
     /// Omit `name` for positional values. Raw parameters cannot be mixed with
     /// typed parameters or combine named and positional markers.
     pub raw_params: Option<Vec<RawParameterInput>>,
+    /// Volume transfer settings. With them, executing a Volume PUT, GET or
+    /// REMOVE also runs its file transfer, and a failed transfer fails the
+    /// execution. Omitted ⇒ a Volume statement returns its instruction row
+    /// and moves no file. Maps to `StatementSpec.volume`. No upload bytes
+    /// can be passed, so `PUT '__input_stream__'` fails.
+    pub volume: Option<VolumeExecuteOptions>,
+}
+
+/// Volume transfer settings for one execution.
+#[allow(
+    dead_code,
+    reason = "exported via napi macro codegen; not called from Rust"
+)]
+#[napi(object)]
+pub struct VolumeExecuteOptions {
+    /// Local directories a PUT may read from and a GET may write to. The
+    /// local path, with symlinks resolved, must be inside one of them.
+    pub allowed_paths: Vec<String>,
+    /// Report success when REMOVE targets an object that does not exist.
+    pub remove_not_found_is_success: Option<bool>,
 }
 
 /// A named bound parameter — a [`TypedValueInput`] plus its `:name`. Kept a
@@ -193,6 +213,7 @@ fn build_statement(
     positional_params: Vec<TypedValue>,
     named_params: Vec<(String, TypedValue)>,
     raw_params: Vec<RawParameterInput>,
+    volume: Option<VolumeExecuteOptions>,
 ) -> napi::Result<databricks_sql_kernel::Statement> {
     // Positional/named mutual-exclusivity is enforced in the kernel's
     // `build_execute_params` (StatementSpec dispatch), so every binding
@@ -231,6 +252,12 @@ fn build_statement(
     for raw in raw_params {
         stmt.spec().param_raw(raw.name, raw.sql_type, raw.value);
     }
+    stmt.spec().volume(volume.map(|volume| {
+        databricks_sql_kernel::VolumeOptions::new(
+            volume.allowed_paths.into_iter().map(Into::into).collect(),
+            volume.remove_not_found_is_success.unwrap_or(false),
+        )
+    }));
     Ok(stmt)
 }
 
@@ -322,6 +349,7 @@ impl Connection {
         // `queryTags` + `statementConf["query_tags"]` definition.
         let statement_conf = options.as_mut().and_then(|o| o.statement_conf.take());
         let query_tags = options.as_mut().and_then(|o| o.query_tags.take());
+        let volume = options.as_mut().and_then(|o| o.volume.take());
         guarded(async move {
             // Build the kernel `Statement` while holding the session lock,
             // then RELEASE the lock before `execute().await`. `Session::statement()`
@@ -345,6 +373,7 @@ impl Connection {
                     positional_params,
                     named_params,
                     raw_params,
+                    volume,
                 )?
                 // session lock released here
             };
@@ -405,6 +434,7 @@ impl Connection {
             .unwrap_or_default();
         let statement_conf = options.as_mut().and_then(|o| o.statement_conf.take());
         let query_tags = options.as_mut().and_then(|o| o.query_tags.take());
+        let volume = options.as_mut().and_then(|o| o.volume.take());
         guarded(async move {
             let mut stmt = {
                 let guard = inner.lock().await;
@@ -418,6 +448,7 @@ impl Connection {
                     positional_params,
                     named_params,
                     raw_params,
+                    volume,
                 )?
             };
 
@@ -478,6 +509,7 @@ impl Connection {
             .unwrap_or_default();
         let statement_conf = options.as_mut().and_then(|o| o.statement_conf.take());
         let query_tags = options.as_mut().and_then(|o| o.query_tags.take());
+        let volume = options.as_mut().and_then(|o| o.volume.take());
         guarded(async move {
             // Build the kernel `Statement` under the session lock, release
             // the lock, then hand the built statement to the
@@ -498,6 +530,7 @@ impl Connection {
                     positional_params,
                     named_params,
                     raw_params,
+                    volume,
                 )?
                 // session lock released here
             };
@@ -553,6 +586,7 @@ impl Connection {
         // kernel `StatementSpec` owns the merge + serialisation.
         let statement_conf = options.as_mut().and_then(|o| o.statement_conf.take());
         let query_tags = options.as_mut().and_then(|o| o.query_tags.take());
+        let volume = options.as_mut().and_then(|o| o.volume.take());
         guarded(async move {
             // Build the kernel `Statement` while holding the session lock,
             // then RELEASE the lock before `submit().await` — same shape as
@@ -576,6 +610,7 @@ impl Connection {
                     positional_params,
                     named_params,
                     raw_params,
+                    volume,
                 )?
                 // session lock released here
             };
@@ -703,7 +738,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_statement_forwards_raw_params_and_rejects_mixed_binding() {
+    async fn build_statement_forwards_options_and_rejects_mixed_binding() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/2.0/sql/warehouses/test_wh/sessions"))
@@ -745,6 +780,30 @@ mod tests {
             .await
             .expect("session opens against mock server");
 
+        let volume = VolumeExecuteOptions {
+            allowed_paths: vec!["/data".into()],
+            remove_not_found_is_success: Some(true),
+        };
+        let volume_stmt = build_statement(
+            &session,
+            "GET".into(),
+            None,
+            None,
+            None,
+            vec![],
+            vec![],
+            vec![],
+            Some(volume),
+        )
+        .expect("volume statement builds");
+        let options = volume_stmt
+            .spec_ref()
+            .volume
+            .as_ref()
+            .expect("volume options set");
+        assert_eq!(options.allowed_paths, [std::path::PathBuf::from("/data")]);
+        assert!(options.remove_not_found_is_success);
+
         let raw = || RawParameterInput {
             name: None,
             sql_type: "INTERVAL MONTH".into(),
@@ -759,6 +818,7 @@ mod tests {
             vec![],
             vec![],
             vec![raw()],
+            None,
         )
         .expect("raw statement builds");
         let dispatched_err = raw_stmt
@@ -792,6 +852,7 @@ mod tests {
             vec![TypedValue::Int32(1)],
             vec![],
             vec![raw()],
+            None,
         )
         .expect("mixed statement builds before dispatch validation");
         let mixed_err = mixed_stmt
