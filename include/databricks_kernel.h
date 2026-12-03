@@ -1029,7 +1029,8 @@ KernelStatusCode kernel_executed_async_statement_get_result_stream(
 
 /* Whether the last status poll reported success for a statement the server
  * marks as a Volume PUT, GET or REMOVE. False before that poll and once the
- * result stream is taken. */
+ * result stream is taken. Returns KernelStatusCode_InvalidStatementHandle
+ * after the parent statement is re-executed or closed. */
 KernelStatusCode kernel_executed_async_statement_is_volume_operation(
     const kernel_executed_async_statement_t* exec, bool* out);
 
