@@ -323,7 +323,7 @@ fn volume_options_run_the_transfer_and_local_errors_reach_the_caller() {
                     KernelStatusCode::Success
                 );
             } else {
-                assert_ne!(rc, KernelStatusCode::Success);
+                assert_eq!(rc, KernelStatusCode::NotFound);
                 assert_eq!(
                     std::ffi::CStr::from_ptr(kernel_get_last_error_code()).to_str(),
                     Ok("VOLUME_LOCAL_FILE_ERROR")
