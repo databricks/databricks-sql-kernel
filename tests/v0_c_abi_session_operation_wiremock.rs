@@ -234,7 +234,7 @@ fn setup_not_found_is_best_effort_but_other_errors_close_and_repeat_on_caller_th
         let (rt, server) = server();
         rt.block_on(async {
             Mock::given(method("POST")).and(path(STATEMENTS))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"statement_id":"failed", "status":{"state":"FAILED", "error":{"error_code":"TEST_ERROR", "message":"setup failed", "sql_state":state}}})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"statement_id":"failed", "status":{"state":"FAILED", "sql_state":state, "error":{"error_code":"TEST_ERROR", "message":"setup failed"}}})))
                 .mount(&server).await;
         });
         unsafe {
