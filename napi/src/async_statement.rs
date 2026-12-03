@@ -320,6 +320,7 @@ impl AsyncStatement {
                 .map_err(napi_err_from_kernel)?;
             let statement_id = inner_state.executed_async.statement_id().to_owned();
             let schema = stream.schema();
+            let is_volume_operation = stream.is_volume_operation();
             let stream = Arc::new(Mutex::new(Some(stream)));
             // Registered while `inner` is held, so a queued `close()` sees it.
             results
@@ -330,6 +331,7 @@ impl AsyncStatement {
                 inner: stream,
                 schema,
                 statement_id,
+                is_volume_operation,
             })
         })
         .await
@@ -376,7 +378,9 @@ impl AsyncStatement {
     ///
     /// Also invalidates the handles `awaitResult()` returned: their
     /// `fetchNextBatch()` then rejects with `InvalidStatementHandle`,
-    /// unless a fetch was in progress when `close()` ran.
+    /// unless a fetch was in progress when `close()` ran. If another call on
+    /// the statement is still running, such as an `awaitResult()` and its
+    /// Volume transfer, the statement is cancelled first.
     #[napi]
     pub async fn close(&self) -> napi::Result<()> {
         let inner = Arc::clone(&self.inner);
@@ -384,9 +388,24 @@ impl AsyncStatement {
         let canceller = Arc::clone(&self.canceller);
         let results = Arc::clone(&self.results);
         guarded(async move {
-            let taken = {
-                let mut guard = inner.lock().await;
-                guard.take()
+            let taken = match inner.try_lock() {
+                Ok(mut guard) => guard.take(),
+                // A call still running holds `inner` until it returns, such as an
+                // `awaitResult()` and its Volume transfer, so cancel it first. The
+                // cancel stops a transfer at once, and close does not wait for its
+                // server request.
+                Err(_) => {
+                    let in_flight = canceller
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    if let Some(in_flight) = in_flight {
+                        tokio::spawn(async move {
+                            let _ = in_flight.cancel().await;
+                        });
+                    }
+                    inner.lock().await.take()
+                }
             };
             let Some(mut inner_state) = taken else {
                 return Ok(());
@@ -459,6 +478,7 @@ pub struct AsyncResultHandle {
     inner: Arc<ResultSlot>,
     schema: SchemaRef,
     statement_id: String,
+    is_volume_operation: bool,
 }
 
 #[napi]
@@ -469,6 +489,12 @@ impl AsyncResultHandle {
     #[napi(getter)]
     pub fn statement_id(&self) -> &str {
         &self.statement_id
+    }
+
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    #[napi(getter)]
+    pub fn is_volume_operation(&self) -> bool {
+        self.is_volume_operation
     }
 
     /// Pull the next batch of results. Returns `null` when the
@@ -744,6 +770,114 @@ mod tests {
             .expect("close statement");
         drop(in_flight);
         connection.close().await.expect("close session");
+    }
+
+    /// A finished statement whose result is a Volume GET of `/object` into `local`.
+    fn volume_get_result(server: &MockServer, local: &str) -> serde_json::Value {
+        use arrow_array::{ArrayRef, RecordBatch, StringArray};
+        use base64::Engine;
+        let names = ["operation", "presignedUrl", "headers", "localFile"];
+        let url = format!("{}/object", server.uri());
+        let values = ["GET", url.as_str(), "{}", local];
+        let batch =
+            RecordBatch::try_from_iter(names.iter().zip(values).map(|(name, value)| {
+                (*name, Arc::new(StringArray::from(vec![value])) as ArrayRef)
+            }))
+            .unwrap();
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let columns: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(position, name)| {
+                json!({"name": name, "type_name": "STRING", "type_text": "STRING", "position": position})
+            })
+            .collect();
+        json!({
+            "statement_id": STATEMENT,
+            "status": { "state": "SUCCEEDED" },
+            "manifest": {
+                "is_volume_operation": true,
+                "format": "ARROW_STREAM",
+                "schema": { "column_count": names.len(), "columns": columns },
+                "total_chunk_count": 1,
+                "total_row_count": 1,
+            },
+            "result": {
+                "chunk_index": 0,
+                "row_offset": 0,
+                "row_count": 1,
+                "attachment": base64::engine::general_purpose::STANDARD
+                    .encode(writer.into_inner().unwrap()),
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn close_cancels_an_await_result_still_running_a_transfer() {
+        let server = lease_server().await;
+        let dir = std::env::temp_dir().join(format!("napi-close-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("download");
+        Mock::given(method("GET"))
+            .and(path(format!("/api/2.0/sql/statements/{STATEMENT}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(volume_get_result(&server, local.to_str().unwrap())),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/object"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("data")
+                    .set_delay(Duration::from_secs(60)),
+            )
+            .mount(&server)
+            .await;
+        let connection = telemetry_connection(&server, 1_000, Duration::from_secs(300)).await;
+        let options = crate::connection::ExecuteOptions {
+            statement_conf: None,
+            query_tags: None,
+            row_limit: None,
+            lz4_compression: None,
+            positional_params: None,
+            named_params: None,
+            raw_params: None,
+            volume: Some(crate::connection::VolumeExecuteOptions {
+                allowed_paths: vec![dir.to_string_lossy().into_owned()],
+                remove_not_found_is_success: None,
+            }),
+        };
+        let statement = connection
+            .submit_statement("GET".into(), Some(options))
+            .await
+            .expect("submit");
+        let closing = async {
+            while !server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|request| request.url.path() == "/object")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            statement.close().await
+        };
+        let (waited, closed) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(statement.await_result(), closing)
+        })
+        .await
+        .expect("close must stop a running transfer instead of waiting for it");
+        closed.expect("close statement");
+        assert!(waited.is_err());
+        connection.close().await.expect("close session");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

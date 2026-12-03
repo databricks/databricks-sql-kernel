@@ -16,6 +16,14 @@ changes go in the root `NEXT_CHANGELOG.md`.
 - `Session(..., port=None)`: an optional connection port. A value outside
   `0..=65535` raises `ValueError`; a host the kernel can't combine with the port
   raises `KernelError` (`InvalidArgument`).
+- `Statement.set_lz4_compression` overrides Arrow result LZ4 compression per statement.
+- `Statement.set_volume_options(allowed_paths, remove_not_found_is_success=False,
+  input_bytes=None)`: with it, executing a Volume `PUT`, `GET` or `REMOVE` also
+  runs its file transfer; `input_bytes` is the upload for
+  `PUT '__input_stream__'`. `ExecutedStatement` and `ResultStream` expose
+  `is_volume_operation`. `KernelError` carries `local_os_error` and `local_path` for local
+  file failures. A positive `request_timeout_secs` also sets the transfer idle
+  limit.
 - `Session` accepts `proxy_url`, `proxy_bypass_hosts` and `proxy_negotiate_token` (a callable returning a Kerberos token as `bytes`) to authenticate to an HTTP proxy with `Proxy-Authorization: Negotiate`. The wheel links no GSSAPI library.
 
 ### Changed

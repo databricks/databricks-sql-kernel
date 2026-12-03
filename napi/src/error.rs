@@ -158,6 +158,18 @@ pub(crate) fn napi_err_from_kernel(e: KernelError) -> NapiError {
     if let Some(ej) = e.error_details_json {
         obj.insert("errorDetailsJson".to_owned(), Value::from(ej));
     }
+    // A local file error carries what a Node `fs` error needs: the OS error
+    // number, an error kind for when there is none, and the path.
+    if let Some(local) = e.local_error {
+        if let Some(errno) = local.raw_os_error {
+            obj.insert("localOsError".to_owned(), Value::from(errno));
+        }
+        obj.insert(
+            "localErrorKind".to_owned(),
+            Value::from(local_error_kind(local.kind)),
+        );
+        obj.insert("localPath".to_owned(), Value::from(local.path));
+    }
 
     // `to_string` on a JSON object is infallible: every field above is
     // a `String` / `i64` / `u16` / `bool` whose serialization can't fail.
@@ -167,6 +179,18 @@ pub(crate) fn napi_err_from_kernel(e: KernelError) -> NapiError {
     envelope.push_str(&payload);
 
     NapiError::new(status, envelope)
+}
+
+fn local_error_kind(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::NotFound => "NotFound",
+        ErrorKind::PermissionDenied => "PermissionDenied",
+        ErrorKind::AlreadyExists => "AlreadyExists",
+        ErrorKind::NotADirectory => "NotADirectory",
+        ErrorKind::IsADirectory => "IsADirectory",
+        _ => "Other",
+    }
 }
 
 /// Map kernel `ErrorCode` → napi `Status`. The status is mostly
@@ -195,6 +219,31 @@ fn error_code_str(code: ErrorCode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_file_errors_carry_os_error_kind_and_path() {
+        let error =
+            KernelError::not_found().with_local_error(databricks_sql_kernel::LocalFileError::new(
+                Some(2),
+                std::io::ErrorKind::NotFound,
+                "local-file",
+            ));
+        let encoded = napi_err_from_kernel(error);
+        let value: Value = serde_json::from_str(&encoded.reason[ERROR_SENTINEL.len()..]).unwrap();
+        assert_eq!(value["localOsError"], 2);
+        assert_eq!(value["localErrorKind"], "NotFound");
+        assert_eq!(value["localPath"], "local-file");
+
+        let error = KernelError::io().with_local_error(databricks_sql_kernel::LocalFileError::new(
+            None,
+            std::io::ErrorKind::UnexpectedEof,
+            "local-file",
+        ));
+        let encoded = napi_err_from_kernel(error);
+        let value: Value = serde_json::from_str(&encoded.reason[ERROR_SENTINEL.len()..]).unwrap();
+        assert!(value.get("localOsError").is_none());
+        assert_eq!(value["localErrorKind"], "Other");
+    }
 
     #[test]
     fn envelope_carries_sentinel_and_code() {

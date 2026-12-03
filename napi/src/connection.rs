@@ -52,6 +52,7 @@ use crate::util::guarded;
 ///   `key:value` wire shape NodeJS Thrift's `serializeQueryTags`
 ///   produces (`lib/utils/queryTags.ts`). Backslashes in keys are
 ///   doubled; backslash/colon/comma in values are backslash-escaped.
+/// - `lz4Compression` — override the session default for Arrow result compression
 ///
 /// `rowLimit` (SEA `row_limit`) is exposed here and threaded onto the kernel
 /// `StatementSpec`. `positionalParams` (`?`) and `namedParams` (`:name`)
@@ -102,6 +103,8 @@ pub struct ExecuteOptions {
     /// (SEA `row_limit`), independent of any SQL `LIMIT`. Maps to
     /// `StatementSpec.row_limit`. Omitted ⇒ no driver-imposed cap.
     pub row_limit: Option<i64>,
+    /// Request LZ4 compression for Arrow results. Omit to use the session default.
+    pub lz4_compression: Option<bool>,
     /// Positional parameters, in 1-based wire order. Index `i` in this
     /// Vec corresponds to the `i+1`-th `?` placeholder in the SQL.
     /// Each entry is a `{ sqlType, value }` pair — `value` is the
@@ -120,6 +123,26 @@ pub struct ExecuteOptions {
     /// Omit `name` for positional values. Raw parameters cannot be mixed with
     /// typed parameters or combine named and positional markers.
     pub raw_params: Option<Vec<RawParameterInput>>,
+    /// Volume transfer settings. With them, executing a Volume PUT, GET or
+    /// REMOVE also runs its file transfer, and a failed transfer fails the
+    /// execution. Omitted ⇒ a Volume statement returns its instruction row
+    /// and moves no file. Maps to `StatementSpec.volume`. No upload bytes
+    /// can be passed, so `PUT '__input_stream__'` fails.
+    pub volume: Option<VolumeExecuteOptions>,
+}
+
+/// Volume transfer settings for one execution.
+#[allow(
+    dead_code,
+    reason = "exported via napi macro codegen; not called from Rust"
+)]
+#[napi(object)]
+pub struct VolumeExecuteOptions {
+    /// Local directories a PUT may read from and a GET may write to. The
+    /// local path, with symlinks resolved, must be inside one of them.
+    pub allowed_paths: Vec<String>,
+    /// Report success when REMOVE targets an object that does not exist.
+    pub remove_not_found_is_success: Option<bool>,
 }
 
 /// A named bound parameter — a [`TypedValueInput`] plus its `:name`. Kept a
@@ -190,9 +213,11 @@ fn build_statement(
     statement_conf: Option<HashMap<String, String>>,
     query_tags: Option<HashMap<String, Option<String>>>,
     row_limit: Option<i64>,
+    lz4_compression: Option<bool>,
     positional_params: Vec<TypedValue>,
     named_params: Vec<(String, TypedValue)>,
     raw_params: Vec<RawParameterInput>,
+    volume: Option<VolumeExecuteOptions>,
 ) -> napi::Result<databricks_sql_kernel::Statement> {
     // Positional/named mutual-exclusivity is enforced in the kernel's
     // `build_execute_params` (StatementSpec dispatch), so every binding
@@ -215,6 +240,7 @@ fn build_statement(
     }
     // `None` leaves the kernel's omit-the-field default in place.
     stmt.spec().row_limit(row_limit);
+    stmt.spec().lz4_compression(lz4_compression);
     // Bind positional params 1-based on the wire.
     for (i, value) in positional_params.into_iter().enumerate() {
         stmt.spec()
@@ -231,6 +257,12 @@ fn build_statement(
     for raw in raw_params {
         stmt.spec().param_raw(raw.name, raw.sql_type, raw.value);
     }
+    stmt.spec().volume(volume.map(|volume| {
+        databricks_sql_kernel::VolumeOptions::new(
+            volume.allowed_paths.into_iter().map(Into::into).collect(),
+            volume.remove_not_found_is_success.unwrap_or(false),
+        )
+    }));
     Ok(stmt)
 }
 
@@ -293,11 +325,10 @@ impl Connection {
         mut options: Option<ExecuteOptions>,
     ) -> napi::Result<Statement> {
         let inner = Arc::clone(&self.inner);
-        // Pull the scalar knobs out (both `i64`/`u32` are `Copy`) before
-        // the `.take()`s below consume the map fields out of `options`.
-        let row_limit = options.as_ref().and_then(|o| o.row_limit); // Decode positional params before `options` is consumed below; a
-                                                                    // malformed entry surfaces as InvalidArgument here, before any wire
-                                                                    // round-trip.
+        // Read scalar options before consuming the other fields in `options`.
+        let row_limit = options.as_ref().and_then(|o| o.row_limit);
+        let lz4_compression = options.as_ref().and_then(|o| o.lz4_compression);
+        // Invalid positional parameters fail here before any wire round-trip.
         let positional_params = options
             .as_mut()
             .and_then(|o| o.positional_params.take())
@@ -322,6 +353,7 @@ impl Connection {
         // `queryTags` + `statementConf["query_tags"]` definition.
         let statement_conf = options.as_mut().and_then(|o| o.statement_conf.take());
         let query_tags = options.as_mut().and_then(|o| o.query_tags.take());
+        let volume = options.as_mut().and_then(|o| o.volume.take());
         guarded(async move {
             // Build the kernel `Statement` while holding the session lock,
             // then RELEASE the lock before `execute().await`. `Session::statement()`
@@ -342,9 +374,11 @@ impl Connection {
                     statement_conf,
                     query_tags,
                     row_limit,
+                    lz4_compression,
                     positional_params,
                     named_params,
                     raw_params,
+                    volume,
                 )?
                 // session lock released here
             };
@@ -387,6 +421,7 @@ impl Connection {
     ) -> napi::Result<napi::Either<Statement, AsyncStatement>> {
         let inner = Arc::clone(&self.inner);
         let row_limit = options.as_ref().and_then(|o| o.row_limit);
+        let lz4_compression = options.as_ref().and_then(|o| o.lz4_compression);
         let positional_params = options
             .as_mut()
             .and_then(|o| o.positional_params.take())
@@ -405,6 +440,7 @@ impl Connection {
             .unwrap_or_default();
         let statement_conf = options.as_mut().and_then(|o| o.statement_conf.take());
         let query_tags = options.as_mut().and_then(|o| o.query_tags.take());
+        let volume = options.as_mut().and_then(|o| o.volume.take());
         guarded(async move {
             let mut stmt = {
                 let guard = inner.lock().await;
@@ -415,9 +451,11 @@ impl Connection {
                     statement_conf,
                     query_tags,
                     row_limit,
+                    lz4_compression,
                     positional_params,
                     named_params,
                     raw_params,
+                    volume,
                 )?
             };
 
@@ -460,6 +498,7 @@ impl Connection {
         let inner = Arc::clone(&self.inner);
         // Same option decoding as `execute_statement`.
         let row_limit = options.as_ref().and_then(|o| o.row_limit);
+        let lz4_compression = options.as_ref().and_then(|o| o.lz4_compression);
         let positional_params = options
             .as_mut()
             .and_then(|o| o.positional_params.take())
@@ -478,6 +517,7 @@ impl Connection {
             .unwrap_or_default();
         let statement_conf = options.as_mut().and_then(|o| o.statement_conf.take());
         let query_tags = options.as_mut().and_then(|o| o.query_tags.take());
+        let volume = options.as_mut().and_then(|o| o.volume.take());
         guarded(async move {
             // Build the kernel `Statement` under the session lock, release
             // the lock, then hand the built statement to the
@@ -495,9 +535,11 @@ impl Connection {
                     statement_conf,
                     query_tags,
                     row_limit,
+                    lz4_compression,
                     positional_params,
                     named_params,
                     raw_params,
+                    volume,
                 )?
                 // session lock released here
             };
@@ -518,7 +560,7 @@ impl Connection {
     /// uses (`runAsync: true`): the SEA backend submits, returns a
     /// pending operation handle, and polls to terminal during
     /// fetch. Option semantics (statementConf / queryTags /
-    /// rowLimit / positional + named params) match `executeStatement`.
+    /// rowLimit / lz4Compression / positional + named params) match `executeStatement`.
     /// Submit always sends `wait_timeout=0s` so the call returns
     /// immediately; the caller drives completion via `status()` /
     /// `awaitResult()`. Only the blocking-vs-pending return contract
@@ -533,6 +575,7 @@ impl Connection {
         // Same option decoding as `execute_statement` — malformed
         // params surface as InvalidArgument before any wire round-trip.
         let row_limit = options.as_ref().and_then(|o| o.row_limit);
+        let lz4_compression = options.as_ref().and_then(|o| o.lz4_compression);
         let positional_params = options
             .as_mut()
             .and_then(|o| o.positional_params.take())
@@ -553,6 +596,7 @@ impl Connection {
         // kernel `StatementSpec` owns the merge + serialisation.
         let statement_conf = options.as_mut().and_then(|o| o.statement_conf.take());
         let query_tags = options.as_mut().and_then(|o| o.query_tags.take());
+        let volume = options.as_mut().and_then(|o| o.volume.take());
         guarded(async move {
             // Build the kernel `Statement` while holding the session lock,
             // then RELEASE the lock before `submit().await` — same shape as
@@ -573,9 +617,11 @@ impl Connection {
                     statement_conf,
                     query_tags,
                     row_limit,
+                    lz4_compression,
                     positional_params,
                     named_params,
                     raw_params,
+                    volume,
                 )?
                 // session lock released here
             };
@@ -703,7 +749,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_statement_forwards_raw_params_and_rejects_mixed_binding() {
+    async fn build_statement_forwards_options_and_rejects_mixed_binding() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/2.0/sql/warehouses/test_wh/sessions"))
@@ -745,6 +791,31 @@ mod tests {
             .await
             .expect("session opens against mock server");
 
+        let volume = VolumeExecuteOptions {
+            allowed_paths: vec!["/data".into()],
+            remove_not_found_is_success: Some(true),
+        };
+        let volume_stmt = build_statement(
+            &session,
+            "GET".into(),
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            vec![],
+            vec![],
+            Some(volume),
+        )
+        .expect("volume statement builds");
+        let options = volume_stmt
+            .spec_ref()
+            .volume
+            .as_ref()
+            .expect("volume options set");
+        assert_eq!(options.allowed_paths, [std::path::PathBuf::from("/data")]);
+        assert!(options.remove_not_found_is_success);
+
         let raw = || RawParameterInput {
             name: None,
             sql_type: "INTERVAL MONTH".into(),
@@ -756,9 +827,11 @@ mod tests {
             None,
             None,
             None,
+            Some(false),
             vec![],
             vec![],
             vec![raw()],
+            None,
         )
         .expect("raw statement builds");
         let dispatched_err = raw_stmt
@@ -778,6 +851,7 @@ mod tests {
         assert_eq!(statement_requests.len(), 1);
         let body: serde_json::Value =
             serde_json::from_slice(&statement_requests[0].body).expect("statement request is JSON");
+        assert_eq!(body["result_compression"], "NONE");
         assert_eq!(
             body["parameters"],
             json!([{ "ordinal": 1, "type": "INTERVAL MONTH", "value": "13" }])
@@ -789,9 +863,11 @@ mod tests {
             None,
             None,
             None,
+            None,
             vec![TypedValue::Int32(1)],
             vec![],
             vec![raw()],
+            None,
         )
         .expect("mixed statement builds before dispatch validation");
         let mixed_err = mixed_stmt

@@ -467,7 +467,8 @@ pub struct ConnectionOptions {
     /// long a single HTTP round-trip may block waiting on the server
     /// before the request errors out. Maps onto the kernel
     /// [`HttpConfig::request_timeout`] (the internal reqwest
-    /// `Client::timeout`).
+    /// `Client::timeout`), which is also the idle limit for Volume file
+    /// transfers. `0` keeps the kernel default.
     ///
     /// Omitted ⇒ kernel default (120 000 ms / 120 s). Napi-rs
     /// serialises `u32` as JS `number`; the largest representable value
@@ -680,8 +681,8 @@ fn build_http_config(options: &mut ConnectionOptions) -> HttpConfig {
     }
     // Per-connection socket read timeout. Maps onto the kernel's
     // `request_timeout` (the reqwest `Client::timeout`). Omitted ⇒ kernel
-    // default (120 s).
-    if let Some(ms) = options.socket_timeout_ms {
+    // default (120 s), and so does `0`.
+    if let Some(ms) = options.socket_timeout_ms.filter(|&ms| ms != 0) {
         http.request_timeout = std::time::Duration::from_millis(u64::from(ms));
     }
     http
@@ -929,6 +930,16 @@ pub async fn open_session(mut options: ConnectionOptions) -> napi::Result<Connec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_timeout_zero_keeps_the_request_default() {
+        let mut options = base();
+        options.socket_timeout_ms = Some(0);
+        assert_eq!(
+            build_http_config(&mut options).request_timeout,
+            build_http_config(&mut base()).request_timeout
+        );
+    }
 
     /// Minimal options with only the required transport fields set;
     /// auth fields default to "absent" so each test sets what it needs.

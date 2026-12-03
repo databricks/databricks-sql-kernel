@@ -63,6 +63,10 @@ and proxy behavior, TLS, logging, telemetry, result fetching, query execution,
 and metadata. Supply credentials at runtime and do not place them in source
 code, manifests, logs, or connection URLs.
 
+LZ4 compression is enabled by default for Arrow query results. Set the database
+option `adbc.databricks.enable_query_result_lz4_compression` to `"false"` or
+integer `0` to request uncompressed results.
+
 ## Supported functionality
 
 The driver supports query and update execution, parameter binding,
@@ -72,6 +76,18 @@ optional C interface and native Rust asynchronous submission and polling.
 
 Transactions, partitioned execution, statistics, and progress reporting are
 not currently implemented.
+
+## Volume file operations
+
+Set the statement option `adbc.databricks.statement.staging_allowed_local_paths`
+to a JSON array of local directories to run the file transfer for a Volume
+`PUT`, `GET` or `REMOVE` before results are returned; the instruction row stays
+readable. Local paths, with symlinks resolved, must be inside one of those
+directories, and `[]` allows only `REMOVE`. The option stays set until it is set
+to JSON `null`. Without it, `execute` returns the server's instruction row and
+moves no file, and `execute_update` fails with `InvalidState`. `REMOVE` of a
+missing object succeeds. `PUT` from an input stream is not supported.
+`SocketTimeout` also limits how long a transfer may go without progress.
 
 ## Compatibility and status
 

@@ -77,6 +77,22 @@ static void test_null_guards(void) {
 
   rc = kernel_statement_set_query_tags(NULL, "team:eng");
   CHECK(rc == KernelStatusCode_InvalidArgument, "statement_set_query_tags(NULL) → InvalidArgument");
+  rc = kernel_statement_set_volume_options(NULL, "[]", false);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "statement_set_volume_options(NULL) → InvalidArgument");
+  CHECK(kernel_get_last_error_code() == NULL && kernel_get_last_error_local_os_error() == 0 &&
+            kernel_get_last_error_local_path() == NULL,
+        "last error without a code or local file carries none");
+  bool marked = true;
+  rc = kernel_executed_statement_is_volume_operation(NULL, &marked);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "executed_statement_is_volume_operation(NULL) → InvalidArgument");
+  rc = kernel_result_stream_is_volume_operation(NULL, &marked);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "result_stream_is_volume_operation(NULL) → InvalidArgument");
+  rc = kernel_executed_async_statement_is_volume_operation(NULL, &marked);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "executed_async_statement_is_volume_operation(NULL) → InvalidArgument");
   kernel_executed_statement_t* exec = (kernel_executed_statement_t*)0x1;
   rc = kernel_statement_execute_with_timeout_ms(NULL, 1, &exec);
   CHECK(rc == KernelStatusCode_InvalidArgument,
@@ -340,6 +356,8 @@ static void test_client_conf_setter(void) {
   KernelStatusCode rc =
       kernel_session_config_set_client_conf(config, "cloudfetch_enabled", "false");
   CHECK(rc == KernelStatusCode_Success, "set_client_conf cloudfetch_enabled=false succeeds");
+  rc = kernel_session_config_set_client_conf(config, "lz4_compression_enabled", "false");
+  CHECK(rc == KernelStatusCode_Success, "set_client_conf lz4_compression_enabled=false succeeds");
   rc = kernel_session_config_set_client_conf(config, "cloudfetch_max_chunks_in_memory", "32");
   CHECK(rc == KernelStatusCode_Success, "set_client_conf max_chunks=32 succeeds");
   rc = kernel_session_config_set_client_conf(config, "complex_types_as_json", "true");

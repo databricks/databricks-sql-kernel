@@ -61,6 +61,12 @@ impl ResultStream {
         self.schema.as_ref().to_pyarrow(py)
     }
 
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    #[getter]
+    fn is_volume_operation(&self) -> PyResult<bool> {
+        Ok(alive!(self, "ResultStream").stream.is_volume_operation())
+    }
+
     /// Pull the next batch as a `pyarrow.RecordBatch`, or `None` when
     /// exhausted.
     fn fetch_next_batch<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
