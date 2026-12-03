@@ -1835,6 +1835,24 @@ mod tests {
             ])
             .unwrap();
         let mut connection = database.new_connection().unwrap();
+        // The option reads back as set, clears with JSON null and rejects other JSON.
+        let mut options = connection.new_statement().unwrap();
+        let key = || OptionStatement::Other(STAGING_ALLOWED_PATHS_OPTION.into());
+        options
+            .set_option(key(), r#"["/tmp/files"]"#.into())
+            .unwrap();
+        assert_eq!(
+            options.get_option_string(key()).unwrap(),
+            r#"["/tmp/files"]"#
+        );
+        options.set_option(key(), "null".into()).unwrap();
+        assert_eq!(
+            options.get_option_string(key()).unwrap_err().status,
+            Status::NotFound
+        );
+        let error = options.set_option(key(), "{}".into()).unwrap_err();
+        assert_eq!(error.status, Status::InvalidArguments);
+        drop(options);
         let mut statement = |sql: &str, staging: bool| {
             let mut statement = connection.new_statement().unwrap();
             statement.set_sql_query(sql).unwrap();
