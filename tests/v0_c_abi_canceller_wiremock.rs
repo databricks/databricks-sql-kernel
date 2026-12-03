@@ -63,6 +63,7 @@ use databricks_sql_kernel::c_abi::statement::{
     kernel_executed_async_statement_canceller_free, kernel_executed_async_statement_canceller_new,
     kernel_executed_async_statement_canceller_t, kernel_executed_async_statement_close,
     kernel_executed_async_statement_get_result_stream,
+    kernel_executed_async_statement_is_volume_operation,
     kernel_executed_async_statement_num_modified_rows, kernel_executed_async_statement_query_id,
     kernel_executed_async_statement_status, kernel_executed_async_statement_t,
     kernel_executed_statement_close, kernel_executed_statement_get_result_stream,
@@ -156,6 +157,88 @@ fn async_c_abi_submit_poll_and_materialise() {
             KernelStatusCode::Success
         );
         assert!(!stream.is_null());
+        assert_eq!(
+            kernel_result_stream_close(stream),
+            KernelStatusCode::Success
+        );
+        assert_eq!(
+            kernel_executed_async_statement_close(exec),
+            KernelStatusCode::Success
+        );
+        assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
+        assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+    }
+}
+
+#[test]
+fn async_c_abi_reports_the_volume_marker_from_the_successful_status_poll() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        mount_create_session(&server).await;
+        mount_close_any(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(running_body("stmt-volume")))
+            .mount(&server)
+            .await;
+        let mut marked: serde_json::Value =
+            serde_json::from_str(&succeeded_empty_body("stmt-volume")).unwrap();
+        marked["manifest"]["is_volume_operation"] = json!(true);
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/sql/statements/stmt-volume"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(marked.to_string()))
+            .mount(&server)
+            .await;
+        server
+    });
+
+    unsafe {
+        let session = open_session_c_abi(&server.uri());
+        let mut stmt = std::ptr::null_mut();
+        assert_eq!(
+            kernel_session_new_statement(session, &mut stmt),
+            KernelStatusCode::Success
+        );
+        let sql = CString::new("GET '/Volumes/c/s/v/f' TO '/tmp/f'").unwrap();
+        assert_eq!(
+            kernel_statement_set_sql(stmt, sql.as_ptr()),
+            KernelStatusCode::Success
+        );
+        let mut exec: *mut kernel_executed_async_statement_t = std::ptr::null_mut();
+        assert_eq!(
+            kernel_statement_submit(stmt, &mut exec),
+            KernelStatusCode::Success
+        );
+        let mut volume = true;
+        assert_eq!(
+            kernel_executed_async_statement_is_volume_operation(exec, &mut volume),
+            KernelStatusCode::Success
+        );
+        assert!(!volume, "the RUNNING submit response carries no result");
+
+        let mut status = KernelStatementStatusKind::Pending;
+        assert_eq!(
+            kernel_executed_async_statement_status(exec, &mut status),
+            KernelStatusCode::Success
+        );
+        assert_eq!(status, KernelStatementStatusKind::Succeeded);
+        assert_eq!(
+            kernel_executed_async_statement_is_volume_operation(exec, &mut volume),
+            KernelStatusCode::Success
+        );
+        assert!(volume);
+
+        let mut stream: *mut kernel_result_stream_t = std::ptr::null_mut();
+        assert_eq!(
+            kernel_executed_async_statement_get_result_stream(exec, &mut stream),
+            KernelStatusCode::Success
+        );
+        assert_eq!(
+            kernel_executed_async_statement_is_volume_operation(exec, &mut volume),
+            KernelStatusCode::Success
+        );
+        assert!(!volume, "reading the result consumes the status response");
         assert_eq!(
             kernel_result_stream_close(stream),
             KernelStatusCode::Success

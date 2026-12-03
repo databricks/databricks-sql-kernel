@@ -90,6 +90,9 @@ static void test_null_guards(void) {
   rc = kernel_result_stream_is_volume_operation(NULL, &marked);
   CHECK(rc == KernelStatusCode_InvalidArgument,
         "result_stream_is_volume_operation(NULL) → InvalidArgument");
+  rc = kernel_executed_async_statement_is_volume_operation(NULL, &marked);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "executed_async_statement_is_volume_operation(NULL) → InvalidArgument");
   kernel_executed_statement_t* exec = (kernel_executed_statement_t*)0x1;
   rc = kernel_statement_execute_with_timeout_ms(NULL, 1, &exec);
   CHECK(rc == KernelStatusCode_InvalidArgument,

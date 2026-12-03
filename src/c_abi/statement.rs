@@ -1158,6 +1158,32 @@ pub unsafe extern "C" fn kernel_executed_async_statement_get_result_stream(
     })
 }
 
+/// Whether the last status poll reported success for a statement the server
+/// marks as a Volume PUT, GET or REMOVE, whose result read runs the transfer.
+///
+/// # Safety
+/// `exec` must be a valid pointer and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_executed_async_statement_is_volume_operation(
+    exec: *const kernel_executed_async_statement_t,
+    out: *mut bool,
+) -> KernelStatusCode {
+    catch_ffi(|| {
+        let Some(handle) = (exec as *const ExecutedAsyncHandle).as_ref() else {
+            return store_invalid_arg(
+                "kernel_executed_async_statement_is_volume_operation: exec must not be null",
+            );
+        };
+        if out.is_null() {
+            return store_invalid_arg(
+                "kernel_executed_async_statement_is_volume_operation: out must not be null",
+            );
+        }
+        std::ptr::write(out, handle.exec.is_volume_operation());
+        KernelStatusCode::Success
+    })
+}
+
 /// Rows modified by the statement, or `-1` if unavailable / on error.
 ///
 /// # Safety
