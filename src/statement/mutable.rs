@@ -157,6 +157,7 @@ fn build_execute_params(
         },
         parameter_sets: Vec::new(),
         status_poll_telemetry: None,
+        lz4_compression: spec.lz4_compression,
     };
     if spec.parameter_sets.is_empty() {
         exec_params.scalar.parameters = build_parameters(

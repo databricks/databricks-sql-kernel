@@ -17,6 +17,7 @@ layout, or npm publishing. Pure-kernel changes go in the root
 - `ConnectionOptions.port`: an optional connection port. A value outside
   `0..=65535`, or a host the kernel can't combine with the port, gives
   `InvalidArgument`.
+- `ExecuteOptions.lz4Compression` overrides Arrow result LZ4 compression per statement.
 
 ### Changed
 
