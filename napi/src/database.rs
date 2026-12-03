@@ -113,11 +113,59 @@ fn resolve_auth_config(
     header_provider: Option<HeaderProvider>,
 ) -> napi::Result<AuthConfig> {
     match (options.auth_mode.unwrap_or_default(), header_provider) {
-        (AuthMode::External, Some(provider)) => Ok(external_auth_config(provider)),
+        (AuthMode::External, Some(provider)) => {
+            validate_external_auth_options(options)?;
+            Ok(external_auth_config(provider))
+        }
         (_, Some(_)) => Err(napi_err_from_kernel(
             KernelError::invalid_argument().message("headerProvider requires authMode External"),
         )),
         (_, None) => build_auth_config(options),
+    }
+}
+
+/// Reject credential settings that External would otherwise ignore.
+fn validate_external_auth_options(options: &ConnectionOptions) -> napi::Result<()> {
+    let conflicts = [
+        ("token", options.token.is_some()),
+        ("oauthClientId", options.oauth_client_id.is_some()),
+        ("oauthClientSecret", options.oauth_client_secret.is_some()),
+        ("oauthRedirectPort", options.oauth_redirect_port.is_some()),
+        ("oauthScopes", options.oauth_scopes.is_some()),
+        ("tokenUrl", options.token_url.is_some()),
+        ("tokenCacheEnabled", options.token_cache_enabled.is_some()),
+        (
+            "tokenCachePassphrase",
+            options.token_cache_passphrase.is_some(),
+        ),
+        ("jwtKeyFile", options.jwt_key_file.is_some()),
+        ("jwtKid", options.jwt_kid.is_some()),
+        ("jwtPassphrase", options.jwt_passphrase.is_some()),
+        ("jwtAlgorithm", options.jwt_algorithm.is_some()),
+        (
+            "identityFederationClientId",
+            options.identity_federation_client_id.is_some(),
+        ),
+        ("azureClientId", options.azure_client_id.is_some()),
+        ("azureClientSecret", options.azure_client_secret.is_some()),
+        ("azureTenantId", options.azure_tenant_id.is_some()),
+        (
+            "azureWorkspaceResourceId",
+            options.azure_workspace_resource_id.is_some(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, present)| present.then_some(name))
+    .collect::<Vec<_>>();
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(napi_err_from_kernel(
+            KernelError::invalid_argument().message(format!(
+                "authMode External cannot be combined with {}",
+                conflicts.join(", ")
+            )),
+        ))
     }
 }
 
@@ -213,7 +261,7 @@ pub struct ConnectionOptions {
     /// existing PAT callers pass only `token`).
     pub auth_mode: Option<AuthMode>,
     /// Personal access token. Required (and non-empty) for
-    /// [`AuthMode::Pat`]; ignored otherwise.
+    /// [`AuthMode::Pat`]; rejected for [`AuthMode::External`], ignored otherwise.
     pub token: Option<String>,
     /// OAuth client id. Required for [`AuthMode::OAuthM2m`]; optional for
     /// [`AuthMode::OAuthU2m`] (defaults to `databricks-sql-connector`).
@@ -876,7 +924,8 @@ fn geospatial_result_representation(enabled: Option<bool>) -> GeospatialResultRe
 /// `External`. It is an async function returning `HeaderEntry[]` (usually an
 /// `Authorization` entry plus any extra headers), called once per
 /// authenticated request with no caching; the kernel's token-federation
-/// exchange does not run for it. A rejection fails that request.
+/// exchange does not run for it. A rejection fails that request. Conflicting
+/// token, OAuth, JWT, Azure, federation or token-cache options are rejected.
 ///
 /// The JS-visible name is `openSession` (napi-rs converts snake_case
 /// to camelCase for free functions).
@@ -1113,6 +1162,47 @@ mod tests {
         assert_invalid_arg(
             resolve_auth_config(&o, None).unwrap_err(),
             "requires a headerProvider",
+        );
+    }
+
+    #[test]
+    fn external_mode_rejects_conflicting_auth_options() {
+        assert!(validate_external_auth_options(&base()).is_ok());
+        macro_rules! conflict {
+            ($field:ident, $value:expr, $name:literal) => {{
+                let mut o = base();
+                o.$field = Some($value);
+                assert_invalid_arg(validate_external_auth_options(&o).unwrap_err(), $name);
+            }};
+        }
+        conflict!(token, "secret".into(), "token");
+        conflict!(oauth_client_id, "id".into(), "oauthClientId");
+        conflict!(oauth_client_secret, "secret".into(), "oauthClientSecret");
+        conflict!(oauth_redirect_port, 8030, "oauthRedirectPort");
+        conflict!(oauth_scopes, vec!["sql".into()], "oauthScopes");
+        conflict!(token_url, "url".into(), "tokenUrl");
+        conflict!(token_cache_enabled, false, "tokenCacheEnabled");
+        conflict!(
+            token_cache_passphrase,
+            "secret".into(),
+            "tokenCachePassphrase"
+        );
+        conflict!(jwt_key_file, "file".into(), "jwtKeyFile");
+        conflict!(jwt_kid, "kid".into(), "jwtKid");
+        conflict!(jwt_passphrase, "secret".into(), "jwtPassphrase");
+        conflict!(jwt_algorithm, "RS256".into(), "jwtAlgorithm");
+        conflict!(
+            identity_federation_client_id,
+            "id".into(),
+            "identityFederationClientId"
+        );
+        conflict!(azure_client_id, "id".into(), "azureClientId");
+        conflict!(azure_client_secret, "secret".into(), "azureClientSecret");
+        conflict!(azure_tenant_id, "tenant".into(), "azureTenantId");
+        conflict!(
+            azure_workspace_resource_id,
+            "workspace".into(),
+            "azureWorkspaceResourceId"
         );
     }
 

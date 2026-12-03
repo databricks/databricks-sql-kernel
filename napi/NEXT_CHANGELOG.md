@@ -19,7 +19,7 @@ layout, or npm publishing. Pure-kernel changes go in the root
   `InvalidArgument`.
 - `authMode: External` with an async `headerProvider` (the second
   `openSession` argument) that returns the request headers, called for every
-  request.
+  request. Conflicting token or OAuth options are rejected.
 - `ExecuteOptions.lz4Compression` overrides Arrow result LZ4 compression per statement.
 - `ExecuteOptions.volume` (`{ allowedPaths, removeNotFoundIsSuccess? }`): with
   it, executing a Volume `PUT`, `GET` or `REMOVE` also runs its file transfer.

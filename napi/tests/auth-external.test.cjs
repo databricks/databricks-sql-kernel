@@ -76,6 +76,25 @@ test('rejected provider fails unauthenticated before sending a request', async (
   });
 });
 
+test('external auth rejects conflicting credentials before calling the provider', async () => {
+  await withServer(async (options, requests) => {
+    let calls = 0;
+    await assert.rejects(openSession({ ...options, token: 'unused' }, async () => {
+      calls += 1;
+      return [];
+    }), (error) => {
+      const prefix = '__databricks_error__:';
+      assert.ok(error.message.startsWith(prefix), error.message);
+      const detail = JSON.parse(error.message.slice(prefix.length));
+      assert.equal(detail.code, 'InvalidArgument');
+      assert.match(detail.message, /token/);
+      return true;
+    });
+    assert.equal(calls, 0);
+    assert.equal(requests.length, 0);
+  });
+});
+
 test('an idle external-auth connection does not keep Node alive', async () => {
   await withServer(async (options, requests) => {
     const script = `

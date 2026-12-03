@@ -245,7 +245,7 @@ export interface ConnectionOptions {
   authMode?: AuthMode
   /**
    * Personal access token. Required (and non-empty) for
-   * [`AuthMode::Pat`]; ignored otherwise.
+   * [`AuthMode::Pat`]; rejected for [`AuthMode::External`], ignored otherwise.
    */
   token?: string
   /**
@@ -662,7 +662,8 @@ export interface ConnectionOptions {
  * `External`. It is an async function returning `HeaderEntry[]` (usually an
  * `Authorization` entry plus any extra headers), called once per
  * authenticated request with no caching; the kernel's token-federation
- * exchange does not run for it. A rejection fails that request.
+ * exchange does not run for it. A rejection fails that request. Conflicting
+ * token, OAuth, JWT, Azure, federation or token-cache options are rejected.
  *
  * The JS-visible name is `openSession` (napi-rs converts snake_case
  * to camelCase for free functions).

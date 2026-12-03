@@ -168,6 +168,8 @@ Bindings: pyo3
 `dict[str, str]`); napi `authMode: External` + an async `headerProvider`
 (second `openSession` argument) returning `HeaderEntry[]`; C ABI
 `kernel_session_config_set_auth_external` with a `KernelAuthHeadersCallback`.
+The Python and Node bindings reject conflicting token, OAuth, JWT, Azure,
+federation and token-cache options with External authentication.
 
 One further variant is reserved but not usable in v0:
 `OAuthFederation` (RFC 8693 token exchange — returns `InvalidArgument`

@@ -740,8 +740,10 @@ pub unsafe extern "C" fn kernel_session_config_set_auth_azure_sp(
 /// that request with `Unauthenticated` and no retry. Values with CR, LF or NUL
 /// fail the request; kernel-managed headers (`User-Agent`, `Content-Type`,
 /// `Content-Length`, `Host`, `Transfer-Encoding`, `Connection`,
-/// `Accept-Encoding`, `x-databricks-org-id`) are ignored. The kernel's token-federation exchange
-/// does not run for this mode, and `set_identity_federation_client_id` does not
+/// `Accept-Encoding`, `x-databricks-org-id`, `x-databricks-metadata-operation-type`,
+/// `x-databricks-sea-can-run-fully-sync`, and
+/// `x-databricks-require-thrift-native-metadata`) are ignored. The kernel's
+/// token-federation exchange does not run for this mode, and `set_identity_federation_client_id` does not
 /// apply to it. Mutually exclusive with the other `set_auth_*` setters — the
 /// last one called wins.
 ///
