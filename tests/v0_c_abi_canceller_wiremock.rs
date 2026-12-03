@@ -247,6 +247,20 @@ fn async_c_abi_reports_the_volume_marker_from_the_successful_status_poll() {
             kernel_result_stream_close(stream),
             KernelStatusCode::Success
         );
+        let mut next: *mut kernel_executed_async_statement_t = std::ptr::null_mut();
+        assert_eq!(
+            kernel_statement_submit(stmt, &mut next),
+            KernelStatusCode::Success
+        );
+        assert_eq!(
+            kernel_executed_async_statement_is_volume_operation(exec, &mut volume),
+            KernelStatusCode::InvalidStatementHandle,
+            "a re-execute invalidates the earlier handle"
+        );
+        assert_eq!(
+            kernel_executed_async_statement_close(next),
+            KernelStatusCode::Success
+        );
         assert_eq!(
             kernel_executed_async_statement_close(exec),
             KernelStatusCode::Success

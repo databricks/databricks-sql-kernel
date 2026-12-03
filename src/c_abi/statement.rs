@@ -1179,8 +1179,13 @@ pub unsafe extern "C" fn kernel_executed_async_statement_is_volume_operation(
                 "kernel_executed_async_statement_is_volume_operation: out must not be null",
             );
         }
-        std::ptr::write(out, handle.exec.is_volume_operation());
-        KernelStatusCode::Success
+        match handle.exec.is_volume_operation() {
+            Ok(volume) => {
+                std::ptr::write(out, volume);
+                KernelStatusCode::Success
+            }
+            Err(error) => store_and_code(error),
+        }
     })
 }
 
