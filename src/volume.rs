@@ -27,7 +27,7 @@ use arrow_schema::DataType;
 use futures::{Stream, StreamExt, TryStreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, RETRY_AFTER};
 use reqwest::{Client, Method, Response, StatusCode, Url};
-use std::io::{Read, Seek};
+use std::io::Seek;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -715,18 +715,12 @@ async fn prepare(
                     "A Volume PUT reads regular files only",
                 ));
             }
-            let mut file = std::fs::File::open(&path).map_err(local_error)?;
-            if metadata.len() > 0 {
-                return Ok(Local::Upload(Upload::File {
-                    file: Arc::new(file),
-                    length: metadata.len(),
-                    name,
-                }));
-            }
-            // Files such as procfs entries report no size.
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).map_err(local_error)?;
-            Ok(Local::Upload(Upload::Bytes(bytes.into())))
+            let file = std::fs::File::open(&path).map_err(local_error)?;
+            Ok(Local::Upload(Upload::File {
+                file: Arc::new(file),
+                length: metadata.len(),
+                name,
+            }))
         }
         Operation::Get(requested) => {
             let path = allowed_path(&requested, &roots)?;
@@ -1469,24 +1463,6 @@ mod tests {
                 ErrorCode::NotFound
             );
         }
-    }
-
-    #[tokio::test]
-    #[cfg(target_os = "linux")]
-    async fn put_sources_without_a_usable_size_upload_their_content() {
-        let server = MockServer::start().await;
-        Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&server)
-            .await;
-        // procfs files report size 0 but have content.
-        let source = Path::new("/proc/self/cmdline");
-        let put = instruction("PUT", &server.uri(), source);
-        run(&storage(0, None), put, Path::new("/proc"))
-            .await
-            .unwrap();
-        let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests[0].body, std::fs::read(source).unwrap());
     }
 
     #[cfg(unix)]
