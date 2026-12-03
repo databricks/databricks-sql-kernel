@@ -169,10 +169,8 @@ impl SessionInner {
     pub(crate) fn new_volume_state(
         &self,
         options: Option<crate::volume::VolumeOptions>,
-        sql: Option<&str>,
     ) -> Arc<crate::volume::VolumeState> {
-        let volume_command = sql.is_some_and(crate::volume::is_volume_command);
-        self.storage.transfer_state(options, volume_command)
+        self.storage.transfer_state(options)
     }
 
     /// Crate-internal accessor for the server-issued session ID.

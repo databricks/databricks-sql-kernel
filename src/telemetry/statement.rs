@@ -375,49 +375,45 @@ mod tests {
 
     #[tokio::test]
     async fn failed_volume_completion_finalizes_statement_with_error() {
-        // (server marked it, statement is a Volume command): a failed transfer,
-        // then a Volume command the server left unmarked.
-        for (marked, volume_command) in [(true, false), (false, true)] {
-            let connection = Arc::new(CapturingConnectionTelemetry::default());
-            let telemetry = StatementTelemetry::new(
-                connection.clone(),
-                StatementType::Sql,
-                OperationType::ExecuteStatement,
-            );
-            let batch = RecordBatch::try_from_iter([(
-                "n",
-                Arc::new(arrow_array::Int64Array::from(vec![1])) as arrow_array::ArrayRef,
-            )])
+        let connection = Arc::new(CapturingConnectionTelemetry::default());
+        let telemetry = StatementTelemetry::new(
+            connection.clone(),
+            StatementType::Sql,
+            OperationType::ExecuteStatement,
+        );
+        let batch = RecordBatch::try_from_iter([(
+            "n",
+            Arc::new(arrow_array::Int64Array::from(vec![1])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let reader = crate::reader::test_utils::MockReader::new(vec![batch]);
+        let mut stream = ResultStream::from_reader(Box::new(reader)).await.unwrap();
+        stream.attach_telemetry(telemetry);
+        let manifest: crate::types::sea::ResultManifest =
+            serde_json::from_value(serde_json::json!({
+                "is_volume_operation": true,
+                "format": "ARROW_STREAM",
+                "schema": {"column_count": 1, "columns": []},
+            }))
             .unwrap();
-            let reader = crate::reader::test_utils::MockReader::new(vec![batch]);
-            let mut stream = ResultStream::from_reader(Box::new(reader)).await.unwrap();
-            stream.attach_telemetry(telemetry);
-            let manifest: crate::types::sea::ResultManifest =
-                serde_json::from_value(serde_json::json!({
-                    "is_volume_operation": marked,
-                    "format": "ARROW_STREAM",
-                    "schema": {"column_count": 1, "columns": []},
-                }))
-                .unwrap();
-            let storage = Arc::new(crate::volume::Storage::new(
-                Default::default(),
-                None,
-                Default::default(),
-                None,
-                tokio::runtime::Handle::current(),
-            ));
-            let volume = storage.transfer_state(Some(Default::default()), volume_command);
-            let error = stream
-                .complete_volume(Some(&manifest), Some(&volume))
-                .await
-                .unwrap_err();
+        let storage = Arc::new(crate::volume::Storage::new(
+            Default::default(),
+            None,
+            Default::default(),
+            None,
+            tokio::runtime::Handle::current(),
+        ));
+        let volume = storage.transfer_state(Some(Default::default()));
+        let error = stream
+            .complete_volume(Some(&manifest), Some(&volume))
+            .await
+            .unwrap_err();
 
-            drop(stream);
+        drop(stream);
 
-            let events = connection.statement_events.lock().expect("events mutex");
-            assert_eq!(events.len(), 1, "marked={marked}");
-            assert_eq!(events[0].error_code, Some(error.code), "marked={marked}");
-        }
+        let events = connection.statement_events.lock().expect("events mutex");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].error_code, Some(error.code));
     }
 
     #[tokio::test]

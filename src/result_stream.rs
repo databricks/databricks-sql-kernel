@@ -654,18 +654,14 @@ impl ResultStream {
         volume: Option<&Arc<crate::volume::VolumeState>>,
     ) -> Result<()> {
         self.is_volume_operation = manifest.is_some_and(|manifest| manifest.is_volume_operation);
-        let Some(volume) = volume else {
+        let Some(volume) = volume.filter(|_| self.is_volume_operation) else {
             return Ok(());
         };
-        let result = if self.is_volume_operation {
-            let instruction = self
-                .peek_first_batch()
-                .await
-                .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
-            volume.complete(instruction).await
-        } else {
-            volume.unmarked()
-        };
+        let instruction = self
+            .peek_first_batch()
+            .await
+            .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
+        let result = volume.complete(instruction).await;
         if let Err(error) = &result {
             self.finalize_telemetry(Some(error));
         }

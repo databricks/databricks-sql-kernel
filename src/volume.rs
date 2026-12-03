@@ -115,29 +115,6 @@ impl std::fmt::Debug for VolumeOptions {
     }
 }
 
-/// Whether `sql` is a Volume PUT, GET or REMOVE, judged by its first keyword
-/// after any leading comments.
-pub(crate) fn is_volume_command(sql: &str) -> bool {
-    let mut rest = sql.trim_start();
-    loop {
-        if let Some(comment) = rest.strip_prefix("--") {
-            rest = comment.split_once('\n').map_or("", |(_, rest)| rest);
-        } else if let Some(comment) = rest.strip_prefix("/*") {
-            rest = comment.split_once("*/").map_or("", |(_, rest)| rest);
-        } else {
-            break;
-        }
-        rest = rest.trim_start();
-    }
-    let keyword = rest
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .next()
-        .unwrap_or("");
-    ["PUT", "GET", "REMOVE"]
-        .iter()
-        .any(|command| keyword.eq_ignore_ascii_case(command))
-}
-
 /// Storage access shared by a session's Volume transfers.
 pub(crate) struct Storage {
     config: HttpClientConfig,
@@ -170,12 +147,10 @@ impl Storage {
     }
 
     /// State for one execution's transfer. Without options, the execution
-    /// transfers nothing. `volume_command` is whether the statement is a Volume
-    /// PUT, GET or REMOVE.
+    /// transfers nothing.
     pub(crate) fn transfer_state(
         self: &Arc<Self>,
         mut options: Option<VolumeOptions>,
-        volume_command: bool,
     ) -> Arc<VolumeState> {
         let input_bytes = options
             .as_mut()
@@ -183,7 +158,6 @@ impl Storage {
         Arc::new(VolumeState {
             storage: Arc::clone(self),
             options,
-            volume_command,
             input_bytes: std::sync::Mutex::new(input_bytes),
             cancellation: self.cancellation.child_token(),
             outcome: OnceCell::new(),
@@ -219,7 +193,6 @@ impl Drop for AbortOnDrop {
 pub(crate) struct VolumeState {
     storage: Arc<Storage>,
     options: Option<VolumeOptions>,
-    volume_command: bool,
     /// Taken when the transfer starts, so the upload does not outlive it.
     input_bytes: std::sync::Mutex<Option<Bytes>>,
     cancellation: CancellationToken,
@@ -232,18 +205,6 @@ pub(crate) struct VolumeState {
 impl VolumeState {
     pub(crate) fn cancel(&self) {
         self.cancellation.cancel();
-    }
-
-    /// The outcome for a result the server did not mark as a Volume
-    /// operation. A Volume command the caller wants transferred fails rather
-    /// than moving no file.
-    pub(crate) fn unmarked(&self) -> Result<()> {
-        if self.options.is_some() && self.volume_command {
-            return Err(invalid(
-                "The server did not mark this PUT, GET or REMOVE as a Volume operation, so no file was transferred",
-            ));
-        }
-        Ok(())
     }
 
     /// Runs the transfer `instruction` describes, once per execution. Without
@@ -1209,10 +1170,7 @@ mod tests {
 
     /// One execution's transfer state with `root` allowed.
     fn state(storage: &Arc<Storage>, root: &Path) -> Arc<VolumeState> {
-        storage.transfer_state(
-            Some(VolumeOptions::new(vec![root.to_owned()], false)),
-            false,
-        )
+        storage.transfer_state(Some(VolumeOptions::new(vec![root.to_owned()], false)))
     }
 
     /// Runs one execution's transfer of `batch` with `root` allowed.
@@ -1348,12 +1306,12 @@ mod tests {
             .await;
         let put = instruction("PUT", &server.uri(), Path::new("__input_stream__"));
         let storage = storage(0, None);
-        let without = storage.transfer_state(Some(VolumeOptions::default()), false);
+        let without = storage.transfer_state(Some(VolumeOptions::default()));
         let error = without.complete(Ok(Some(put.clone()))).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         let bytes = Bytes::from(b"caller bytes".to_vec());
         let options = VolumeOptions::default().with_input_bytes(bytes.clone());
-        let with = storage.transfer_state(Some(options), false);
+        let with = storage.transfer_state(Some(options));
         with.complete(Ok(Some(put))).await.unwrap();
         // The finished transfer no longer holds the upload.
         assert!(bytes.is_unique());
@@ -1468,7 +1426,7 @@ mod tests {
         for remove_not_found_is_success in [true, false] {
             let options = VolumeOptions::new(Vec::new(), remove_not_found_is_success);
             let result = storage
-                .transfer_state(Some(options), false)
+                .transfer_state(Some(options))
                 .complete(Ok(Some(remove(&server.uri()))))
                 .await;
             assert_eq!(result.is_ok(), remove_not_found_is_success);
