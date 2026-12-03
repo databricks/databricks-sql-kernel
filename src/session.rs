@@ -396,7 +396,7 @@ impl Session {
             http_client.config().clone(),
             http_client.revocation(),
             storage_retry,
-            config.http.storage_read_timeout,
+            Some(config.http.request_timeout),
             runtime_handle.clone(),
         ));
 

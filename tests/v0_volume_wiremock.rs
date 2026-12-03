@@ -361,7 +361,7 @@ async fn cancellers_and_session_close_stop_a_running_transfer() {
 }
 
 #[tokio::test]
-async fn storage_transfer_is_not_bound_by_the_sql_request_timeout() {
+async fn the_sql_request_timeout_is_the_transfer_idle_limit() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let destination = dir.path().join("download");
@@ -369,9 +369,16 @@ async fn storage_transfer_is_not_bound_by_the_sql_request_timeout() {
     mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
     let mut http = HttpConfig::default();
     http.request_timeout = Duration::from_secs(1);
+    http.retry_max_retries = 0;
     let session = session(&server, http).await;
     let mut statement = session.statement();
     statement.spec().sql("GET").volume(options(dir.path()));
-    statement.execute().await.unwrap();
-    assert_eq!(std::fs::read(&destination).unwrap(), b"data");
+    let Err(error) = statement.execute().await else {
+        panic!("a stalled transfer succeeded");
+    };
+    assert!(
+        error.message.contains("made no progress"),
+        "{}",
+        error.message
+    );
 }

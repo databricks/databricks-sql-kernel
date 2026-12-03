@@ -941,12 +941,9 @@ pub struct HttpConfig {
     /// Total timeout for one HTTP request, from connection start through
     /// response-body completion. A separate 30-second connection timeout also
     /// applies, so connection establishment is bounded by the shorter limit.
+    /// For a Volume file transfer it is an idle limit instead: the transfer
+    /// fails after this long without progress.
     pub request_timeout: Duration,
-
-    /// Idle limit for Volume file transfers, which `request_timeout` does not
-    /// bound: a transfer fails after this long without progress. `None` or
-    /// zero sets no limit.
-    pub storage_read_timeout: Option<Duration>,
 
     /// Maximum total time across retries for a single logical RPC.
     /// Retrying stops once cumulative elapsed time exceeds this.
@@ -1027,7 +1024,6 @@ impl Default for HttpConfig {
         Self {
             sea_response_compression_enabled: false,
             request_timeout: Duration::from_secs(120),
-            storage_read_timeout: Some(Duration::from_secs(900)),
             overall_timeout: Duration::from_secs(900),
             pool_max_idle_per_host: 100,
             // Mirror `RetryConfig::default()` so a stock `HttpConfig`

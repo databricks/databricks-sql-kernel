@@ -63,6 +63,10 @@ const PIPE_READER_POLL: Duration = Duration::from_millis(50);
 /// reader up to the idle limit, and a failure after the first bytes reach it
 /// is not retried.
 ///
+/// The idle limit is the session's
+/// [`HttpConfig::request_timeout`](crate::HttpConfig::request_timeout): a
+/// transfer fails after that long without progress.
+///
 /// Cancelling the execution stops the transfer but cannot undo a PUT or REMOVE
 /// that storage already applied. A GET whose download is already being copied
 /// into an existing file finishes that copy; if the call is dropped meanwhile,

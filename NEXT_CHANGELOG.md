@@ -25,9 +25,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - Volume `PUT`, `GET` and `REMOVE`: with `StatementSpec::volume` set, executing
   a statement the server marks as a Volume operation also runs its file
   transfer. Local paths, with symlinks resolved, must be inside the caller's
-  allowed directories. `HttpConfig::storage_read_timeout` limits how long a transfer
-  may go without progress (15 minutes by default). On Unix a GET can also
-  write into an existing pipe or character device as the download arrives.
+  allowed directories. A transfer fails after `HttpConfig::request_timeout`
+  without progress. On Unix a GET can also write into an existing pipe or
+  character device as the download arrives.
 
 ### Changed
 
