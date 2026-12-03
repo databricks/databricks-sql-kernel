@@ -15,8 +15,8 @@
 //! Volume PUT, GET and REMOVE file transfers.
 //!
 //! The server answers these statements with one row holding a presigned
-//! storage URL, request headers and a local path. This module makes the
-//! storage request that row describes.
+//! storage URL, request headers and, for PUT and GET, a local path. This
+//! module makes the storage request that row describes.
 
 use crate::client::http::{DatabricksHttpClient, HttpClientConfig};
 use crate::client::retry::{calculate_backoff, RequestType, RetryConfig, RetryStrategy};
@@ -49,9 +49,9 @@ const PIPE_READER_POLL: Duration = Duration::from_millis(50);
 /// Caller settings for Volume file transfers, set on
 /// [`StatementSpec::volume`](crate::StatementSpec::volume).
 ///
-/// With options set, executing a statement the server answers with a Volume
-/// PUT, GET or REMOVE instruction also runs that storage transfer, and the
-/// execution fails if the transfer does. Without them, the execution returns
+/// With options set, executing a statement whose result the server marks as a
+/// Volume PUT, GET or REMOVE also runs its storage transfer, and the execution
+/// fails if the transfer does. Without them, the execution returns
 /// the instruction row and moves no file. Either way the instruction row stays
 /// readable.
 ///
@@ -115,7 +115,6 @@ impl std::fmt::Debug for VolumeOptions {
     }
 }
 
-/// Storage access shared by a session's Volume transfers.
 pub(crate) struct Storage {
     config: HttpClientConfig,
     revocation: Option<bool>,
@@ -560,7 +559,6 @@ impl VolumeState {
         }
     }
 
-    /// Runs one read or write, failing if it takes longer than the idle limit.
     async fn bounded<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         match self.storage.idle_limit {
             Some(limit) => tokio::time::timeout(limit, work)
@@ -989,7 +987,6 @@ fn xml_value<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
     (!value.contains(['<', '>'])).then_some(value)
 }
 
-/// The requested path with symlinks resolved, if it is inside an allowed root.
 fn allowed_path(requested: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
     let name = requested.to_string_lossy();
     let path = resolve(requested).map_err(|e| local_error(e, &name))?;
@@ -1866,7 +1863,6 @@ mod tests {
             let error = run(&storage, put, dir.path()).await.unwrap_err();
             assert_eq!(error.error_code.as_deref(), Some("VOLUME_LOCAL_FILE_ERROR"));
         }
-        // A folder that refuses a new file reports the OS code and the requested path.
         #[cfg(unix)]
         if !privileged() {
             use std::os::unix::fs::PermissionsExt;

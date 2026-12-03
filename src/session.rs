@@ -97,7 +97,6 @@ pub(crate) struct SessionInner {
     /// behind the trait object; future variants slot in via
     /// `TransportMode`.
     transport: Arc<dyn Transport>,
-    storage: Arc<crate::volume::Storage>,
 
     /// Server-issued session identifier.
     session_id: String,
@@ -156,6 +155,7 @@ pub(crate) struct SessionInner {
     /// [`DefaultOpts::ignore_transactions`]. Multi-statement transactions are
     /// a Private Preview feature; setting this `false` opts in.
     ignore_transactions: bool,
+    storage: Arc<crate::volume::Storage>,
 }
 
 impl SessionInner {
@@ -500,7 +500,6 @@ impl Session {
         Ok(Session {
             inner: Arc::new(SessionInner {
                 transport,
-                storage,
                 session_id: session_info.session_id,
                 config,
                 runtime_handle,
@@ -513,6 +512,7 @@ impl Session {
                 // caller opts into explicit transactions via set_autocommit.
                 autocommit: std::sync::atomic::AtomicBool::new(true),
                 ignore_transactions: defaults.ignore_transactions,
+                storage,
             }),
         })
     }

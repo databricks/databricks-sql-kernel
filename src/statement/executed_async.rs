@@ -224,7 +224,6 @@ pub struct ExecutedAsyncStatement {
     /// Take-once ownership avoids retaining raw payloads after reader construction.
     pending_result: std::sync::Mutex<Option<ExecuteResponse>>,
     parameter_set_count: usize,
-    volume: Option<Arc<crate::volume::VolumeState>>,
     statement_telemetry: StatementTelemetry,
     /// Set once result materialisation hands success finalization to
     /// the returned `ResultStream`.
@@ -249,6 +248,7 @@ pub struct ExecutedAsyncStatement {
     /// firing a wasted cancel+close against an already-finished
     /// statement.
     terminal_observed: AtomicBool,
+    volume: Option<Arc<crate::volume::VolumeState>>,
 }
 
 /// Map an [`ExecutionTimeout`] onto the async handle's two deadline
@@ -338,13 +338,13 @@ impl ExecutedAsyncStatement {
             latest_status: Arc::new(std::sync::Mutex::new(initial_status)),
             pending_result: std::sync::Mutex::new(None),
             parameter_set_count: 0,
-            volume: None,
             statement_telemetry,
             result_stream_owns_success_telemetry: AtomicBool::new(false),
             client_deadline,
             poll_timeout_disabled,
             client_timeout_expired: AtomicBool::new(false),
             terminal_observed: AtomicBool::new(initial_terminal),
+            volume: None,
         }
     }
 
@@ -416,13 +416,13 @@ impl ExecutedAsyncStatement {
             latest_status: Arc::new(std::sync::Mutex::new(initial_status)),
             pending_result: std::sync::Mutex::new(None),
             parameter_set_count: 0,
-            volume: None,
             statement_telemetry: StatementTelemetry::noop(),
             result_stream_owns_success_telemetry: AtomicBool::new(false),
             client_deadline: None,
             poll_timeout_disabled: false,
             client_timeout_expired: AtomicBool::new(false),
             terminal_observed: AtomicBool::new(initial_terminal),
+            volume: None,
         }
     }
 
@@ -1280,8 +1280,8 @@ impl ExecutedAsyncStatement {
 /// Detached canceller for an in-flight async statement.
 ///
 /// Holds only the shared session handle, the statement id, the shared
-/// [`ValidityFlag`] and the Volume transfer state — **not** the [`ExecutedAsyncStatement`]
-/// itself — so a binding can fire a server-side cancel while the handle
+/// [`ValidityFlag`] and the Volume transfer state, **not** the [`ExecutedAsyncStatement`]
+/// itself, so a binding can fire a server-side cancel while the handle
 /// is borrowed elsewhere (e.g. parked inside a long-running
 /// [`ExecutedAsyncStatement::await_result`] that a binding-side lock is
 /// held across). Produced by [`ExecutedAsyncStatement::canceller`].

@@ -2441,7 +2441,6 @@ mod tests {
                 error_details_json: None,
             },
             manifest: Some(ResultManifest {
-                is_volume_operation: false,
                 format: "ARROW_STREAM".to_string(),
                 schema: ResultSchema {
                     column_count: 0,
@@ -2455,6 +2454,7 @@ mod tests {
                 chunks: None,
                 result_compression: Some("LZ4_FRAME".to_string()),
                 is_native_metadata_result: None,
+                is_volume_operation: false,
             }),
             result: None,
         };

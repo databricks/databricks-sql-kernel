@@ -184,8 +184,6 @@ pub struct ServiceError {
 /// Manifest describing the result set structure.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResultManifest {
-    #[serde(default)]
-    pub is_volume_operation: bool,
     pub format: String,
     pub schema: ResultSchema,
     /// Physical Arrow schema carried by SEA as a schema-only IPC stream.
@@ -213,6 +211,8 @@ pub struct ResultManifest {
     /// instead of the SQL statement's raw `SHOW` / information-schema shape.
     #[serde(default)]
     pub is_native_metadata_result: Option<bool>,
+    #[serde(default)]
+    pub is_volume_operation: bool,
 }
 
 /// Schema of the result set.

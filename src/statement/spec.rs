@@ -433,7 +433,7 @@ impl StatementSpec {
         self
     }
 
-    /// Set the Volume transfer settings. `None` clears them.
+    /// Set the Volume transfer settings.
     pub fn volume(&mut self, options: Option<VolumeOptions>) -> &mut Self {
         self.volume = options;
         self
