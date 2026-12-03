@@ -604,6 +604,14 @@ async fn negotiate_refuses_plain_http_hops() {
     assert!(err.message.contains("plain-HTTP"), "{}", err.message);
     assert!(proxy.seen.lock().unwrap().connects.is_empty());
 
+    // The Azure tenant-discovery probe, which sends through its own client.
+    let err = client
+        .first_redirect_location("http://origin.test/aad/auth")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument, "{}", err.message);
+    assert!(proxy.seen.lock().unwrap().connects.is_empty());
+
     let err = get(&client, "https://origin.test/downgrade")
         .await
         .unwrap_err();

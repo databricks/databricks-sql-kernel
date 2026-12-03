@@ -1109,7 +1109,9 @@ impl std::fmt::Debug for ProxyConfig {
 /// answers a `CONNECT` with `407`. A second `407` fails the request. Negotiate
 /// never falls back to Basic, a direct connection or an environment proxy.
 /// It needs an `http://` or `https://` [`ProxyConfig::url`] and no Basic
-/// credentials.
+/// credentials. The token is only ever sent on a `CONNECT`, so with
+/// Negotiate every request must be `https://`: a plain-HTTP request, or a
+/// redirect to one, is refused, even to a host on the bypass list.
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub enum ProxyAuth {

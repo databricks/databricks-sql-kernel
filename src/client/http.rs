@@ -1064,7 +1064,9 @@ impl DatabricksHttpClient {
     ///
     /// With Negotiate, plain-HTTP requests are refused (`InvalidArgument`, no
     /// I/O), and so is a redirect to plain HTTP (`NetworkError`): the token
-    /// is only ever sent on a `CONNECT`.
+    /// is only ever sent on a `CONNECT`. This applies to hosts on the bypass
+    /// list too: reqwest does not expose its bypass matching, and every
+    /// Databricks endpoint the kernel calls is `https://`.
     ///
     /// Limit: a request whose body cannot be cloned (a streaming body) gets
     /// one plain attempt. It has no 407 retry, and a redirect on it comes back
@@ -1240,6 +1242,14 @@ impl DatabricksHttpClient {
         let client = if matches!(self.config.proxy.auth, crate::config::ProxyAuth::Default) {
             Self::build_reqwest_client(&self.config, redirect, self.revocation, None)?
         } else {
+            // As in `send_once`: the token rides only on CONNECT, so refuse a
+            // plain-HTTP probe rather than forward it to the proxy with the token.
+            if reqwest::Url::parse(url).map_or(true, |u| u.scheme() != "https") {
+                return Err(Error::invalid_argument().message(
+                    "Negotiate proxy authentication needs https:// requests; refusing a \
+                     plain-HTTP tenant-discovery probe",
+                ));
+            }
             self.build_negotiate_client(redirect).await?
         };
         let response = client.get(url).send().await.map_err(|e| {
