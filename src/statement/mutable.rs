@@ -482,7 +482,7 @@ impl Statement {
             let mut result_stream = ResultStream::from_reader(result.reader).await?;
             result_stream.attach_telemetry(telemetry_for_body.clone());
             result_stream
-                .complete_volume(result.manifest.as_ref(), Some(&volume))
+                .complete_volume(result.manifest.as_ref(), Some(&volume), true)
                 .await?;
             // SEA puts no row count on the status envelope; for a DML it
             // returns the count as the result set. If the server didn't
@@ -515,6 +515,8 @@ impl Statement {
         .await;
         if let Err(error) = &mut result {
             self.finish_failed_batch(error).await;
+            // A failed execute returns no handle, so close a statement it already ran.
+            self.invalidate_prior().await;
             telemetry.finalize(Some(error));
         }
         result
@@ -733,7 +735,7 @@ impl Statement {
                     let mut result_stream = ResultStream::from_reader(result.reader).await?;
                     result_stream.attach_telemetry(telemetry_for_body.clone());
                     result_stream
-                        .complete_volume(result.manifest.as_ref(), Some(&volume))
+                        .complete_volume(result.manifest.as_ref(), Some(&volume), true)
                         .await?;
                     let mut status = result.status;
                     let parameter_set_count = exec_params.parameter_sets.len();
@@ -796,6 +798,8 @@ impl Statement {
         .await;
         if let Err(error) = &mut result {
             self.finish_failed_batch(error).await;
+            // A failed execute returns no handle, so close a statement it already ran.
+            self.invalidate_prior().await;
             telemetry.finalize(Some(error));
         }
         result
@@ -1142,9 +1146,9 @@ impl Drop for Statement {
             valid.invalidate();
         }
         self.current_volume().cancel();
-        // `last_statement_id` is left as-is. By construction it is
-        // only set immediately before `ExecutedStatement::new`
-        // wraps it; if the caller still holds an `ExecutedStatement`,
+        // `last_statement_id` is left as-is. An execute that sets it
+        // either wraps it in an executed handle or, on failure, closes
+        // the statement; if the caller still holds an executed handle,
         // that handle owns the close-on-drop responsibility. If the
         // caller dropped the handle before this `Statement`, the
         // handle's own `Drop` already spawned the close. There is no

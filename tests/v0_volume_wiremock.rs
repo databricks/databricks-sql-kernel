@@ -256,6 +256,62 @@ async fn async_results_of_one_execution_share_one_transfer() {
 }
 
 #[tokio::test]
+async fn a_dropped_reader_call_leaves_the_transfer_to_the_owner() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("download");
+    mount_object(&server, Duration::from_millis(500), 1).await;
+    mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
+    let session = session(&server, HttpConfig::default()).await;
+    let mut statement = session.statement();
+    statement.spec().sql("GET").volume(options(dir.path()));
+    let executed = statement.submit().await.unwrap();
+    let reader = executed.reader().unwrap();
+    tokio::select! {
+        result = reader.await_result() => panic!("the reader finished early: {:?}", result.err()),
+        () = object_requested(&server) => {}
+    }
+    executed.await_result().await.unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), b"data");
+}
+
+#[tokio::test]
+async fn a_failed_transfer_closes_the_server_statement() {
+    for direct in [false, true] {
+        let server = MockServer::start().await;
+        let (root, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let destination = elsewhere.path().join("download");
+        mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
+        let session = session(&server, HttpConfig::default()).await;
+        let mut statement = session.statement();
+        statement.spec().sql("GET").volume(options(root.path()));
+        let failed = if direct {
+            statement.execute_direct().await.is_err()
+        } else {
+            statement.execute().await.is_err()
+        };
+        assert!(failed, "a GET outside the allowed root fails");
+        drop(statement);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| {
+                    request.method.as_str() == "DELETE"
+                        && request.url.path() == "/api/2.0/sql/statements/stmt-volume"
+                })
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no CloseStatement (direct={direct})"));
+    }
+}
+
+#[tokio::test]
 async fn an_attached_handle_returns_the_instruction_row_without_transferring() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
