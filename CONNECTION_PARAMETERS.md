@@ -182,7 +182,7 @@ until implemented).
 
 | Field | Description | Default |
 |-------|-------------|---------|
-| `request_timeout` | Per-request timeout (connect + body). | `120s` |
+| `request_timeout` | Per-request timeout (connect + body). For Volume file transfers, an idle limit: a transfer fails after this long without progress. | `120s` |
 | `overall_timeout` | Maximum total time across retries for one logical RPC. | `900s` |
 | `pool_max_idle_per_host` | Connection-pool size (max idle warm sockets per host). Raise for bursty concurrent workloads. | `100` |
 | `retry_min_wait` | Minimum backoff between retries; also the floor for a server `Retry-After` and the base of exponential backoff (`min_wait × 2^attempt`). | `1s` |

@@ -162,6 +162,11 @@ Project URL: https://github.com/jedisct1/rust-siphash
 Copyright: Copyright 2012-2016 The Rust Project Developers; Copyright 2016-2026 Frank Denis
 
 
+Package: tempfile
+Project URL: https://github.com/Stebalien/tempfile
+Copyright: Copyright (c) 2015 Steven Allen
+
+
 Package: thiserror
 Project URL: https://github.com/dtolnay/thiserror
 Copyright: Copyright thiserror Authors.
