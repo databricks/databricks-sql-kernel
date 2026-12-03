@@ -391,14 +391,18 @@ impl AsyncStatement {
             let taken = match inner.try_lock() {
                 Ok(mut guard) => guard.take(),
                 // A call still running holds `inner` until it returns, such as an
-                // `awaitResult()` and its Volume transfer, so cancel it first.
+                // `awaitResult()` and its Volume transfer, so cancel it first. The
+                // cancel stops a transfer at once, and close does not wait for its
+                // server request.
                 Err(_) => {
                     let in_flight = canceller
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
                     if let Some(in_flight) = in_flight {
-                        let _ = in_flight.cancel().await;
+                        tokio::spawn(async move {
+                            let _ = in_flight.cancel().await;
+                        });
                     }
                     inner.lock().await.take()
                 }

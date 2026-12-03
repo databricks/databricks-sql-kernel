@@ -252,11 +252,13 @@ fn async_c_abi_reports_the_volume_marker_from_the_successful_status_poll() {
             kernel_statement_submit(stmt, &mut next),
             KernelStatusCode::Success
         );
+        volume = true;
         assert_eq!(
             kernel_executed_async_statement_is_volume_operation(exec, &mut volume),
             KernelStatusCode::InvalidStatementHandle,
             "a re-execute invalidates the earlier handle"
         );
+        assert!(!volume, "an error still writes false");
         assert_eq!(
             kernel_executed_async_statement_close(next),
             KernelStatusCode::Success

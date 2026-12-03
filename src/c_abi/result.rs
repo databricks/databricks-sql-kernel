@@ -637,6 +637,7 @@ pub unsafe extern "C" fn kernel_result_stream_is_volume_operation(
         if stream.is_null() || out.is_null() {
             return store_invalid_arg("kernel_result_stream_is_volume_operation: null pointer");
         }
+        std::ptr::write(out, false);
         let p = stream as *const ResultStreamInner;
         let marked = match &*std::ptr::addr_of!((*p).shape) {
             ResultStreamShape::Owned { stream, .. } => stream.is_volume_operation(),

@@ -883,6 +883,7 @@ pub unsafe extern "C" fn kernel_executed_statement_is_volume_operation(
                 "kernel_executed_statement_is_volume_operation: out must not be null",
             );
         }
+        std::ptr::write(out, false);
         if !handle.exec.is_valid() {
             return store_and_code(Error::new(
                 crate::kernel_error::ErrorCode::InvalidStatementHandle,
@@ -1179,6 +1180,7 @@ pub unsafe extern "C" fn kernel_executed_async_statement_is_volume_operation(
                 "kernel_executed_async_statement_is_volume_operation: out must not be null",
             );
         }
+        std::ptr::write(out, false);
         match handle.exec.is_volume_operation() {
             Ok(volume) => {
                 std::ptr::write(out, volume);
