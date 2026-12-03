@@ -404,6 +404,58 @@ async fn negotiate_second_407_fails_closed_without_downgrade() {
     assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
 }
 
+/// The tenant-discovery probe fails closed as `send_once` does: a 407 on its
+/// fresh token is `Unauthenticated`, not a generic network error.
+#[tokio::test]
+async fn negotiate_probe_407_is_unauthenticated() {
+    let proxy = StubProxy::start(true, Duration::ZERO).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let client = client(&proxy, &calls, false).unwrap();
+    let err = client
+        .first_redirect_location("https://origin.test/aad/auth")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unauthenticated, "{}", err.message);
+    assert!(err.message.contains("407"), "{}", err.message);
+    assert!(
+        !err.message.contains("dG9r"),
+        "token bytes in error: {}",
+        err.message
+    );
+    let seen = proxy.seen.lock().unwrap();
+    assert_eq!(seen.connects.len(), 1, "one CONNECT with the probe's token");
+    assert_negotiate_only(&seen);
+}
+
+/// The first token at session open is bounded by the request timeout: a
+/// token call that never returns cannot stall `Session::open`.
+#[tokio::test]
+async fn negotiate_first_token_times_out() {
+    let mut config = HttpClientConfig::default();
+    config.proxy.url = Some("http://127.0.0.1:9".to_string());
+    config.proxy.auth = ProxyAuth::NegotiateCallback(NegotiateTokenCallback::new(|| {
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(b"tok".to_vec())
+    }));
+    config.read_timeout = Duration::from_millis(100);
+    let retry = crate::client::retry::build_retry_configs(
+        &RetryConfig::default(),
+        &std::collections::HashMap::new(),
+    );
+    let started = std::time::Instant::now();
+    let err = match DatabricksHttpClient::with_revocation_async(config, retry, None).await {
+        Ok(_) => panic!("a token slower than the request timeout must fail"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, ErrorCode::Timeout, "{}", err.message);
+    assert!(err.message.contains("no token within"), "{}", err.message);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn negotiate_token_failure_fails_before_any_io() {
     let proxy = StubProxy::start(false, Duration::ZERO).await;

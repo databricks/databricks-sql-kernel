@@ -138,14 +138,19 @@ struct Gss {
     display_status: DisplayStatus,
 }
 
-/// The library, opened once per process on first use. A failed load is kept
-/// too, so every later Negotiate attempt fails the same way at once.
-static GSS: OnceLock<Result<Gss, String>> = OnceLock::new();
+/// The library, opened on first use and kept for the life of the process. A
+/// failed load is not kept: the next Negotiate attempt tries again, so
+/// installing MIT Kerberos takes effect without restarting the host.
+static GSS: OnceLock<Gss> = OnceLock::new();
 
 fn library() -> Result<&'static Gss, String> {
-    GSS.get_or_init(|| load(LIBRARY))
-        .as_ref()
-        .map_err(String::clone)
+    if let Some(gss) = GSS.get() {
+        return Ok(gss);
+    }
+    let gss = load(LIBRARY)?;
+    // If a concurrent first load wins, its functions are kept and this copy
+    // is dropped; the extra library reference it took is harmless.
+    Ok(GSS.get_or_init(|| gss))
 }
 
 /// The text of the last `dlopen` / `dlsym` failure on this thread.

@@ -744,7 +744,12 @@ impl DatabricksHttpClient {
 
     /// [`Self::with_revocation`] for async callers: with Negotiate the first
     /// token is created off the async workers (GSSAPI may contact the KDC; a
-    /// token callback may block). Default proxy auth builds inline.
+    /// token callback may block), within the request timeout
+    /// (`read_timeout`), like a token rebuilt after a 407. Default proxy auth
+    /// builds inline.
+    ///
+    /// A token call that times out keeps its blocking thread until it
+    /// returns: a GSSAPI or callback call cannot be cancelled.
     pub(crate) async fn with_revocation_async(
         config: HttpClientConfig,
         retry_configs: HashMap<RequestCategory, RetryConfig>,
@@ -753,11 +758,19 @@ impl DatabricksHttpClient {
         if matches!(config.proxy.auth, crate::config::ProxyAuth::Default) {
             return Self::with_revocation(config, retry_configs, revocation);
         }
-        tokio::task::spawn_blocking(move || {
+        let budget = config.read_timeout;
+        let task = tokio::task::spawn_blocking(move || {
             Self::with_revocation(config, retry_configs, revocation)
-        })
-        .await
-        .map_err(|e| Error::internal().message(format!("Negotiate token task failed: {e}")))?
+        });
+        match tokio::time::timeout(budget, task).await {
+            Ok(joined) => joined.map_err(|e| {
+                Error::internal().message(format!("Negotiate token task failed: {e}"))
+            })?,
+            Err(_) => Err(Error::timeout().message(format!(
+                "Negotiate proxy authentication timed out: no token within the {budget:?} \
+                 request timeout"
+            ))),
+        }
     }
 
     /// Build a `reqwest::Client` from `config` with the given redirect policy.
@@ -1083,7 +1096,9 @@ impl DatabricksHttpClient {
 
     /// Build a client with a fresh Negotiate token, off the async workers
     /// (GSSAPI may contact the KDC; a token callback may block). It reuses
-    /// the client's TLS setup, so only the token is new.
+    /// the client's TLS setup, so only the token is new. Callers bound it
+    /// with a timeout; a timed-out token call keeps its blocking thread until
+    /// it returns, because a GSSAPI or callback call cannot be cancelled.
     async fn build_negotiate_client(&self, redirect: reqwest::redirect::Policy) -> Result<Client> {
         let (config, tls) = (self.config.clone(), self.negotiate_tls.clone());
         let revocation = self.revocation;
@@ -1295,10 +1310,29 @@ impl DatabricksHttpClient {
                      plain-HTTP tenant-discovery probe",
                 ));
             }
-            self.build_negotiate_client(redirect).await?
+            let budget = self.config.read_timeout;
+            tokio::time::timeout(budget, self.build_negotiate_client(redirect))
+                .await
+                .map_err(|_| {
+                    Error::timeout().message(format!(
+                        "Negotiate proxy authentication timed out: no token within the \
+                         {budget:?} request timeout"
+                    ))
+                })??
         };
+        let negotiate = !matches!(self.config.proxy.auth, crate::config::ProxyAuth::Default);
         let response = client.get(url).send().await.map_err(|e| {
-            Error::network_error().message(format!("Redirect-probe request to {url} failed: {e}"))
+            // The probe's client carries a fresh token, so a 407 fails closed
+            // as `send_once` does after its retry.
+            if negotiate && is_proxy_auth_required(&e) {
+                Error::unauthenticated().message(format!(
+                    "Negotiate proxy authentication failed: the proxy rejected a fresh token \
+                     (HTTP 407) on the tenant-discovery probe to {url}"
+                ))
+            } else {
+                Error::network_error()
+                    .message(format!("Redirect-probe request to {url} failed: {e}"))
+            }
         })?;
         Ok(response
             .headers()

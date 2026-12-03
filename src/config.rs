@@ -1128,8 +1128,13 @@ pub enum ProxyAuth {
     /// using the caller's ambient credentials (credential cache or logon
     /// session). No password, keytab or delegation. The target is
     /// `<service>/<host>[@<realm>]`, by default `HTTP/<proxy host>` in the
-    /// default realm. Requires the `proxy-negotiate` cargo feature; without
-    /// it, `Session::open` rejects this variant as unsupported.
+    /// default realm. On Linux and macOS the token is a raw Kerberos token,
+    /// which MIT and Heimdal acceptors (such as squid's
+    /// `negotiate_kerberos_auth`) accept under `Negotiate`; a proxy that
+    /// accepts only SPNEGO-wrapped tokens rejects it with 407. Windows sends
+    /// SPNEGO (the SSPI Negotiate package). Requires the `proxy-negotiate`
+    /// cargo feature; without it, `Session::open` rejects this variant as
+    /// unsupported.
     Negotiate {
         /// Service part of the target name. Default `HTTP`.
         service: Option<String>,
