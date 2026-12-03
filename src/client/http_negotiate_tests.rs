@@ -28,23 +28,26 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[derive(Default)]
-struct Seen {
+pub(crate) struct Seen {
     /// (`Proxy-Authorization` of each CONNECT, status the proxy answered).
-    connects: Vec<(Option<String>, u16)>,
+    pub(crate) connects: Vec<(Option<String>, u16)>,
     tokens: HashSet<String>,
     /// Header names of requests that came through a tunnel.
     origin_headers: Vec<String>,
     /// `<method> <path>` and header names of each tunnelled request.
-    requests: Vec<(String, Vec<String>)>,
+    pub(crate) requests: Vec<(String, Vec<String>)>,
+    /// Bytes received by the Volume route, which closes each tunnel after replying.
+    pub(crate) volume_bodies: Vec<Vec<u8>>,
+    volume_object: Vec<u8>,
     /// When set, every origin answer waits here until all parties arrive.
     gate: Option<Arc<tokio::sync::Barrier>>,
     /// Gate waits that gave up (a request never arrived, or a tunnel was reused).
     gate_timeouts: usize,
 }
 
-struct StubProxy {
-    url: String,
-    seen: Arc<Mutex<Seen>>,
+pub(crate) struct StubProxy {
+    pub(crate) url: String,
+    pub(crate) seen: Arc<Mutex<Seen>>,
 }
 
 async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> Option<String> {
@@ -102,6 +105,32 @@ async fn serve_origin<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         tokio::time::sleep(delay).await;
+        if path.split('?').next() == Some("/volume") {
+            let payload = {
+                let mut seen = seen.lock().unwrap();
+                if method == "PUT" {
+                    seen.volume_object = body.clone();
+                } else if method == "DELETE" {
+                    seen.volume_object.clear();
+                }
+                seen.volume_bodies.push(body);
+                if method == "GET" {
+                    seen.volume_object.clone()
+                } else {
+                    Vec::new()
+                }
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            if stream.write_all(head.as_bytes()).await.is_ok() {
+                let _ = stream.write_all(&payload).await;
+            }
+            // Every Volume request needs a new tunnel, deterministically
+            // replaying the current client's token on the next request.
+            return;
+        }
         if path == "/slowbody" {
             // Headers now, the body one more `delay` later.
             let head = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
@@ -168,7 +197,7 @@ fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
 
 impl StubProxy {
     /// `reject_all`: answer every CONNECT with 407. `delay`: origin latency.
-    async fn start(reject_all: bool, delay: Duration) -> Self {
+    pub(crate) async fn start(reject_all: bool, delay: Duration) -> Self {
         let acceptor = tls_acceptor();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -214,7 +243,7 @@ impl StubProxy {
 
 /// A directly reachable origin that counts connections: any direct
 /// (non-proxied) attempt would land here.
-async fn direct_origin() -> (String, Arc<AtomicUsize>) {
+pub(crate) async fn direct_origin() -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/probe", listener.local_addr().unwrap());
     let hits = Arc::new(AtomicUsize::new(0));
@@ -268,7 +297,7 @@ async fn get(client: &DatabricksHttpClient, url: &str) -> Result<u16> {
     Ok(response.status().as_u16())
 }
 
-fn assert_negotiate_only(seen: &Seen) {
+pub(crate) fn assert_negotiate_only(seen: &Seen) {
     for (auth, _) in &seen.connects {
         let auth = auth.as_deref().unwrap_or_default();
         assert!(

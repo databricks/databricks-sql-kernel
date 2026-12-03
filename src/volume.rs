@@ -19,7 +19,9 @@
 //! module makes the storage request that row describes.
 
 use crate::client::http::{DatabricksHttpClient, HttpClientConfig};
+use crate::client::proxy_negotiate::is_proxy_auth_required;
 use crate::client::retry::{calculate_backoff, RequestType, RetryConfig, RetryStrategy};
+use crate::config::ProxyAuth;
 use crate::kernel_error::{Error, LocalFileError, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
@@ -121,6 +123,8 @@ pub(crate) struct Storage {
     config: HttpClientConfig,
     revocation: Option<bool>,
     client: OnceCell<Client>,
+    /// The latest client whose fresh Negotiate token established a tunnel.
+    negotiate_client: std::sync::RwLock<Option<Client>>,
     retry: RetryConfig,
     idle_limit: Option<Duration>,
     cancellation: CancellationToken,
@@ -139,6 +143,7 @@ impl Storage {
             config,
             revocation,
             client: OnceCell::new(),
+            negotiate_client: std::sync::RwLock::new(None),
             retry,
             idle_limit: idle_limit.filter(|limit| !limit.is_zero()),
             cancellation: CancellationToken::new(),
@@ -166,12 +171,19 @@ impl Storage {
         self.cancellation.cancel();
     }
 
-    async fn client(&self) -> Result<&Client> {
-        self.client
-            .get_or_try_init(|| async {
-                DatabricksHttpClient::storage_client(&self.config, self.revocation)
+    async fn client(&self) -> Result<Client> {
+        let initial = self
+            .client
+            .get_or_try_init(|| {
+                DatabricksHttpClient::storage_client_async(&self.config, self.revocation)
             })
-            .await
+            .await?;
+        Ok(self
+            .negotiate_client
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| initial.clone()))
     }
 }
 
@@ -276,19 +288,18 @@ impl VolumeState {
             input_bytes,
         )
         .await?;
-        let client = self.storage.client().await?;
+        // Initial token failures (including timeouts) do not enter storage retries.
+        self.storage.client().await?;
         let retry = &self.storage.retry;
         let strategy = RetryStrategy::for_request(RequestType::CloudFetchDownload, retry);
         let mut first_failure = None;
         let mut attempt = 0;
         loop {
-            let (error, retry_after) = match self
-                .attempt(client, &instruction, &local, options, &strategy)
-                .await
-            {
-                Ok(()) => return Ok(local),
-                Err(failure) => failure,
-            };
+            let (error, retry_after) =
+                match self.attempt(&instruction, &local, options, &strategy).await {
+                    Ok(()) => return Ok(local),
+                    Err(failure) => failure,
+                };
             let wait = calculate_backoff(retry, attempt, retry_after.as_deref());
             // The retry budget runs from the first failure, so a long transfer that
             // is still making progress keeps the whole budget for a late failure.
@@ -310,11 +321,10 @@ impl VolumeState {
         }
     }
 
-    /// One storage request. A failure carries the response's `Retry-After`
-    /// value.
+    /// One storage request, with one fresh-token retry of a rejected proxy
+    /// CONNECT. A failure carries the response's `Retry-After` value.
     async fn attempt(
         &self,
-        client: &Client,
         instruction: &Instruction,
         local: &Local,
         options: &VolumeOptions,
@@ -323,25 +333,82 @@ impl VolumeState {
         let method = local.method();
         let url = Url::parse(&instruction.url)
             .map_err(|_| (invalid("Invalid Volume storage URL"), None))?;
-        let (progress, mut progressed) = watch::channel(());
-        let mut headers = instruction.headers.clone();
-        let mut body = None;
-        if let Some((chunks, length)) = local.upload() {
-            headers.insert(CONTENT_LENGTH, length.into());
-            body = Some(reqwest::Body::wrap_stream(chunks.inspect_ok(move |_| {
-                progress.send_replace(());
-            })));
+        let negotiate = !matches!(self.storage.config.proxy.auth, ProxyAuth::Default);
+        // A plain-HTTP proxy request would carry the token without a CONNECT.
+        // As in send_once, refuse it even for hosts on the bypass list.
+        if negotiate && url.scheme() != "https" {
+            return Err((
+                Error::invalid_argument().message(format!(
+                    "Negotiate proxy authentication needs https:// requests; refusing a \
+                     plain-HTTP request to {}",
+                    url.host_str().unwrap_or("<no host>")
+                )),
+                None,
+            ));
         }
-        let mut request = client.request(method.clone(), url).headers(headers);
-        if let Some(body) = body {
-            request = request.body(body);
+        let mut client = self.storage.client().await.map_err(|e| (e, None))?;
+        let mut fresh_token = false;
+        let response = loop {
+            // Recreate everything per send: a streaming PUT body cannot be cloned.
+            let (progress, mut progressed) = watch::channel(());
+            let mut headers = instruction.headers.clone();
+            let mut body = None;
+            if let Some((chunks, length)) = local.upload() {
+                headers.insert(CONTENT_LENGTH, length.into());
+                body = Some(reqwest::Body::wrap_stream(chunks.inspect_ok(move |_| {
+                    progress.send_replace(());
+                })));
+            }
+            let mut request = client.request(method.clone(), url.clone()).headers(headers);
+            if let Some(body) = body {
+                request = request.body(body);
+            }
+            match self
+                .idle_bounded(&mut progressed, async { Ok(request.send().await) })
+                .await
+                .map_err(|e| (e, None))?
+            {
+                Ok(response) => break response,
+                Err(mut error) if negotiate && is_proxy_auth_required(&error) => {
+                    if fresh_token {
+                        if let Some(url) = error.url_mut() {
+                            url.set_query(None);
+                        }
+                        let mut causes = crate::client::error_chain(&error)
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>();
+                        causes.dedup();
+                        return Err((
+                            Error::unauthenticated()
+                                .message(format!(
+                                    "Negotiate proxy authentication failed: the proxy rejected a \
+                                     fresh token (HTTP 407): {}",
+                                    causes.join(": ")
+                                ))
+                                .with_retryable(false),
+                            None,
+                        ));
+                    }
+                    client = DatabricksHttpClient::storage_client_async(
+                        &self.storage.config,
+                        self.storage.revocation,
+                    )
+                    .await
+                    .map_err(|e| (e.with_retryable(false), None))?;
+                    fresh_token = true;
+                }
+                Err(error) => return Err((storage_error(error, strategy), None)),
+            }
+        };
+        if fresh_token {
+            // Its tunnel is up. Concurrent rebuilds each use their own token;
+            // the last successful send wins. Never hold the lock over an await.
+            *self
+                .storage
+                .negotiate_client
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(client);
         }
-        let response = self
-            .idle_bounded(&mut progressed, async {
-                request.send().await.map_err(|e| storage_error(e, strategy))
-            })
-            .await
-            .map_err(|e| (e, None))?;
         let status = response.status();
         if status.is_success()
             || (method == Method::DELETE
@@ -1030,14 +1097,25 @@ fn local_error(error: std::io::Error, path: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::http::negotiate_tests::{assert_negotiate_only, direct_origin, StubProxy};
+    use crate::config::NegotiateTokenCallback;
     use crate::ErrorCode;
     use arrow_array::builder::{MapBuilder, StringBuilder};
     use arrow_array::StringArray;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::AsyncReadExt;
     use wiremock::matchers::{body_bytes, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn storage(max_retries: u32, idle_limit: Option<Duration>) -> Arc<Storage> {
+        storage_with_config(HttpClientConfig::default(), max_retries, idle_limit)
+    }
+
+    fn storage_with_config(
+        config: HttpClientConfig,
+        max_retries: u32,
+        idle_limit: Option<Duration>,
+    ) -> Arc<Storage> {
         let retry = RetryConfig {
             max_retries,
             min_wait: Duration::ZERO,
@@ -1045,7 +1123,7 @@ mod tests {
             ..Default::default()
         };
         Arc::new(Storage::new(
-            HttpClientConfig::default(),
+            config,
             None,
             retry,
             idle_limit,
@@ -1118,6 +1196,269 @@ mod tests {
     #[cfg(unix)]
     fn privileged() -> bool {
         unsafe { libc::geteuid() == 0 }
+    }
+
+    fn negotiate_config(proxy: &StubProxy, calls: &Arc<AtomicUsize>) -> HttpClientConfig {
+        let calls = calls.clone();
+        let mut config = HttpClientConfig::default();
+        config.proxy.url = Some(proxy.url.clone());
+        config.proxy.auth = ProxyAuth::NegotiateCallback(NegotiateTokenCallback::new(move || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(format!("tok-{n}").into_bytes())
+        }));
+        config.tls.allow_self_signed = Some(true);
+        config.tls.allow_hostname_mismatch = Some(true);
+        config
+    }
+
+    #[tokio::test]
+    async fn negotiate_storage_get_put_and_remove_survive_replayed_tokens() {
+        let proxy = StubProxy::start(false, Duration::ZERO).await;
+        let (origin, direct_hits) = direct_origin().await;
+        let mut url = Url::parse(&origin).unwrap();
+        url.set_path("/volume");
+        url.set_query(Some("signature=presigned-secret"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        // No generic retries: every replay must be handled by the 407 retry.
+        let storage = storage_with_config(negotiate_config(&proxy, &calls), 0, None);
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        let payload = b"\0\xffvolume bytes".repeat(UPLOAD_CHUNK / 7 + 1);
+        std::fs::write(&source, &payload).unwrap();
+
+        // Spend the first token. The stub closes each Volume tunnel, so both
+        // GET and PUT below must recover from a replay on their next CONNECT.
+        run(&storage, remove(url.as_str()), dir.path())
+            .await
+            .unwrap();
+        run(
+            &storage,
+            instruction("PUT", url.as_str(), &source),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        run(
+            &storage,
+            instruction("GET", url.as_str(), &destination),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), payload);
+
+        // Byte-backed uploads must also recreate their stream on the retry.
+        let bytes = Bytes::from_static(b"\xff\0stream payload");
+        let state = storage.transfer_state(Some(
+            VolumeOptions::new(vec![dir.path().to_owned()], false).with_input_bytes(bytes.clone()),
+        ));
+        state
+            .complete(
+                Ok(Some(instruction(
+                    "PUT",
+                    url.as_str(),
+                    Path::new("__input_stream__"),
+                ))),
+                true,
+            )
+            .await
+            .unwrap();
+        run(
+            &storage,
+            instruction("GET", url.as_str(), &destination),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        run(&storage, remove(url.as_str()), dir.path())
+            .await
+            .unwrap();
+
+        let seen = proxy.seen.lock().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert_eq!(seen.connects.len(), 11);
+        assert_eq!(seen.connects[0].1, 200);
+        for (i, pair) in seen.connects[1..].as_chunks::<2>().0.iter().enumerate() {
+            // Later requests use the promoted client, not the cached first one.
+            assert_eq!(pair[0].0, seen.connects[2 * i].0);
+            assert_eq!(pair[0].1, 407);
+            assert_eq!(pair[1].1, 200);
+            assert_ne!(pair[0].0, pair[1].0);
+        }
+        assert_eq!(seen.requests.len(), 6, "no origin operation is resent");
+        assert!(seen.requests[1..5]
+            .iter()
+            .all(|(_, headers)| { headers.iter().any(|h| h == "x-test") }));
+        for i in [1, 3] {
+            assert!(seen.requests[i].1.iter().any(|h| h == "content-length"));
+        }
+        assert_eq!(
+            seen.volume_bodies,
+            vec![
+                Vec::new(),
+                payload,
+                Vec::new(),
+                bytes.to_vec(),
+                Vec::new(),
+                Vec::new()
+            ]
+        );
+        assert_negotiate_only(&seen);
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
+        assert!(storage.negotiate_client.read().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn negotiate_storage_second_407_fails_closed_and_redacts_secrets() {
+        for operation in ["GET", "PUT", "REMOVE"] {
+            let proxy = StubProxy::start(true, Duration::ZERO).await;
+            let (origin, direct_hits) = direct_origin().await;
+            let url = format!("{origin}?signature=presigned-secret&token=query-secret");
+            let calls = Arc::new(AtomicUsize::new(0));
+            // A second 407 must stop even when ordinary storage retries remain.
+            let storage = storage_with_config(negotiate_config(&proxy, &calls), 5, None);
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("local");
+            if operation == "PUT" {
+                std::fs::write(&local, b"payload").unwrap();
+            }
+            let batch = if operation == "REMOVE" {
+                remove(&url)
+            } else {
+                instruction(operation, &url, &local)
+            };
+            let error = run(&storage, batch, dir.path()).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unauthenticated, "{}", error.message);
+            assert!(!error.retryable);
+            assert!(error.message.starts_with(
+                "Negotiate proxy authentication failed: the proxy rejected a fresh token (HTTP 407): "
+            ), "{}", error.message);
+            for secret in [
+                "?",
+                "signature",
+                "presigned-secret",
+                "query-secret",
+                "tok-",
+                "dG9r",
+            ] {
+                assert!(!error.message.contains(secret), "{}", error.message);
+            }
+            let seen = proxy.seen.lock().unwrap();
+            assert_eq!(seen.connects.len(), 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert!(seen.requests.is_empty());
+            assert_negotiate_only(&seen);
+            assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
+            assert!(!local.exists() || operation == "PUT");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn negotiate_storage_slow_first_token_does_not_block_async_workers() {
+        let proxy = StubProxy::start(false, Duration::ZERO).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let signalled = Arc::new(AtomicBool::new(false));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (signal_tx, signal_rx) = std::sync::mpsc::channel::<()>();
+        let signal_rx = std::sync::Mutex::new(signal_rx);
+        let mut config = negotiate_config(&proxy, &calls);
+        config.proxy.auth = ProxyAuth::NegotiateCallback(NegotiateTokenCallback::new({
+            let (calls, signalled) = (calls.clone(), signalled.clone());
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                let arrived = signal_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .is_ok();
+                signalled.store(arrived, Ordering::SeqCst);
+                Err("no Kerberos credentials".to_string())
+            }
+        }));
+        let signaller = tokio::spawn(async move {
+            if entered_rx.recv().await.is_some() {
+                let _ = signal_tx.send(());
+            }
+        });
+        let storage = storage_with_config(config, 5, None);
+        let dir = tempfile::tempdir().unwrap();
+        let error = run(&storage, remove("https://origin.test/volume"), dir.path())
+            .await
+            .unwrap_err();
+        signaller.abort();
+        assert!(
+            signalled.load(Ordering::SeqCst),
+            "the async worker was blocked"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(error.code, ErrorCode::Unauthenticated);
+        assert!(error.message.contains("no Kerberos credentials"));
+        assert!(proxy.seen.lock().unwrap().connects.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn negotiate_storage_first_and_fresh_tokens_time_out() {
+        for slow_call in [1, 2] {
+            let proxy = StubProxy::start(false, Duration::ZERO).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut config = negotiate_config(&proxy, &calls);
+            config.read_timeout = Duration::from_millis(100);
+            config.proxy.auth = ProxyAuth::NegotiateCallback(NegotiateTokenCallback::new({
+                let calls = calls.clone();
+                move || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == slow_call {
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                    Ok(format!("tok-{n}").into_bytes())
+                }
+            }));
+            let storage = storage_with_config(config, 5, None);
+            let dir = tempfile::tempdir().unwrap();
+            if slow_call == 2 {
+                run(&storage, remove("https://origin.test/volume"), dir.path())
+                    .await
+                    .unwrap();
+            }
+            let started = Instant::now();
+            let error = run(&storage, remove("https://origin.test/volume"), dir.path())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Timeout, "{}", error.message);
+            assert_eq!(error.message,
+                "Negotiate proxy authentication timed out: no token within the 100ms request timeout");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                started.elapsed()
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), slow_call);
+            assert_eq!(
+                proxy.seen.lock().unwrap().connects.len(),
+                if slow_call == 1 { 0 } else { 2 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn negotiate_storage_refuses_plain_http_without_io() {
+        let proxy = StubProxy::start(false, Duration::ZERO).await;
+        let (origin, direct_hits) = direct_origin().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut config = negotiate_config(&proxy, &calls);
+        config.proxy.bypass_hosts = Some("127.0.0.1".to_string());
+        let storage = storage_with_config(config, 5, None);
+        let dir = tempfile::tempdir().unwrap();
+        let url = origin.replacen("https://", "http://", 1) + "?signature=secret";
+        let error = run(&storage, remove(&url), dir.path()).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(error.message.contains("needs https://"));
+        assert!(!error.message.contains("signature"));
+        assert!(proxy.seen.lock().unwrap().connects.is_empty());
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -1069,6 +1069,30 @@ impl DatabricksHttpClient {
         )
     }
 
+    /// Storage client construction for async callers. Default proxy auth keeps
+    /// the inline build; Negotiate token creation runs off the async workers,
+    /// bounded by the request timeout. A timed-out blocking call cannot be
+    /// cancelled and keeps its thread until it returns.
+    pub(crate) async fn storage_client_async(
+        config: &HttpClientConfig,
+        revocation: Option<bool>,
+    ) -> Result<Client> {
+        if matches!(config.proxy.auth, crate::config::ProxyAuth::Default) {
+            return Self::storage_client(config, revocation);
+        }
+        let (config, budget) = (config.clone(), config.read_timeout);
+        let task = tokio::task::spawn_blocking(move || Self::storage_client(&config, revocation));
+        match tokio::time::timeout(budget, task).await {
+            Ok(joined) => joined.map_err(|e| {
+                Error::internal().message(format!("Negotiate token task failed: {e}"))
+            })?,
+            Err(_) => Err(Error::timeout().message(format!(
+                "Negotiate proxy authentication timed out: no token within the {budget:?} \
+                 request timeout"
+            ))),
+        }
+    }
+
     /// Returns the client configuration.
     pub fn config(&self) -> &HttpClientConfig {
         &self.config
@@ -1157,8 +1181,9 @@ impl DatabricksHttpClient {
     /// Limit: a request whose body cannot be cloned (a streaming body) gets
     /// one plain attempt. It has no 407 retry, and a redirect on it comes back
     /// to the caller unfollowed, because the Negotiate client does not follow
-    /// redirects itself. Every kernel request today has a cloneable body: the
-    /// callers send JSON bodies (`sea.rs`) or none, so this path is not reached.
+    /// redirects itself. Kernel callers of this method send cloneable JSON
+    /// bodies (`sea.rs`) or none. Volume storage requests instead recreate their
+    /// streaming bodies and handle the proxy 407 retry in `volume.rs`.
     pub(crate) async fn send_once(
         &self,
         request: Request,
@@ -1686,7 +1711,7 @@ mod revocation_support_tests {
 
 #[cfg(test)]
 #[path = "http_negotiate_tests.rs"]
-mod negotiate_tests;
+pub(crate) mod negotiate_tests;
 
 #[cfg(test)]
 #[path = "http_socks_tests.rs"]

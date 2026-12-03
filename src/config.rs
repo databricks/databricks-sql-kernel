@@ -1111,9 +1111,11 @@ impl std::fmt::Debug for ProxyConfig {
 ///
 /// Both Negotiate variants send `Proxy-Authorization: Negotiate <token>` on
 /// the HTTP `CONNECT` to the proxy only, never to the warehouse or storage.
-/// A token is created when the HTTP client is built (session open; failure
-/// fails the session before any network I/O) and once more when the proxy
-/// answers a `CONNECT` with `407`. A second `407` fails the request. Negotiate
+/// A token is created when each HTTP client is built (at session open, and
+/// lazily for Volume storage); failure stops that operation before network
+/// I/O. A proxy `CONNECT` answered with `407` gets one fresh-token retry per
+/// request hop, including Volume PUT, GET and REMOVE storage requests. A
+/// second `407` fails the request. Negotiate
 /// never falls back to Basic, a direct connection or an environment proxy.
 /// It needs an `http://` or `https://` [`ProxyConfig::url`] and no Basic
 /// credentials. The token is only ever sent on a `CONNECT`, so with
