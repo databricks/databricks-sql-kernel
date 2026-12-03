@@ -49,6 +49,7 @@ pub mod error;
 pub mod metadata;
 pub mod result;
 pub mod session;
+pub mod session_operation;
 pub mod statement;
 
 use std::ffi::{c_char, c_void};

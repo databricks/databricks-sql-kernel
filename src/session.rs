@@ -498,6 +498,12 @@ impl Session {
         })
     }
 
+    pub(crate) fn clone_for_operation(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
     /// Build a mutable statement bound to this session. Mutate its
     /// spec (sql, params, conf) via `Statement::with_spec`, then call
     /// `execute()` or `submit()` to produce an immutable executed

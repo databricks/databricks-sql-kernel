@@ -667,6 +667,66 @@ KernelStatusCode kernel_session_config_set_client_conf(KernelSessionConfig* conf
 KernelStatusCode kernel_session_open(KernelSessionConfig* config, kernel_session_t** out);
 KernelStatusCode kernel_session_close(kernel_session_t* session);
 
+/* An operation owns its task inputs. Submit and poll never wait for network
+ * completion. Keep one operation per session at a time and do not run other
+ * work against that session until the operation has completed. */
+typedef struct kernel_session_operation_t kernel_session_operation_t;
+
+typedef enum {
+    KernelSessionControl_Commit = 0,
+    KernelSessionControl_Rollback = 1,
+    KernelSessionControl_AutocommitOn = 2,
+    KernelSessionControl_AutocommitOff = 3,
+    KernelSessionControl_UseCatalog = 4
+} KernelSessionControlAction;
+
+typedef struct {
+    const char* catalog; /* nullable, UTF-8 */
+    const char* schema;  /* nullable, UTF-8 */
+    bool apply_autocommit;
+    bool autocommit;
+} KernelSessionOpenSetup;
+
+/* Consumes config on ALL paths, including invalid setup/out. Copies setup and
+ * its strings before returning. Runs open, optional quoted USE CATALOG,
+ * USE SCHEMA, and autocommit in that order. Object-not-found during USE is
+ * best effort; other setup errors close the session best effort and preserve
+ * the original error. A successful open is retrieved with take_session. */
+KernelStatusCode kernel_session_open_submit(KernelSessionConfig* config,
+                                            const KernelSessionOpenSetup* setup,
+                                            kernel_session_operation_t** out);
+
+/* Consumes session on ALL paths. Close child handles first, as for synchronous
+ * close. Successful close suppresses drop cleanup; failure retains the existing
+ * best-effort fallback and may initiate another delete. */
+KernelStatusCode kernel_session_close_submit(kernel_session_t* session,
+                                             kernel_session_operation_t** out);
+
+/* Does not consume session. Holds an owned reference for the task. UseCatalog
+ * requires a non-null UTF-8 catalog_value and backtick-quotes it as one
+ * identifier. All other actions require NULL. Invalid actions are rejected.
+ * Transaction controls preserve IgnoreTransactions no-op behavior. */
+KernelStatusCode kernel_session_control_submit(kernel_session_t* session,
+                                               KernelSessionControlAction action,
+                                               const char* catalog_value,
+                                               kernel_session_operation_t** out);
+
+/* Local check only. Writes false while pending, true on either terminal
+ * outcome. Terminal status repeats, including after take_session. Each failure
+ * copies the original error to the polling thread's last-error buffer. */
+KernelStatusCode kernel_session_operation_poll(kernel_session_operation_t* op, bool* done);
+
+/* Successful open only; transfers the session once. Other operations, pending
+ * opens and repeated takes fail. The session outlives operation_close. */
+KernelStatusCode kernel_session_operation_take_session(kernel_session_operation_t* op,
+                                                       kernel_session_t** out);
+
+/* Exclusive local drop. Never waits for network completion or aborts work.
+ * A detached task continues. An untaken opened session uses existing
+ * best-effort cleanup. There is no cancellation or rollback guarantee.
+ * Poll may be concurrent with poll; take/close require exclusive access. */
+KernelStatusCode kernel_session_operation_close(kernel_session_operation_t* op);
+
 /* Report whether a session is still OPEN (its delete has not been
  * initiated). Writes true/false to `*out`. LOCAL check only — no server
  * round-trip, so it does NOT detect a server idle-timeout or dropped

@@ -1743,11 +1743,13 @@ fn auth_spec_to_config(
     Ok(auth)
 }
 
-/// Translate the C-side config into a [`Session`], driving the async
-/// `Session::open` on the process-wide runtime. Errors are stored in the
-/// thread-local buffer; the returned `KernelStatusCode` is the mapped
-/// code.
 fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCode> {
+    block_on_ffi(move || async move { session_builder(config)?.open().await })
+}
+
+pub(super) fn session_builder(
+    config: KernelSessionConfig,
+) -> crate::kernel_error::Result<crate::session::SessionBuilder> {
     let KernelSessionConfig {
         connection,
         port,
@@ -1771,101 +1773,97 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
         driver_system_configuration,
     } = config;
 
-    block_on_ffi(move || {
-        Box::pin(async move {
-            let connection = connection.ok_or_else(|| {
-                Error::invalid_argument().message(
-                    "session config requires a connection \
-                     (set_warehouse or set_http_path)",
-                )
-            })?;
-            let auth = auth.ok_or_else(|| {
-                Error::invalid_argument().message(
-                    "session config requires auth (set_auth_pat, set_auth_m2m, \
-                     set_auth_m2m_jwt, or set_auth_u2m)",
-                )
-            })?;
+    let connection = connection.ok_or_else(|| {
+        Error::invalid_argument().message(
+            "session config requires a connection \
+             (set_warehouse or set_http_path)",
+        )
+    })?;
+    let auth = auth.ok_or_else(|| {
+        Error::invalid_argument().message(
+            "session config requires auth (set_auth_pat, set_auth_m2m, \
+             set_auth_m2m_jwt, or set_auth_u2m)",
+        )
+    })?;
 
-            let connection = connection_config(connection, port)?;
+    let connection = connection_config(connection, port)?;
 
-            let auth = auth_spec_to_config(
-                auth,
-                oauth_token_endpoint,
-                oauth_scopes,
-                identity_federation_client_id,
-                token_cache,
-            )?;
+    let auth = auth_spec_to_config(
+        auth,
+        oauth_token_endpoint,
+        oauth_scopes,
+        identity_federation_client_id,
+        token_cache,
+    )?;
 
-            let mut builder = Session::builder()
-                .connection(connection)
-                .auth(auth)
-                .session_conf(session_conf)
-                .result(result)
-                .telemetry(telemetry)
-                .defaults(crate::config::DefaultOpts {
-                    ignore_transactions,
-                    ..Default::default()
-                });
-            if let Some(system_configuration) = driver_system_configuration {
-                builder = builder.driver_system_configuration(system_configuration);
-            }
-            if let Some(representation) = geospatial_result_representation {
-                builder = builder.geospatial_result_representation(representation);
-            }
+    let mut builder = Session::builder()
+        .connection(connection)
+        .auth(auth)
+        .session_conf(session_conf)
+        .result(result)
+        .telemetry(telemetry)
+        .defaults(crate::config::DefaultOpts {
+            ignore_transactions,
+            ..Default::default()
+        });
+    if let Some(system_configuration) = driver_system_configuration {
+        builder = builder.driver_system_configuration(system_configuration);
+    }
+    if let Some(representation) = geospatial_result_representation {
+        builder = builder.geospatial_result_representation(representation);
+    }
 
-            // Skip `.http()` when no HTTP override was set, so the kernel's
-            // full `HttpConfig::default()` applies untouched.
-            if !custom_headers.is_empty()
-                || sea_response_compression_enabled
-                || request_timeout.is_some()
-                || max_connections.is_some()
-                || retry.is_some()
-            {
-                builder = builder.http(merge_http_config(
-                    custom_headers,
-                    sea_response_compression_enabled,
-                    request_timeout,
-                    max_connections,
-                    retry,
-                ));
-            }
+    // Skip `.http()` when no HTTP override was set, so the kernel's
+    // full `HttpConfig::default()` applies untouched.
+    if !custom_headers.is_empty()
+        || sea_response_compression_enabled
+        || request_timeout.is_some()
+        || max_connections.is_some()
+        || retry.is_some()
+    {
+        builder = builder.http(merge_http_config(
+            custom_headers,
+            sea_response_compression_enabled,
+            request_timeout,
+            max_connections,
+            retry,
+        ));
+    }
 
-            // Programmatic proxy (env-var behaviour preserved when unset).
-            if let Some(p) = proxy {
-                builder = builder.proxy(ProxyConfig {
-                    url: Some(p.url),
-                    username: p.username,
-                    password: p.password,
-                    bypass_hosts: p.bypass_hosts,
-                    ..ProxyConfig::default()
-                });
-            }
+    // Programmatic proxy (env-var behaviour preserved when unset).
+    if let Some(p) = proxy {
+        builder = builder.proxy(ProxyConfig {
+            url: Some(p.url),
+            username: p.username,
+            password: p.password,
+            bypass_hosts: p.bypass_hosts,
+            ..ProxyConfig::default()
+        });
+    }
 
-            // TLS relaxations / custom trust / mTLS client identity. Only build
-            // a TlsConfig when a non-default knob was set, so the strict
-            // default is preserved otherwise.
-            if tls.custom_ca_cert.is_some()
-                || tls.accept_self_signed
-                || tls.skip_hostname_verification
-                || tls.client_cert_pem.is_some()
-                || tls.check_certificate_revocation.is_some()
-            {
-                builder = builder.tls(TlsConfig {
-                    custom_ca_cert: tls.custom_ca_cert,
-                    accept_self_signed: tls.accept_self_signed,
-                    skip_hostname_verification: tls.skip_hostname_verification,
-                    client_cert_pem: tls.client_cert_pem,
-                    client_key_pem: tls.client_key_pem,
-                    check_certificate_revocation: tls.check_certificate_revocation,
-                    accept_undetermined_certificate_revocation: tls
-                        .accept_undetermined_certificate_revocation,
-                    ..TlsConfig::default()
-                });
-            }
+    // TLS relaxations / custom trust / mTLS client identity. Only build
+    // a TlsConfig when a non-default knob was set, so the strict
+    // default is preserved otherwise.
+    if tls.custom_ca_cert.is_some()
+        || tls.accept_self_signed
+        || tls.skip_hostname_verification
+        || tls.client_cert_pem.is_some()
+        || tls.check_certificate_revocation.is_some()
+    {
+        builder = builder.tls(TlsConfig {
+            custom_ca_cert: tls.custom_ca_cert,
+            accept_self_signed: tls.accept_self_signed,
+            skip_hostname_verification: tls.skip_hostname_verification,
+            client_cert_pem: tls.client_cert_pem,
+            client_key_pem: tls.client_key_pem,
+            check_certificate_revocation: tls.check_certificate_revocation,
+            accept_undetermined_certificate_revocation: tls
+                .accept_undetermined_certificate_revocation,
+            ..TlsConfig::default()
+        });
+    }
 
-            builder.open().await
-        })
-    })
+    Ok(builder)
 }
 
 /// Close a session. Awaits the server-side `DeleteSession`, emits and flushes
