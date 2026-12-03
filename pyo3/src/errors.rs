@@ -18,7 +18,7 @@
 //! Subclassing native exception types is not allowed in `abi3` mode
 //! (PyO3 emits a compile-time error: "with the abi3 feature enabled,
 //! PyO3 does not support subclassing native types"). To keep one
-//! wheel per platform across Python 3.9+, `KernelError` is built
+//! wheel per platform across supported Python versions, `KernelError` is built
 //! via `create_exception!` (subclasses `Exception` at the Python C
 //! level, not at the Rust pyclass level) and the structured fields
 //! are attached as Python attributes via `setattr` so callers still

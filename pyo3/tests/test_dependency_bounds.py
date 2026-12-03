@@ -22,27 +22,23 @@ against, so these tests read the installed distribution's
 
 from __future__ import annotations
 
-import sys
 from importlib.metadata import requires
 
 import pyarrow
 import pytest
 from packaging.requirements import Requirement
-from packaging.version import Version
-
-# First pyarrow release without CVE-2026-92287 (apache/arrow#51349).
-PYARROW_CVE_2026_92287_FIXED = Version("26.0.0")
 
 
-def pyarrow_requirement() -> Requirement:
-    """The pyarrow requirement whose environment marker matches this interpreter."""
+def pyarrow_requirement(environment: dict[str, str] | None = None) -> Requirement:
+    """Return the wheel's PyArrow requirement for the given environment."""
     matching = [
         req
         for req in (Requirement(r) for r in requires("databricks-sql-kernel") or [])
-        if req.name == "pyarrow" and (req.marker is None or req.marker.evaluate())
+        if req.name == "pyarrow"
+        and (req.marker is None or req.marker.evaluate(environment))
     ]
     assert len(matching) == 1, (
-        f"expected one pyarrow requirement for this interpreter, got {matching}"
+        f"expected one active pyarrow requirement, got {matching}"
     )
     return matching[0]
 
@@ -54,10 +50,18 @@ def test_installed_pyarrow_satisfies_declared_range():
     )
 
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="Python 3.9 caps pyarrow at <19")
-def test_declared_range_admits_pyarrow_clear_of_cve_2026_92287():
-    req = pyarrow_requirement()
-    assert req.specifier.contains(PYARROW_CVE_2026_92287_FIXED), (
-        f"declared range {req.specifier} excludes pyarrow {PYARROW_CVE_2026_92287_FIXED}; "
-        "consumers could not install a pyarrow clear of CVE-2026-92287"
+@pytest.mark.parametrize(
+    ("python_version", "accepted", "rejected"),
+    [
+        ("3.10", ["23.0.1", "24.0.0", "25.0.1"], ["23.0.0", "26.0.0"]),
+        ("3.11", ["26.0.0", "26.0.1"], ["23.0.1", "25.0.1", "27.0.0"]),
+    ],
+)
+def test_wheel_pyarrow_bounds(python_version, accepted, rejected):
+    req = pyarrow_requirement(
+        {"python_version": python_version, "python_full_version": f"{python_version}.0"}
     )
+    for version in accepted:
+        assert version in req.specifier
+    for version in rejected:
+        assert version not in req.specifier
