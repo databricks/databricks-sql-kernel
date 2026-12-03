@@ -54,7 +54,8 @@ use databricks_sql_kernel::c_abi::error::{
     kernel_get_last_error_local_path, KernelError,
 };
 use databricks_sql_kernel::c_abi::result::{
-    kernel_result_stream_close, kernel_result_stream_t, kernel_result_stream_try_next_batch,
+    kernel_result_stream_close, kernel_result_stream_is_volume_operation, kernel_result_stream_t,
+    kernel_result_stream_try_next_batch,
 };
 use databricks_sql_kernel::c_abi::session::{
     kernel_session_close, kernel_session_config_new, kernel_session_config_set_auth_pat,
@@ -70,11 +71,12 @@ use databricks_sql_kernel::c_abi::statement::{
     kernel_executed_async_statement_num_modified_rows, kernel_executed_async_statement_query_id,
     kernel_executed_async_statement_status, kernel_executed_async_statement_t,
     kernel_executed_statement_close, kernel_executed_statement_get_result_stream,
-    kernel_executed_statement_query_id, kernel_executed_statement_t,
-    kernel_statement_bind_parameter, kernel_statement_canceller_cancel,
-    kernel_statement_canceller_free, kernel_statement_canceller_new, kernel_statement_canceller_t,
-    kernel_statement_close, kernel_statement_execute, kernel_statement_execute_with_timeout_ms,
-    kernel_statement_set_sql, kernel_statement_set_volume_options, kernel_statement_submit,
+    kernel_executed_statement_is_volume_operation, kernel_executed_statement_query_id,
+    kernel_executed_statement_t, kernel_statement_bind_parameter,
+    kernel_statement_canceller_cancel, kernel_statement_canceller_free,
+    kernel_statement_canceller_new, kernel_statement_canceller_t, kernel_statement_close,
+    kernel_statement_execute, kernel_statement_execute_with_timeout_ms, kernel_statement_set_sql,
+    kernel_statement_set_volume_options, kernel_statement_submit,
     kernel_statement_submit_with_timeout_ms, kernel_statement_t, KernelStatementStatusKind,
     MAX_CLIENT_QUERY_TIMEOUT_MS,
 };
@@ -244,6 +246,11 @@ fn async_c_abi_reports_the_volume_marker_from_the_successful_status_poll() {
         );
         assert!(!volume, "reading the result consumes the status response");
         assert_eq!(
+            kernel_result_stream_is_volume_operation(stream, &mut volume),
+            KernelStatusCode::Success
+        );
+        assert!(volume, "a stream the async read owns");
+        assert_eq!(
             kernel_result_stream_close(stream),
             KernelStatusCode::Success
         );
@@ -320,6 +327,27 @@ fn volume_options_run_the_transfer_and_local_errors_reach_the_caller() {
             if operation == "GET" {
                 assert_eq!(rc, KernelStatusCode::Success);
                 assert_eq!(std::fs::read(&download).unwrap(), b"data");
+                let mut marked = false;
+                assert_eq!(
+                    kernel_executed_statement_is_volume_operation(exec, &mut marked),
+                    KernelStatusCode::Success
+                );
+                assert!(marked);
+                let mut stream: *mut kernel_result_stream_t = std::ptr::null_mut();
+                assert_eq!(
+                    kernel_executed_statement_get_result_stream(exec, &mut stream),
+                    KernelStatusCode::Success
+                );
+                marked = false;
+                assert_eq!(
+                    kernel_result_stream_is_volume_operation(stream, &mut marked),
+                    KernelStatusCode::Success
+                );
+                assert!(marked, "a stream borrowed from the executed handle");
+                assert_eq!(
+                    kernel_result_stream_close(stream),
+                    KernelStatusCode::Success
+                );
                 assert_eq!(
                     kernel_executed_statement_close(exec),
                     KernelStatusCode::Success
