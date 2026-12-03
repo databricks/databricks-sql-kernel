@@ -25,10 +25,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::DataType;
 use futures::{Stream, StreamExt, TryStreamExt};
-use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, COOKIE, LOCATION,
-    PROXY_AUTHORIZATION, RETRY_AFTER,
-};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, RETRY_AFTER};
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
@@ -40,7 +37,6 @@ use tokio::sync::{watch, OnceCell};
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
-const MAX_REDIRECTS: usize = 10;
 const ERROR_BODY_LIMIT: usize = 4096;
 const UPLOAD_CHUNK: usize = 256 * 1024;
 #[cfg(unix)]
@@ -300,8 +296,8 @@ impl VolumeState {
         }
     }
 
-    /// One storage request, following redirects. A failure carries the
-    /// response's `Retry-After` value.
+    /// One storage request. A failure carries the response's `Retry-After`
+    /// value.
     async fn attempt(
         &self,
         client: &Client,
@@ -311,62 +307,39 @@ impl VolumeState {
         strategy: &RetryStrategy,
     ) -> std::result::Result<(), (Error, Option<String>)> {
         let method = local.method();
-        let mut url = Url::parse(&instruction.url)
+        let url = Url::parse(&instruction.url)
             .map_err(|_| (invalid("Invalid Volume storage URL"), None))?;
+        let (progress, mut progressed) = watch::channel(());
         let mut headers = instruction.headers.clone();
-        for _ in 0..=MAX_REDIRECTS {
-            let (progress, mut progressed) = watch::channel(());
-            let mut request_headers = headers.clone();
-            let mut body = None;
-            if let Some((chunks, length)) = local.upload() {
-                request_headers.insert(CONTENT_LENGTH, length.into());
-                body = Some(reqwest::Body::wrap_stream(chunks.inspect_ok(move |_| {
-                    progress.send_replace(());
-                })));
-            }
-            let mut request = client
-                .request(method.clone(), url.clone())
-                .headers(request_headers);
-            if let Some(body) = body {
-                request = request.body(body);
-            }
-            let response = self
-                .idle_bounded(&mut progressed, async {
-                    request.send().await.map_err(|e| storage_error(e, strategy))
-                })
-                .await
-                .map_err(|e| (e, None))?;
-            let location = response.headers().get(LOCATION);
-            if let Some(next) = redirect_target(response.status(), location, &url, &method)
-                .map_err(|e| (e, None))?
-            {
-                if (next.scheme(), next.host_str(), next.port_or_known_default())
-                    != (url.scheme(), url.host_str(), url.port_or_known_default())
-                {
-                    for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
-                        headers.remove(name);
-                    }
-                }
-                url = next;
-                continue;
-            }
-            let status = response.status();
-            if status.is_success()
-                || (method == Method::DELETE
-                    && status == StatusCode::NOT_FOUND
-                    && options.remove_not_found_is_success)
-            {
-                return self
-                    .receive(response, local, strategy)
-                    .await
-                    .map_err(|e| (e, None));
-            }
-            return Err(self.http_failure(response, strategy).await);
+        let mut body = None;
+        if let Some((chunks, length)) = local.upload() {
+            headers.insert(CONTENT_LENGTH, length.into());
+            body = Some(reqwest::Body::wrap_stream(chunks.inspect_ok(move |_| {
+                progress.send_replace(());
+            })));
         }
-        Err((
-            network("Volume storage request was redirected too many times").with_retryable(false),
-            None,
-        ))
+        let mut request = client.request(method.clone(), url).headers(headers);
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        let response = self
+            .idle_bounded(&mut progressed, async {
+                request.send().await.map_err(|e| storage_error(e, strategy))
+            })
+            .await
+            .map_err(|e| (e, None))?;
+        let status = response.status();
+        if status.is_success()
+            || (method == Method::DELETE
+                && status == StatusCode::NOT_FOUND
+                && options.remove_not_found_is_success)
+        {
+            return self
+                .receive(response, local, strategy)
+                .await
+                .map_err(|e| (e, None));
+        }
+        Err(self.http_failure(response, strategy).await)
     }
 
     /// Writes a GET response body. Bytes a pipe or device already took cannot
@@ -948,39 +921,6 @@ fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result
     }
 }
 
-fn redirect_target(
-    status: StatusCode,
-    location: Option<&HeaderValue>,
-    url: &Url,
-    method: &Method,
-) -> Result<Option<Url>> {
-    let follow = match status {
-        StatusCode::MOVED_PERMANENTLY
-        | StatusCode::FOUND
-        | StatusCode::TEMPORARY_REDIRECT
-        | StatusCode::PERMANENT_REDIRECT => true,
-        // A 303 asks for a GET, which would not upload or delete anything.
-        StatusCode::SEE_OTHER => method == Method::GET,
-        _ => false,
-    };
-    let Some(location) = location.filter(|_| follow) else {
-        return Ok(None);
-    };
-    let next = location
-        .to_str()
-        .ok()
-        .and_then(|location| url.join(location).ok())
-        .ok_or_else(|| {
-            network("Volume storage redirect has an invalid location").with_retryable(false)
-        })?;
-    if url.scheme() == "https" && next.scheme() != "https" {
-        return Err(
-            network("Volume storage redirect cannot downgrade HTTPS to HTTP").with_retryable(false),
-        );
-    }
-    Ok(Some(next))
-}
-
 fn xml_value<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
     let (_, rest) = body.split_once(&format!("<{tag}>"))?;
     let (value, _) = rest.split_once(&format!("</{tag}>"))?;
@@ -1432,64 +1372,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redirects_keep_the_method_and_body_except_see_other_for_writes() {
+    async fn a_redirect_fails_without_being_followed() {
         let server = MockServer::start().await;
-        for status in [301, 307] {
-            Mock::given(method("PUT"))
-                .and(path(format!("/put-{status}")))
-                .respond_with(ResponseTemplate::new(status).insert_header("location", "/stored"))
-                .mount(&server)
-                .await;
-        }
-        Mock::given(method("PUT"))
-            .and(path("/stored"))
-            .and(body_bytes(b"payload".to_vec()))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(2)
-            .mount(&server)
-            .await;
-        Mock::given(path("/see-other"))
-            .respond_with(ResponseTemplate::new(303).insert_header("location", "/object"))
-            .mount(&server)
-            .await;
-        let get = ResponseTemplate::new(200).set_body_string("redirected");
-        mount(&server, "GET", "/object", get).await;
+        let see_other = ResponseTemplate::new(303).insert_header("location", "/object");
+        mount(&server, "PUT", "/", see_other).await;
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         std::fs::write(&source, b"payload").unwrap();
-        let destination = dir.path().join("destination");
-        let storage = storage(0, None);
-        for status in [301, 307] {
-            let put = instruction("PUT", &format!("{}/put-{status}", server.uri()), &source);
-            run(&storage, put, dir.path()).await.unwrap();
-        }
-        let see_other = format!("{}/see-other", server.uri());
-        let get = instruction("GET", &see_other, &destination);
-        run(&storage, get, dir.path()).await.unwrap();
-        assert_eq!(std::fs::read(&destination).unwrap(), b"redirected");
-        let put = instruction("PUT", &see_other, &source);
-        let error = run(&storage, put, dir.path()).await.unwrap_err();
+        let put = instruction("PUT", &server.uri(), &source);
+        let error = run(&storage(0, None), put, dir.path()).await.unwrap_err();
         assert_eq!(error.http_status, Some(303));
-    }
-
-    #[tokio::test]
-    async fn a_cross_origin_redirect_drops_credentials() {
-        let server = MockServer::start().await;
-        let other = MockServer::start().await;
-        Mock::given(wiremock::matchers::header_exists("authorization"))
-            .respond_with(ResponseTemplate::new(403))
-            .mount(&other)
-            .await;
-        mount(&other, "PUT", "/object", ResponseTemplate::new(200)).await;
-        let moved =
-            ResponseTemplate::new(307).insert_header("location", format!("{}/object", other.uri()));
-        mount(&server, "PUT", "/", moved).await;
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        std::fs::write(&source, b"payload").unwrap();
-        let headers = [("Authorization", "secret")];
-        let put = instruction_with_headers("PUT", &server.uri(), Some(&source), &headers);
-        run(&storage(0, None), put, dir.path()).await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1585,20 +1478,6 @@ mod tests {
             RetryStrategy::for_request(RequestType::CloudFetchDownload, &RetryConfig::default());
         let error = storage_error(error, &strategy);
         assert_eq!(error.error_code.as_deref(), Some("VOLUME_LOCAL_FILE_ERROR"));
-        assert!(!error.retryable);
-    }
-
-    #[test]
-    fn redirects_cannot_downgrade_https_to_http() {
-        let location = HeaderValue::from_static("http://storage/object");
-        let error = redirect_target(
-            StatusCode::FOUND,
-            Some(&location),
-            &Url::parse("https://storage/object").unwrap(),
-            &Method::GET,
-        )
-        .unwrap_err();
-        assert!(error.message.contains("downgrade"));
         assert!(!error.retryable);
     }
 
@@ -1992,7 +1871,7 @@ mod tests {
         let bytes = Upload::Bytes(payload.clone().into());
         let joined = |chunks: &[Bytes]| chunks.iter().flat_map(|c| c.to_vec()).collect::<Vec<_>>();
         for upload in [Local::Upload(file), Local::Upload(bytes)] {
-            // A retry or redirect starts a new read while an earlier one may still be open.
+            // A retry starts a new read while an earlier one may still be open.
             let (mut first, length) = upload.upload().unwrap();
             let head = first.try_next().await.unwrap().unwrap();
             let (second, _) = upload.upload().unwrap();

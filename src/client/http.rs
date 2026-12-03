@@ -846,7 +846,7 @@ impl DatabricksHttpClient {
     }
 
     /// Build the client for Volume storage requests: the session's connection
-    /// settings without a total deadline, and redirects left to the caller.
+    /// settings without a total deadline or redirect following.
     pub(crate) fn storage_client(
         config: &HttpClientConfig,
         revocation: Option<bool>,
