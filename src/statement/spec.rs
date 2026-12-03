@@ -26,6 +26,7 @@
 //! between executions.
 
 use crate::kernel_error::{Error, ErrorCode, Result};
+use crate::volume::VolumeOptions;
 use std::collections::HashMap;
 
 /// A typed value bound as a SQL parameter.
@@ -232,6 +233,9 @@ pub struct StatementSpec {
 
     /// Result wire format.
     pub result_format: ResultFormat,
+
+    /// Volume transfer settings; see [`VolumeOptions`].
+    pub volume: Option<VolumeOptions>,
 }
 
 impl StatementSpec {
@@ -245,7 +249,7 @@ impl StatementSpec {
     /// parameter sets, so each `sql()` begins a fresh set of *bound parameters*.
     ///
     /// Scope note: this clears bound parameters and native parameter sets. It does
-    /// **not** reset `statement_conf` (e.g. query tags) or `row_limit`, which
+    /// **not** reset `statement_conf` (e.g. query tags), `row_limit` or `volume`, which
     /// survive a `sql()` call and must be re-set explicitly if a reused handle
     /// should not carry them into the next query.
     ///
@@ -426,6 +430,12 @@ impl StatementSpec {
     /// Set the result wire format.
     pub fn result_format(&mut self, fmt: ResultFormat) -> &mut Self {
         self.result_format = fmt;
+        self
+    }
+
+    /// Set the Volume transfer settings.
+    pub fn volume(&mut self, options: Option<VolumeOptions>) -> &mut Self {
+        self.volume = options;
         self
     }
 }

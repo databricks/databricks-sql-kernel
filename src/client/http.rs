@@ -707,11 +707,14 @@ impl DatabricksHttpClient {
         let revocation = revocation.filter(|_| config.tls.allow_self_signed != Some(true));
 
         // Follow redirects for normal traffic (reqwest's default policy).
+        // `read_timeout` is a historical name; reqwest applies it as the
+        // total deadline from connect through response-body completion.
         let negotiate_tls = Arc::new(SharedTls::new());
         let client = Self::build_reqwest_client(
             &config,
             Self::redirect_policy(&config),
             revocation,
+            Some(config.read_timeout),
             Self::shared_tls(&config, &negotiate_tls),
         )?;
 
@@ -773,7 +776,8 @@ impl DatabricksHttpClient {
         }
     }
 
-    /// Build a `reqwest::Client` from `config` with the given redirect policy.
+    /// Build a `reqwest::Client` from `config` with the given redirect policy
+    /// and total request timeout.
     ///
     /// Factored out of `new()` so tenant discovery can obtain a client that
     /// does NOT follow redirects (to read the first `/aad/auth` hop's
@@ -785,17 +789,18 @@ impl DatabricksHttpClient {
         config: &HttpClientConfig,
         redirect: reqwest::redirect::Policy,
         revocation: Option<bool>,
+        timeout: Option<Duration>,
         tls: Option<&SharedTls>,
     ) -> Result<Client> {
         check_revocation_support(&config.tls, revocation)?;
         let mut builder = Client::builder()
             .connect_timeout(config.connect_timeout)
-            // `read_timeout` is a historical name; reqwest applies this as
-            // the total deadline from connect through response-body completion.
-            .timeout(config.read_timeout)
             .pool_max_idle_per_host(config.max_connections_per_host)
             .user_agent(&config.user_agent)
             .redirect(redirect);
+        if let Some(timeout) = timeout {
+            builder = builder.timeout(timeout);
+        }
 
         // Apply TLS configuration
         if config.tls.enabled == Some(false) {
@@ -1049,6 +1054,21 @@ impl DatabricksHttpClient {
             .expect("Auth provider can only be set once");
     }
 
+    /// Build the client for Volume storage requests: the session's connection
+    /// settings without a total deadline or redirect following.
+    pub(crate) fn storage_client(
+        config: &HttpClientConfig,
+        revocation: Option<bool>,
+    ) -> Result<Client> {
+        Self::build_reqwest_client(
+            config,
+            reqwest::redirect::Policy::none(),
+            revocation,
+            None,
+            None,
+        )
+    }
+
     /// Returns the client configuration.
     pub fn config(&self) -> &HttpClientConfig {
         &self.config
@@ -1103,7 +1123,13 @@ impl DatabricksHttpClient {
         let (config, tls) = (self.config.clone(), self.negotiate_tls.clone());
         let revocation = self.revocation;
         tokio::task::spawn_blocking(move || {
-            Self::build_reqwest_client(&config, redirect, revocation, Some(&tls))
+            Self::build_reqwest_client(
+                &config,
+                redirect,
+                revocation,
+                Some(config.read_timeout),
+                Some(&tls),
+            )
         })
         .await
         .map_err(|e| Error::internal().message(format!("Negotiate token task failed: {e}")))?
@@ -1304,7 +1330,13 @@ impl DatabricksHttpClient {
     pub async fn first_redirect_location(&self, url: &str) -> Result<Option<String>> {
         let redirect = reqwest::redirect::Policy::none();
         let client = if matches!(self.config.proxy.auth, crate::config::ProxyAuth::Default) {
-            Self::build_reqwest_client(&self.config, redirect, self.revocation, None)?
+            Self::build_reqwest_client(
+                &self.config,
+                redirect,
+                self.revocation,
+                Some(self.config.read_timeout),
+                None,
+            )?
         } else {
             // As in `send_once`: the token rides only on CONNECT, so refuse a
             // plain-HTTP probe rather than forward it to the proxy with the token.

@@ -155,6 +155,7 @@ pub(crate) struct SessionInner {
     /// [`DefaultOpts::ignore_transactions`]. Multi-statement transactions are
     /// a Private Preview feature; setting this `false` opts in.
     ignore_transactions: bool,
+    storage: Arc<crate::volume::Storage>,
 }
 
 impl SessionInner {
@@ -163,6 +164,13 @@ impl SessionInner {
     /// reaching into private fields.
     pub(crate) fn transport(&self) -> &Arc<dyn Transport> {
         &self.transport
+    }
+
+    pub(crate) fn new_volume_state(
+        &self,
+        options: Option<crate::volume::VolumeOptions>,
+    ) -> Arc<crate::volume::VolumeState> {
+        self.storage.transfer_state(options)
     }
 
     /// Crate-internal accessor for the server-issued session ID.
@@ -384,6 +392,9 @@ impl Session {
             proxy.password.as_deref(),
             &proxy.auth,
         )?;
+        // The CloudFetch retry settings disable retries, so Volume transfers
+        // use the SQL ones.
+        let storage_retry = retry_configs[&RequestCategory::Sea].clone();
         let http_client = Arc::new(
             DatabricksHttpClient::with_revocation_async(
                 http_client_config,
@@ -403,6 +414,13 @@ impl Session {
                 Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
             })?,
         );
+        let storage = Arc::new(crate::volume::Storage::new(
+            http_client.config().clone(),
+            http_client.revocation(),
+            storage_retry,
+            Some(config.http.request_timeout),
+            runtime_handle.clone(),
+        ));
 
         // 2. Auth provider — async because OAuth flows hit the OIDC
         //    discovery endpoint.
@@ -516,6 +534,7 @@ impl Session {
                 // caller opts into explicit transactions via set_autocommit.
                 autocommit: std::sync::atomic::AtomicBool::new(true),
                 ignore_transactions: defaults.ignore_transactions,
+                storage,
             }),
         })
     }
@@ -810,6 +829,7 @@ impl Session {
     ///   race): flag stays false, [`Drop`] picks up the slack.
     /// - On `Ok`: flag flips, [`Drop`] is a no-op.
     pub async fn close(self) -> Result<()> {
+        self.inner.storage.cancel_all();
         // Bail early if a concurrent caller already finished a
         // successful close — no point hitting the wire twice.
         if self.inner.closed.load(std::sync::atomic::Ordering::Acquire) {

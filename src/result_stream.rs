@@ -493,6 +493,8 @@ pub struct ResultStream {
     close_guard: Option<StatementCloseGuard>,
 
     telemetry: Option<ResultStreamTelemetry>,
+
+    is_volume_operation: bool,
 }
 
 struct ResultStreamTelemetry {
@@ -608,6 +610,7 @@ impl ResultStream {
             exhausted: false,
             close_guard: None,
             telemetry: None,
+            is_volume_operation: false,
         })
     }
 
@@ -640,6 +643,35 @@ impl ResultStream {
 
     pub(crate) fn attach_telemetry(&mut self, telemetry: StatementTelemetry) {
         self.telemetry = Some(ResultStreamTelemetry::new(telemetry));
+    }
+
+    /// Records whether the server marked this result as a Volume PUT, GET or
+    /// REMOVE and, if so, runs the transfer `volume` holds before any row is
+    /// read. Dropping an `owner` call cancels the transfer.
+    pub(crate) async fn complete_volume(
+        &mut self,
+        manifest: Option<&crate::types::sea::ResultManifest>,
+        volume: Option<&Arc<crate::volume::VolumeState>>,
+        owner: bool,
+    ) -> Result<()> {
+        self.is_volume_operation = manifest.is_some_and(|manifest| manifest.is_volume_operation);
+        let Some(volume) = volume.filter(|_| self.is_volume_operation) else {
+            return Ok(());
+        };
+        let instruction = self
+            .peek_first_batch()
+            .await
+            .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
+        let result = volume.complete(instruction, owner).await;
+        if let Err(error) = &result {
+            self.finalize_telemetry(Some(error));
+        }
+        result
+    }
+
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    pub fn is_volume_operation(&self) -> bool {
+        self.is_volume_operation
     }
 
     fn reader_metrics(&self) -> Option<ResultReaderMetrics> {
@@ -788,10 +820,8 @@ impl ResultStream {
     ///
     /// Buffers the first batch or error so the caller's next read observes
     /// the same outcome. Returns `None` for an empty
-    /// stream. Only valid before any `next_batch`/`peek_first_batch` has
-    /// run (it no-ops if a batch is already current or buffered), which is
-    /// the only context it's used in: deriving a DML row-count off the
-    /// terminal result at statement-construction time.
+    /// stream. Only valid before any `next_batch` has run (it no-ops if a
+    /// batch is already current or buffered).
     pub(crate) async fn peek_first_batch(&mut self) -> Result<Option<&ResultBatch>> {
         if self.prefetched.is_none() && self.current.is_none() && !self.exhausted {
             let reader = self

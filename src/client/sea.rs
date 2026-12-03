@@ -2454,6 +2454,7 @@ mod tests {
                 chunks: None,
                 result_compression: Some("LZ4_FRAME".to_string()),
                 is_native_metadata_result: None,
+                is_volume_operation: false,
             }),
             result: None,
         };
