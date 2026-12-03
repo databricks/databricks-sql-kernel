@@ -53,19 +53,21 @@ const PIPE_READER_POLL: Duration = Duration::from_millis(50);
 ///
 /// A PUT reads a regular file, or uploads [`input_bytes`](Self::input_bytes)
 /// for `PUT '__input_stream__'`. A GET writes the object's content, decoding
-/// a gzip `Content-Encoding`. A GET into a file replaces it only after the
-/// download succeeds; a failure while copying into an existing file can leave
+/// a gzip `Content-Encoding`. A GET into a new file removes it if the download
+/// fails or is cancelled. A GET into an existing file replaces its content
+/// only after the download succeeds; a failure while copying into it can leave
 /// it partly written. An existing file whose folder refuses a temporary file
 /// is written directly, so there a failed or cancelled download can leave it
 /// truncated or partly written. On Unix a GET also writes into an existing
-/// pipe or character device as the download arrives: a pipe waits for a reader
-/// up to the idle limit, and a failure after the first bytes reach it is not
-/// retried.
+/// pipe or character device as the download arrives: a pipe waits for a
+/// reader up to the idle limit, and a failure after the first bytes reach it
+/// is not retried.
+///
 /// Cancelling the execution stops the transfer but cannot undo a PUT or REMOVE
-/// that storage already applied. A GET whose download is already being put in
-/// place finishes that step; if the call is dropped meanwhile, the step keeps
-/// running after the call returns, and later calls for that execution report
-/// `Cancelled`.
+/// that storage already applied. A GET whose download is already being copied
+/// into an existing file finishes that copy; if the call is dropped meanwhile,
+/// the copy keeps running after the call returns, and later calls for that
+/// execution report `Cancelled`.
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct VolumeOptions {
@@ -230,20 +232,26 @@ impl VolumeState {
                 // block SIGPIPE, a pipe whose reader exits fails the write instead of
                 // killing the host.
                 let (state, options) = (Arc::clone(self), options.clone());
-                let task = self
+                let mut task = self
                     .storage
                     .runtime
                     .spawn(async move { state.transfer(instruction, &options, input_bytes).await });
                 let _abort = AbortOnDrop(task.abort_handle());
                 let local = tokio::select! {
                     biased;
-                    _ = self.cancellation.cancelled() => return Err(cancelled()),
-                    joined = task => joined.map_err(|e| {
+                    _ = self.cancellation.cancelled() => {
+                        // Waiting for the aborted transfer to drop removes a new GET
+                        // destination before the call returns.
+                        task.abort();
+                        let _ = (&mut task).await;
+                        return Err(cancelled());
+                    }
+                    joined = &mut task => joined.map_err(|e| {
                         Error::internal().message(format!("Volume transfer failed: {e}"))
                     })??,
                 };
-                // Putting a download in place cannot be stopped midway, so it runs to the
-                // end and the outcome reports the file it left.
+                // Copying a download into an existing file cannot be stopped midway, so
+                // it runs to the end and the outcome reports the file it left.
                 local.publish().await
             })
             .await
@@ -363,7 +371,7 @@ impl VolumeState {
                     temp: Some(target), ..
                 }
                 | Destination::Existing { file: target, .. }
-                | Destination::New { temp: target, .. } => {
+                | Destination::New { file: target, .. } => {
                     temp_file = tokio::fs::File::from_std(target.try_clone().map_err(local_error)?);
                     temp_file.set_len(0).await.map_err(local_error)?;
                     temp_file.rewind().await.map_err(local_error)?;
@@ -665,13 +673,10 @@ enum Destination {
         file: std::fs::File,
         temp: Option<std::fs::File>,
     },
-    /// `temp`, renamed into place after its path is checked against the
-    /// allowed roots again.
+    /// Created for this download, and removed unless the download completes.
     New {
-        temp: std::fs::File,
+        file: std::fs::File,
         path: tempfile::TempPath,
-        requested: PathBuf,
-        roots: Vec<PathBuf>,
     },
     /// A pipe or character device, written as the download arrives. It is
     /// opened once, for the first response, and kept open across retries so
@@ -766,25 +771,14 @@ async fn prepare(
                     ))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    // Opened here rather than by `tempfile`, which hides the OS code of
-                    // a failure. A fixed prefix keeps the name within the OS limit.
-                    let (temp, path) = tempfile::Builder::new()
-                        .prefix(".volume-get-")
-                        .make_in(parent, |path| {
-                            let mut file = std::fs::OpenOptions::new();
-                            file.write(true).create_new(true);
-                            // The mode a newly created file gets, rather than owner-only.
-                            #[cfg(unix)]
-                            std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o666);
-                            file.open(path)
-                        })
-                        .map_err(local_error)?
-                        .into_parts();
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .map_err(local_error)?;
                     Destination::New {
-                        temp,
-                        path,
-                        requested,
-                        roots,
+                        file,
+                        path: tempfile::TempPath::try_from_path(path).map_err(local_error)?,
                     }
                 }
                 Err(error) => return Err(local_error(error)),
@@ -840,34 +834,8 @@ impl Local {
                     file.set_len(length).map_err(local_error)
                 }
                 Destination::Existing { temp: None, .. } => Ok(()),
-                Destination::New {
-                    temp,
-                    path,
-                    requested,
-                    roots,
-                } => {
-                    drop(temp);
-                    let destination = allowed_path(&requested, &roots)?;
-                    match path.persist_noclobber(&destination) {
-                        // Some filesystems support neither a rename that keeps an existing
-                        // file nor hard links, so the download is copied instead.
-                        Err(error) if error.error.kind() != std::io::ErrorKind::AlreadyExists => {
-                            let mut source =
-                                std::fs::File::open(&error.path).map_err(local_error)?;
-                            let mut file = std::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&destination)
-                                .map_err(local_error)?;
-                            std::io::copy(&mut source, &mut file)
-                                .map(drop)
-                                .map_err(|e| {
-                                    let _ = std::fs::remove_file(&destination);
-                                    local_error(e)
-                                })
-                        }
-                        result => result.map_err(|e| local_error(e.error)),
-                    }
+                Destination::New { path, .. } => {
+                    path.keep().map(drop).map_err(|e| local_error(e.error))
                 }
                 #[cfg(unix)]
                 Destination::Stream { .. } => Ok(()),
@@ -1231,31 +1199,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_get_into_a_new_file_leaves_only_that_file() {
+    async fn a_failed_get_into_a_new_file_leaves_no_file() {
         let server = MockServer::start().await;
-        let get = ResponseTemplate::new(200).set_body_string("content");
-        mount(&server, "GET", "/", get).await;
+        mount(&server, "GET", "/", ResponseTemplate::new(500)).await;
         let dir = tempfile::tempdir().unwrap();
-        let created = dir.path().join("created");
-        std::fs::write(&created, b"").unwrap();
-        // On Unix, a name near the 255-byte limit still leaves room for the
-        // temporary file's.
-        let new = dir.path().join(if cfg!(unix) {
-            "n".repeat(250)
-        } else {
-            "new".into()
-        });
-        let get = instruction("GET", &server.uri(), &new);
-        run(&storage(0, None), get, dir.path()).await.unwrap();
-        assert_eq!(std::fs::read(&new).unwrap(), b"content");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-        // It has the mode any newly created file gets, not the temporary file's.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode();
-            assert_eq!(mode(&new), mode(&created));
-        }
+        let get = instruction("GET", &server.uri(), &dir.path().join("new"));
+        run(&storage(0, None), get, dir.path()).await.unwrap_err();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -1518,38 +1468,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(unix)]
-    async fn a_new_destination_is_checked_again_when_it_is_created() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("data")
-                    .set_delay(Duration::from_millis(300)),
-            )
-            .mount(&server)
-            .await;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-        let get = instruction("GET", &server.uri(), &root.join("sub/file"));
-        let swap = async {
-            requested(&server).await;
-            std::fs::rename(root.join("sub"), dir.path().join("moved")).unwrap();
-            std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
-        };
-        let storage = storage(0, None);
-        let (result, ()) = tokio::join!(run(&storage, get, &root), swap);
-        assert_eq!(
-            result.unwrap_err().error_code.as_deref(),
-            Some("VOLUME_PATH_NOT_ALLOWED")
-        );
-        assert!(!outside.join("file").exists());
-    }
-
-    #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn put_sources_without_a_usable_size_upload_their_content() {
         let server = MockServer::start().await;
@@ -1752,7 +1670,6 @@ mod tests {
             let get = instruction("GET", &url, &new);
             let error = run(&storage, get, dir.path()).await.unwrap_err();
             std::fs::set_permissions(&locked, PermissionsExt::from_mode(0o755)).unwrap();
-            assert!(!error.message.contains(".volume-get-"), "{}", error.message);
             let details = error.local_error.unwrap();
             assert_eq!(details.raw_os_error, Some(libc::EACCES));
             assert_eq!(details.path, new.to_str().unwrap());
@@ -1793,7 +1710,7 @@ mod tests {
         let get = ResponseTemplate::new(200).set_body_bytes(body.clone());
         mount(&server, "GET", "/", get).await;
         let dir = tempfile::tempdir().unwrap();
-        // An existing empty file changes length only once the download is put in place.
+        // An existing empty file changes length only once the download is copied into it.
         let destination = dir.path().join("destination");
         std::fs::write(&destination, b"").unwrap();
         let state = state(&storage(0, None), dir.path());
