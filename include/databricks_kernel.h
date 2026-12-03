@@ -322,7 +322,8 @@ KernelStatusCode kernel_session_config_set_auth_azure_sp(KernelSessionConfig* co
  * kernel_auth_headers_set_error first to give the reason (no credentials). The
  * kernel copies every string before the callback returns. Values with CR, LF or
  * NUL fail the request; User-Agent, Content-Type, Content-Length, Host,
- * Transfer-Encoding, Connection and x-databricks-org-id are ignored. The
+ * Transfer-Encoding, Connection, Accept-Encoding and x-databricks-org-id are
+ * ignored. The
  * kernel's token-federation exchange does not run for this mode, and
  * set_identity_federation_client_id does not apply to it.
  *

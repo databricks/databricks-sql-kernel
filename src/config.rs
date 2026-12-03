@@ -844,7 +844,7 @@ pub trait TokenProvider: Send + Sync {
     /// custom headers of the same name. Values containing CR, LF or NUL fail the
     /// request. Headers the kernel manages (`User-Agent`, `Content-Type`,
     /// `Content-Length`, `Host`, `Transfer-Encoding`, `Connection`,
-    /// `x-databricks-org-id`) are ignored. An error fails the request without
+    /// `Accept-Encoding`, `x-databricks-org-id`) are ignored. An error fails the request without
     /// a retry.
     async fn headers(&self) -> crate::kernel_error::Result<Vec<(String, String)>> {
         let token = self.token().await?;

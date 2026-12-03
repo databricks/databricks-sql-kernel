@@ -27,13 +27,14 @@ use std::sync::Mutex;
 use tokio::runtime::{Handle as RuntimeHandle, RuntimeFlavor};
 
 /// Headers the kernel sets itself. A provider cannot override them.
-const KERNEL_MANAGED_HEADERS: [&str; 7] = [
+const KERNEL_MANAGED_HEADERS: [&str; 8] = [
     "user-agent",
     "content-type",
     "content-length",
     "host",
     "transfer-encoding",
     "connection",
+    "accept-encoding",
     "x-databricks-org-id",
 ];
 
@@ -431,6 +432,7 @@ mod tests {
                     ("Content-Length", "1"),
                     ("Transfer-Encoding", "chunked"),
                     ("Connection", "close"),
+                    ("Accept-Encoding", "br"),
                     ("X-Databricks-Org-Id", "1"),
                 ]),
                 Some(pairs(&[("Authorization", "Bearer a")])),

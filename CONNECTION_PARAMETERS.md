@@ -158,7 +158,7 @@ returns `Authorization: Bearer <token()>`, and a provider may return extra
 headers or omit `Authorization`. Its headers replace configured custom headers
 of the same name (case-insensitive). Values with CR, LF or NUL fail the request,
 and `User-Agent`, `Content-Type`, `Content-Length`, `Host`, `Transfer-Encoding`,
-`Connection` and `x-databricks-org-id` are ignored. A provider error fails the
+`Connection`, `Accept-Encoding` and `x-databricks-org-id` are ignored. A provider error fails the
 request with `Unauthenticated`, without a retry. The kernel's token-federation
 exchange does not run for this variant. Bindings: pyo3
 `auth_type="external"` + `header_provider` (a callable returning a

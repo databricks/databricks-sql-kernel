@@ -50,8 +50,8 @@ fn foreign_jwt(jti: usize) -> String {
 }
 
 /// Provider that returns a fresh token on every call (`Bearer tok-<n>` or a
-/// foreign JWT), an extra header and a `User-Agent` override attempt, and can
-/// be switched to fail.
+/// foreign JWT), an extra header and `User-Agent` / `Accept-Encoding` override
+/// attempts, and can be switched to fail.
 #[derive(Default)]
 struct CountingProvider {
     calls: AtomicUsize,
@@ -74,6 +74,7 @@ impl TokenProvider for CountingProvider {
         let mut headers = vec![
             ("X-Ddf-Probe".to_string(), format!("p{n}")),
             ("User-Agent".to_string(), "provider-override".to_string()),
+            ("Accept-Encoding".to_string(), "br".to_string()),
         ];
         if !self.no_authorization {
             let token = if self.jwt {
@@ -246,6 +247,7 @@ async fn provider_headers_reach_every_request_and_refresh_per_request() {
             "extra header on every request"
         );
         assert_ne!(header(r, "user-agent"), Some("provider-override"));
+        assert_eq!(header(r, "accept-encoding"), Some("identity"));
     }
     assert!(provider.calls.load(Ordering::SeqCst) >= requests.len());
     let exchanges = server

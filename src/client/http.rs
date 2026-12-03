@@ -1048,7 +1048,7 @@ impl DatabricksHttpClient {
             }
 
             if with_auth {
-                if !self.config.sea_response_compression_enabled && !replaced("accept-encoding") {
+                if !self.config.sea_response_compression_enabled {
                     req_builder = req_builder.header("Accept-Encoding", "identity");
                 }
                 for (name, value) in auth_headers {
