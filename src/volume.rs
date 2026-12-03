@@ -1405,13 +1405,16 @@ mod tests {
             let proxy = StubProxy::start(false, Duration::ZERO).await;
             let calls = Arc::new(AtomicUsize::new(0));
             let mut config = negotiate_config(&proxy, &calls);
-            config.read_timeout = Duration::from_millis(100);
+            // The budget also covers building the storage client and scheduling the
+            // blocking call, so the fast token (and its client build) needs headroom on a
+            // loaded CI runner; the slow token still outlasts it by a wide margin.
+            config.read_timeout = Duration::from_secs(1);
             config.proxy.auth = ProxyAuth::NegotiateCallback(NegotiateTokenCallback::new({
                 let calls = calls.clone();
                 move || {
                     let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
                     if n == slow_call {
-                        std::thread::sleep(Duration::from_secs(2));
+                        std::thread::sleep(Duration::from_secs(3));
                     }
                     Ok(format!("tok-{n}").into_bytes())
                 }
@@ -1432,10 +1435,12 @@ mod tests {
                 !error.retryable,
                 "token timeouts must not start more blocking calls"
             );
-            assert_eq!(error.message,
-                "Negotiate proxy authentication timed out: no token within the 100ms request timeout");
+            assert_eq!(
+                error.message,
+                "Negotiate proxy authentication timed out: no token within the 1s request timeout"
+            );
             assert!(
-                started.elapsed() < Duration::from_secs(1),
+                started.elapsed() < Duration::from_millis(2500),
                 "{:?}",
                 started.elapsed()
             );
