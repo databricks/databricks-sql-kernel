@@ -73,7 +73,13 @@ arrow-ipc = "59"
 # (which `native-tls` pulls in on Linux) collides with Node's symbols at
 # module load time and segfaults the process before any Rust code runs.
 # `rustls` is pure Rust + ring and avoids the conflict entirely.
-reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "stream"] }
+#
+# `socks` adds SOCKS4/4a/5/5h proxies. From 0.12.28 it is implemented by
+# hyper-util (already a dependency) and pulls in no extra crate.
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "gzip", "stream", "socks"] }
+# Enforce the SOCKS4/4a fix for consumers with their own lockfiles: hyper-util
+# 0.1.20 writes a malformed SOCKS4 CONNECT request.
+hyper-util = { version = "0.1.21", default-features = false }
 native-tls = { version = "0.2", optional = true }
 rustls = { version = "0.23.41", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 # Enforce TLS dependency minimums for consumers with their own lockfiles.

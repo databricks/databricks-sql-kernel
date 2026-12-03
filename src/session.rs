@@ -3109,6 +3109,70 @@ mod is_open_tests {
     }
 
     #[tokio::test]
+    async fn sync_statement_execute_records_internal_status_polls() {
+        let server = MockServer::start().await;
+        mount_session_create_delete(&server, "sess-telemetry-sync-poll").await;
+        mount_close_any_statement(&server).await;
+        mount_execute(&server, running_body("stmt-telemetry-sync-poll")).await;
+        // The first poll still sees RUNNING; the second sees the result. Each
+        // poll takes at least 20ms so the recorded latency is observable.
+        let poll_delay = std::time::Duration::from_millis(20);
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/sql/statements/stmt-telemetry-sync-poll"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(running_body("stmt-telemetry-sync-poll"))
+                    .set_delay(poll_delay),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/sql/statements/stmt-telemetry-sync-poll"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(succeeded_inline_body(
+                        "stmt-telemetry-sync-poll",
+                        &int64_batch("n", vec![1]),
+                    ))
+                    .set_delay(poll_delay),
+            )
+            .mount(&server)
+            .await;
+        let exporter = CapturingTelemetryExporter::default();
+        let telemetry = TelemetryConfig {
+            enabled: Some(true),
+            ..Default::default()
+        }
+        .with_exporter(std::sync::Arc::new(exporter.clone()));
+        let session = telemetry_test_session(&server, "sess-telemetry-sync-poll", telemetry).await;
+
+        let mut stmt = session.statement();
+        stmt.spec().sql("SELECT 1 AS n");
+        let mut exec = stmt.execute().await.expect("execute succeeds");
+        assert!(exec.next_batch().await.expect("first batch").is_some());
+        assert!(exec.next_batch().await.expect("stream exhausted").is_none());
+        session.close().await.expect("close succeeds");
+
+        let statement_log = exported_logs(&exporter)
+            .into_iter()
+            .find(|log| operation_type(log) == Some("EXECUTE_STATEMENT"))
+            .expect("statement event exported");
+        let detail = &statement_log["entry"]["sql_driver_log"]["sql_operation"]["operation_detail"];
+        assert_eq!(
+            detail["n_operation_status_calls"].as_i64(),
+            Some(2),
+            "both polls issued inside execute() count; the POST does not"
+        );
+        assert!(
+            detail["operation_status_latency_millis"]
+                .as_i64()
+                .is_some_and(|millis| millis >= 40),
+            "latency should cover both delayed polls: {detail}"
+        );
+    }
+
+    #[tokio::test]
     async fn async_statement_status_and_await_records_poll_count() {
         let server = MockServer::start().await;
         mount_session_create_delete(&server, "sess-telemetry-async").await;

@@ -20,10 +20,14 @@ changes go in their respective binding's NEXT_CHANGELOG.
   `kernel_session_config_set_port` connect to `host:port`, so bindings no longer
   build it into the host. A non-default port is rejected with `InvalidArgument`
   if the host has credentials, a path, query or fragment.
+- `ProxyConfig.url`, the Rust ADBC driver's `adbc.databricks.proxy.url`,
+  `HTTPS_PROXY` and `ALL_PROXY` accept SOCKS4 and SOCKS5 proxy URLs.
 - Kerberos (`Proxy-Authorization: Negotiate`) authentication to HTTP proxies via `ProxyConfig::auth` / `ProxyAuth::Negotiate` and the C ABI setter `kernel_session_config_set_proxy_negotiate`. Requires the non-default cargo feature `proxy-negotiate`, which links the system GSSAPI library (SSPI on Windows).
 
 ### Changed
 
+- Proxy credentials are redacted from proxy URLs in errors, logs and `Debug`
+  output.
 - `client::ProxyConfig`, the advanced HTTP-client proxy settings, has a new `auth` field. Code that builds it with a struct literal must add `..Default::default()`.
 
 ### Updated

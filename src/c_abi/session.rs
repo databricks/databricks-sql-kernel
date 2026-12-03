@@ -1265,9 +1265,10 @@ unsafe fn optional_str(ptr: *const c_char, what: &str) -> Result<Option<String>,
         .map_err(|_| Error::invalid_argument().message(format!("{what} is not valid UTF-8")))
 }
 
-/// Configure an HTTP/HTTPS proxy. `url` is required (e.g.
-/// `http://proxy:8080`); `username` / `password` / `bypass_hosts` are
-/// optional (pass NULL to omit). Maps to the kernel's `ProxyConfig`.
+/// Configure an HTTP/HTTPS or SOCKS proxy. `url` is required (e.g.
+/// `http://proxy:8080` or `socks5h://proxy:1080`); `username` /
+/// `password` / `bypass_hosts` are optional (pass NULL to omit). Maps to
+/// the kernel's `ProxyConfig`.
 ///
 /// # Safety
 /// `config` must be a live config handle; `url` must be a NUL-terminated

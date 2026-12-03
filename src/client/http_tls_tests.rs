@@ -47,7 +47,7 @@ fn test_client(config: HttpClientConfig, overall_timeout: Duration) -> Databrick
     .unwrap()
 }
 
-async fn download_cloudfetch_chunk(
+pub(super) async fn download_cloudfetch_chunk(
     client: DatabricksHttpClient,
     url: String,
 ) -> Result<Option<arrow_array::RecordBatch>> {

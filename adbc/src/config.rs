@@ -640,9 +640,13 @@ impl DatabaseConfig {
             ));
         }
         if let Some(url) = &self.proxy.url {
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            const SCHEMES: [&str; 6] = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+            if !url
+                .split_once("://")
+                .is_some_and(|(scheme, _)| SCHEMES.contains(&scheme))
+            {
                 return Err(adbc_error(
-                    "proxy URL must use http or https",
+                    "proxy URL must use http, https, socks4, socks4a, socks5 or socks5h",
                     Status::InvalidArguments,
                 ));
             }
@@ -1368,6 +1372,35 @@ mod tests {
             "https://proxy.example.com:8443/path@segment",
         );
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn proxy_url_accepts_http_and_socks_schemes() {
+        for (url, accepted) in [
+            ("http://proxy.example.com:8080", true),
+            ("https://proxy.example.com:8443", true),
+            ("socks4://proxy.example.com:1080", true),
+            ("socks4a://proxy.example.com:1080", true),
+            ("socks5://proxy.example.com:1080", true),
+            ("socks5h://proxy.example.com:1080", true),
+            ("socks://proxy.example.com:1080", false),
+            ("SOCKS5://proxy.example.com:1080", false),
+            ("ftp://proxy.example.com:21", false),
+            ("proxy.example.com:1080", false),
+            // SOCKS credentials still go through the username/password options.
+            ("socks5h://user:secret@proxy.example.com:1080", false),
+        ] {
+            let mut config = DatabaseConfig::default();
+            set(&mut config, "adbc.databricks.proxy.url", url);
+            match config.validate() {
+                Ok(_) => assert!(accepted, "{url} must be rejected"),
+                Err(error) => {
+                    assert!(!accepted, "{url} must be accepted: {}", error.message);
+                    assert_eq!(error.status, Status::InvalidArguments, "{url}");
+                    assert!(!error.message.contains("secret"), "{url}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ by the struct it lives on. `ConnectionConfig` and `AuthConfig` are
 | [`AuthConfig`](#authconfig--authentication-required) | PAT / OAuth M2M / OAuth U2M *(required)* |
 | [`DefaultOpts`](#defaultopts--session-defaults-optional) | default catalog / schema, transactions |
 | [`HttpConfig`](#httpconfig--http-client-optional) | timeouts, connection pool, retries, headers |
-| [`ProxyConfig`](#proxyconfig--httphttps-proxy-optional) | HTTP/HTTPS proxy |
+| [`ProxyConfig`](#proxyconfig--httphttps-proxy-optional) | HTTP/HTTPS/SOCKS proxy |
 | [`TlsConfig`](#tlsconfig--tls--ssl-optional) | cert validation, custom CA, mTLS |
 | [`ResultConfig`](#resultconfig--result-handling-optional) | CloudFetch tuning, type rendering |
 | [`geospatial_result_representation`](#geospatial_result_representation--geospatial-result-encoding-optional) | GEOMETRY / GEOGRAPHY result encoding |
@@ -178,13 +178,30 @@ until implemented) and `External` (a caller-supplied `TokenProvider`).
 ## `ProxyConfig` — HTTP/HTTPS proxy (optional)
 
 When `url` is `None`, the kernel does not configure a proxy and
-`reqwest`'s standard `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` env-var
-behaviour applies. Setting `url` **overrides** those env vars.
+`reqwest`'s standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`
+env-var behaviour applies. Those variables are used only with the `http`,
+`https`, `socks4`, `socks4a`, `socks5` and `socks5h` schemes. A value with
+any other scheme, such as bare `socks://`, is ignored, so the kernel falls
+back to `ALL_PROXY` or connects directly. Setting `url` **overrides** those
+env vars, and an unsupported scheme in `url` fails with `InvalidArgument`.
+
+SOCKS: `socks5://` and `socks4://` resolve the target host locally;
+`socks5h://` and `socks4a://` let the proxy resolve it. SOCKS5 credentials
+use RFC 1929 username/password authentication. When credentials are set,
+that is the only method offered, so a proxy that allows only
+unauthenticated access rejects the connection. SOCKS4 has no password, and
+the kernel does not yet send a SOCKS4 user ID, so a SOCKS4 proxy that checks
+the user ID refuses the connection. An unreachable proxy fails the request
+after the retry policy's attempts; a rejected SOCKS5 authentication fails it
+at once, without resending the credentials. The kernel never falls back to a
+direct connection. TLS is still negotiated with, and verified against, the target
+host through the tunnel. Proxy URLs are logged and reported in errors with
+userinfo replaced by `***`.
 
 | Field | Description | Default |
 |-------|-------------|---------|
-| `url` | Proxy endpoint, e.g. `http://proxy.corp.example.com:8080`. Must be `http://` or `https://`. | `None` (env-var behaviour) |
-| `username` | Proxy basic-auth username. Overrides credentials embedded in `url`. | `None` |
+| `url` | Proxy endpoint, e.g. `http://proxy.corp.example.com:8080` or `socks5h://proxy.corp.example.com:1080`. Scheme must be `http`, `https`, `socks4`, `socks4a`, `socks5` or `socks5h`. | `None` (env-var behaviour) |
+| `username` | Proxy basic-auth (SOCKS5: RFC 1929) username. Overrides credentials embedded in `url`. | `None` |
 | `password` | Proxy basic-auth password. Ignored unless `username` is set. Redacted in `Debug`. | `None` |
 | `bypass_hosts` | Comma-separated hosts/domains to bypass the proxy, e.g. `localhost,*.internal.corp,.example.com`. | `None` |
 | `auth` | `ProxyAuth::Default` (Basic from `username` or the URL, or none), `ProxyAuth::Negotiate { service, host, realm }` (Kerberos with the ambient credential cache / Windows logon; target `service/host[@realm]`, defaults `HTTP`, the proxy host, the default realm) or `ProxyAuth::NegotiateCallback` (tokens from a caller callback). Negotiate sends `Proxy-Authorization: Negotiate` on the proxy `CONNECT` only, creates a token at session open and once more on a proxy 407, and never falls back to Basic, a direct connection or an env proxy. It requires an `http(s)://` `url` and no Basic credentials (`InvalidArgument`); a failed token fails session open before any network I/O (`Unauthenticated`). `Negotiate` needs the non-default cargo feature `proxy-negotiate`, which links the system GSSAPI (`libgssapi_krb5`; building needs its headers and libclang) or uses SSPI on Windows; without it, it is rejected as unsupported. C ABI: `kernel_session_config_set_proxy_negotiate`. Python: `proxy_negotiate_token` (a callable returning `bytes`). | `Default` |

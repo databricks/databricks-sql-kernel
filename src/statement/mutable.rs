@@ -154,6 +154,7 @@ fn build_execute_params(
             ..ExecuteParams::default()
         },
         parameter_sets: Vec::new(),
+        status_poll_telemetry: None,
     };
     if spec.parameter_sets.is_empty() {
         exec_params.scalar.parameters = build_parameters(
@@ -425,6 +426,7 @@ impl Statement {
             // slot was already cleared at method entry, so set the observer
             // now.
             exec_params.scalar.inflight_id_observer = Some(Arc::clone(&self.inflight_id));
+            exec_params.status_poll_telemetry = Some(telemetry_for_body.clone());
 
             // SeaRestTransport::execute_statement polls to completion
             // (10s server-side wait_timeout, then GetStatementStatus
