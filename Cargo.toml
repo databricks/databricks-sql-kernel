@@ -106,7 +106,7 @@ lz4_flex = "0.14"
 rand = "0.10"
 
 # Temporary files for Volume GET downloads
-tempfile = "3"
+tempfile = "3.27"
 
 # Concurrent data structures
 dashmap = "6"
