@@ -44,14 +44,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow_array::{Int64Array, RecordBatch};
+use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
-use databricks_sql_kernel::c_abi::error::{kernel_get_last_error, KernelError};
+use databricks_sql_kernel::c_abi::error::{
+    kernel_get_last_error, kernel_get_last_error_code, kernel_get_last_error_local_os_error,
+    kernel_get_last_error_local_path, KernelError,
+};
 use databricks_sql_kernel::c_abi::result::{
-    kernel_result_stream_close, kernel_result_stream_t, kernel_result_stream_try_next_batch,
+    kernel_result_stream_close, kernel_result_stream_is_volume_operation, kernel_result_stream_t,
+    kernel_result_stream_try_next_batch,
 };
 use databricks_sql_kernel::c_abi::session::{
     kernel_session_close, kernel_session_config_new, kernel_session_config_set_auth_pat,
@@ -63,15 +67,18 @@ use databricks_sql_kernel::c_abi::statement::{
     kernel_executed_async_statement_canceller_free, kernel_executed_async_statement_canceller_new,
     kernel_executed_async_statement_canceller_t, kernel_executed_async_statement_close,
     kernel_executed_async_statement_get_result_stream,
+    kernel_executed_async_statement_is_volume_operation,
     kernel_executed_async_statement_num_modified_rows, kernel_executed_async_statement_query_id,
     kernel_executed_async_statement_status, kernel_executed_async_statement_t,
     kernel_executed_statement_close, kernel_executed_statement_get_result_stream,
-    kernel_executed_statement_query_id, kernel_executed_statement_t,
-    kernel_statement_bind_parameter, kernel_statement_canceller_cancel,
-    kernel_statement_canceller_free, kernel_statement_canceller_new, kernel_statement_canceller_t,
-    kernel_statement_close, kernel_statement_execute, kernel_statement_execute_with_timeout_ms,
-    kernel_statement_set_sql, kernel_statement_submit, kernel_statement_submit_with_timeout_ms,
-    kernel_statement_t, KernelStatementStatusKind, MAX_CLIENT_QUERY_TIMEOUT_MS,
+    kernel_executed_statement_is_volume_operation, kernel_executed_statement_query_id,
+    kernel_executed_statement_t, kernel_statement_bind_parameter,
+    kernel_statement_canceller_cancel, kernel_statement_canceller_free,
+    kernel_statement_canceller_new, kernel_statement_canceller_t, kernel_statement_close,
+    kernel_statement_execute, kernel_statement_execute_with_timeout_ms, kernel_statement_set_sql,
+    kernel_statement_set_volume_options, kernel_statement_submit,
+    kernel_statement_submit_with_timeout_ms, kernel_statement_t, KernelStatementStatusKind,
+    MAX_CLIENT_QUERY_TIMEOUT_MS,
 };
 use databricks_sql_kernel::c_abi::KernelStatusCode;
 use serde_json::json;
@@ -166,6 +173,202 @@ fn async_c_abi_submit_poll_and_materialise() {
         );
         assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
         assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+    }
+}
+
+#[test]
+fn async_c_abi_reports_the_volume_marker_from_the_successful_status_poll() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        mount_create_session(&server).await;
+        mount_close_any(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(running_body("stmt-volume")))
+            .mount(&server)
+            .await;
+        let mut marked: serde_json::Value =
+            serde_json::from_str(&succeeded_empty_body("stmt-volume")).unwrap();
+        marked["manifest"]["is_volume_operation"] = json!(true);
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/sql/statements/stmt-volume"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(marked.to_string()))
+            .mount(&server)
+            .await;
+        server
+    });
+
+    unsafe {
+        let session = open_session_c_abi(&server.uri());
+        let mut stmt = std::ptr::null_mut();
+        assert_eq!(
+            kernel_session_new_statement(session, &mut stmt),
+            KernelStatusCode::Success
+        );
+        let sql = CString::new("GET '/Volumes/c/s/v/f' TO '/tmp/f'").unwrap();
+        assert_eq!(
+            kernel_statement_set_sql(stmt, sql.as_ptr()),
+            KernelStatusCode::Success
+        );
+        let mut exec: *mut kernel_executed_async_statement_t = std::ptr::null_mut();
+        assert_eq!(
+            kernel_statement_submit(stmt, &mut exec),
+            KernelStatusCode::Success
+        );
+        let mut volume = true;
+        assert_eq!(
+            kernel_executed_async_statement_is_volume_operation(exec, &mut volume),
+            KernelStatusCode::Success
+        );
+        assert!(!volume, "the RUNNING submit response carries no result");
+
+        let mut status = KernelStatementStatusKind::Pending;
+        assert_eq!(
+            kernel_executed_async_statement_status(exec, &mut status),
+            KernelStatusCode::Success
+        );
+        assert_eq!(status, KernelStatementStatusKind::Succeeded);
+        assert_eq!(
+            kernel_executed_async_statement_is_volume_operation(exec, &mut volume),
+            KernelStatusCode::Success
+        );
+        assert!(volume);
+
+        let mut stream: *mut kernel_result_stream_t = std::ptr::null_mut();
+        assert_eq!(
+            kernel_executed_async_statement_get_result_stream(exec, &mut stream),
+            KernelStatusCode::Success
+        );
+        assert_eq!(
+            kernel_executed_async_statement_is_volume_operation(exec, &mut volume),
+            KernelStatusCode::Success
+        );
+        assert!(!volume, "reading the result consumes the status response");
+        assert_eq!(
+            kernel_result_stream_is_volume_operation(stream, &mut volume),
+            KernelStatusCode::Success
+        );
+        assert!(volume, "a stream the async read owns");
+        assert_eq!(
+            kernel_result_stream_close(stream),
+            KernelStatusCode::Success
+        );
+        let mut next: *mut kernel_executed_async_statement_t = std::ptr::null_mut();
+        assert_eq!(
+            kernel_statement_submit(stmt, &mut next),
+            KernelStatusCode::Success
+        );
+        volume = true;
+        assert_eq!(
+            kernel_executed_async_statement_is_volume_operation(exec, &mut volume),
+            KernelStatusCode::InvalidStatementHandle,
+            "a re-execute invalidates the earlier handle"
+        );
+        assert!(!volume, "an error still writes false");
+        assert_eq!(
+            kernel_executed_async_statement_close(next),
+            KernelStatusCode::Success
+        );
+        assert_eq!(
+            kernel_executed_async_statement_close(exec),
+            KernelStatusCode::Success
+        );
+        assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
+        assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+    }
+}
+
+#[test]
+fn volume_options_run_the_transfer_and_local_errors_reach_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let download = dir.path().join("download");
+    let missing = dir.path().join("missing");
+    let allowed = CString::new(serde_json::to_string(&[dir.path()]).unwrap()).unwrap();
+    for (operation, local) in [("GET", &download), ("PUT", &missing)] {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            mount_create_session(&server).await;
+            mount_close_any(&server).await;
+            let body =
+                volume_instruction_body(operation, &format!("{}/object", server.uri()), local);
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/object"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("data"))
+                .mount(&server)
+                .await;
+            server
+        });
+
+        unsafe {
+            let session = open_session_c_abi(&server.uri());
+            let mut stmt = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_new_statement(session, &mut stmt),
+                KernelStatusCode::Success
+            );
+            let sql = CString::new(format!("{operation} '/Volumes/c/s/v/f'")).unwrap();
+            assert_eq!(
+                kernel_statement_set_sql(stmt, sql.as_ptr()),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_statement_set_volume_options(stmt, allowed.as_ptr(), false),
+                KernelStatusCode::Success
+            );
+            let mut exec: *mut kernel_executed_statement_t = std::ptr::null_mut();
+            let rc = kernel_statement_execute(stmt, &mut exec);
+            if operation == "GET" {
+                assert_eq!(rc, KernelStatusCode::Success);
+                assert_eq!(std::fs::read(&download).unwrap(), b"data");
+                let mut marked = false;
+                assert_eq!(
+                    kernel_executed_statement_is_volume_operation(exec, &mut marked),
+                    KernelStatusCode::Success
+                );
+                assert!(marked);
+                let mut stream: *mut kernel_result_stream_t = std::ptr::null_mut();
+                assert_eq!(
+                    kernel_executed_statement_get_result_stream(exec, &mut stream),
+                    KernelStatusCode::Success
+                );
+                marked = false;
+                assert_eq!(
+                    kernel_result_stream_is_volume_operation(stream, &mut marked),
+                    KernelStatusCode::Success
+                );
+                assert!(marked, "a stream borrowed from the executed handle");
+                assert_eq!(
+                    kernel_result_stream_close(stream),
+                    KernelStatusCode::Success
+                );
+                assert_eq!(
+                    kernel_executed_statement_close(exec),
+                    KernelStatusCode::Success
+                );
+            } else {
+                assert_eq!(rc, KernelStatusCode::NotFound);
+                assert_eq!(
+                    std::ffi::CStr::from_ptr(kernel_get_last_error_code()).to_str(),
+                    Ok("VOLUME_LOCAL_FILE_ERROR")
+                );
+                assert_eq!(
+                    std::io::Error::from_raw_os_error(kernel_get_last_error_local_os_error())
+                        .kind(),
+                    std::io::ErrorKind::NotFound
+                );
+                let reported = std::ffi::CStr::from_ptr(kernel_get_last_error_local_path());
+                assert!(reported.to_str().unwrap().ends_with("missing"));
+            }
+            assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
+            assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+        }
     }
 }
 
@@ -797,6 +1000,52 @@ fn arrow_ipc_bytes(batch: &RecordBatch) -> Vec<u8> {
         writer.finish().unwrap();
     }
     buf
+}
+
+/// A SUCCEEDED body the server marks as a Volume operation, with one
+/// `operation` instruction row for `local`.
+fn volume_instruction_body(operation: &str, url: &str, local: &std::path::Path) -> String {
+    let names = ["operation", "presignedUrl", "headers", "localFile"];
+    let values = [operation, url, "{}", local.to_str().unwrap()];
+    let schema = Arc::new(Schema::new(
+        names
+            .iter()
+            .map(|name| Field::new(*name, DataType::Utf8, true))
+            .collect::<Vec<_>>(),
+    ));
+    let columns = values
+        .iter()
+        .map(|value| Arc::new(StringArray::from(vec![*value])) as _)
+        .collect();
+    let ipc = arrow_ipc_bytes(&RecordBatch::try_new(schema, columns).unwrap());
+    let columns: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(position, name)| {
+            json!({"name": name, "type_name": "STRING", "type_text": "STRING", "position": position})
+        })
+        .collect();
+    json!({
+        "statement_id": "stmt-volume",
+        "status": { "state": "SUCCEEDED" },
+        "manifest": {
+            "is_volume_operation": true,
+            "format": "ARROW_STREAM",
+            "schema": { "column_count": 4, "columns": columns },
+            "total_chunk_count": 1,
+            "total_row_count": 1,
+            "total_byte_count": ipc.len() as i64,
+            "truncated": false,
+        },
+        "result": {
+            "chunk_index": 0,
+            "row_offset": 0,
+            "row_count": 1,
+            "byte_count": ipc.len() as i64,
+            "attachment": STANDARD.encode(&ipc),
+        },
+    })
+    .to_string()
 }
 
 /// A terminal SUCCEEDED body whose result set is a single-row SEA DML count

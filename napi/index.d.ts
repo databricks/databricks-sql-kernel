@@ -95,6 +95,24 @@ export interface ExecuteOptions {
    * typed parameters or combine named and positional markers.
    */
   rawParams?: Array<RawParameterInput>
+  /**
+   * Volume transfer settings. With them, executing a Volume PUT, GET or
+   * REMOVE also runs its file transfer, and a failed transfer fails the
+   * execution. Omitted ⇒ a Volume statement returns its instruction row
+   * and moves no file. Maps to `StatementSpec.volume`. No upload bytes
+   * can be passed, so `PUT '__input_stream__'` fails.
+   */
+  volume?: VolumeExecuteOptions
+}
+/** Volume transfer settings for one execution. */
+export interface VolumeExecuteOptions {
+  /**
+   * Local directories a PUT may read from and a GET may write to. The
+   * local path, with symlinks resolved, must be inside one of them.
+   */
+  allowedPaths: Array<string>
+  /** Report success when REMOVE targets an object that does not exist. */
+  removeNotFoundIsSuccess?: boolean
 }
 /**
  * A named bound parameter — a [`TypedValueInput`] plus its `:name`. Kept a
@@ -625,7 +643,8 @@ export interface ConnectionOptions {
    * long a single HTTP round-trip may block waiting on the server
    * before the request errors out. Maps onto the kernel
    * [`HttpConfig::request_timeout`] (the internal reqwest
-   * `Client::timeout`).
+   * `Client::timeout`), which is also the idle limit for Volume file
+   * transfers. `0` keeps the kernel default.
    *
    * Omitted ⇒ kernel default (120 000 ms / 120 s). Napi-rs
    * serialises `u32` as JS `number`; the largest representable value
@@ -880,7 +899,9 @@ export declare class AsyncStatement {
    *
    * Also invalidates the handles `awaitResult()` returned: their
    * `fetchNextBatch()` then rejects with `InvalidStatementHandle`,
-   * unless a fetch was in progress when `close()` ran.
+   * unless a fetch was in progress when `close()` ran. If another call on
+   * the statement is still running, such as an `awaitResult()` and its
+   * Volume transfer, the statement is cancelled first.
    */
   close(): Promise<void>
 }
@@ -902,6 +923,8 @@ export declare class AsyncStatement {
  * post-close contract.
  */
 export declare class AsyncResultHandle {
+  /** True when the server marked this result as a Volume PUT, GET or REMOVE. */
+  get isVolumeOperation(): boolean
   /**
    * Server-issued statement id. Cached at construction; readable
    * for log correlation. Matches the parent `AsyncStatement`'s
@@ -1274,6 +1297,8 @@ export declare class Statement {
    * entry points use is not required for this method.
    */
   schema(): ArrowSchema
+  /** True when the server marked this result as a Volume PUT, GET or REMOVE. */
+  get isVolumeOperation(): boolean
   /**
    * Server-side cancel.
    *
