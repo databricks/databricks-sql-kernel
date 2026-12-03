@@ -57,6 +57,25 @@ def test_volume_options_and_input_bytes_reach_the_transfer():
         assert api.uploaded == b"\x00\xffdata"
 
 
+def test_external_provider_and_volume_upload():
+    with sql_api(
+        k.Session,
+        statement_response=instruction("PUT", "__input_stream__"),
+        auth_type="external",
+        header_provider=lambda: {"Authorization": "Bearer external"},
+    ) as api:
+        statement = api.session.statement()
+        statement.set_sql("PUT '__input_stream__' INTO '/Volumes/main/default/files/file'")
+        statement.set_volume_options([], input_bytes=b"external-data")
+        assert statement.execute().is_volume_operation
+        assert api.uploaded == b"external-data"
+        for (method, path), headers in zip(api.requests, api.headers):
+            if path.startswith("/api/2.0/sql/"):
+                assert headers.get("authorization") == "Bearer external"
+            elif method == "PUT" and path == "/storage/volume":
+                assert "authorization" not in headers
+
+
 def test_local_file_errors_carry_the_os_error_and_path(tmp_path):
     missing = tmp_path / "missing"
     with sql_api(k.Session, statement_response=instruction("PUT", str(missing))) as api:

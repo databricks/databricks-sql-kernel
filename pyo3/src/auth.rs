@@ -14,7 +14,7 @@
 
 //! Translate Python auth kwargs into a kernel `AuthConfig`.
 //!
-//! Supports five `auth_type` values:
+//! Supports six `auth_type` values:
 //!
 //! - `"pat"` — personal access token (`access_token`).
 //! - `"oauth-m2m"` — OAuth 2.0 client-credentials (service principal):
@@ -31,21 +31,27 @@
 //!   `azure_tenant_id` (auto-discovered from the workspace when omitted)
 //!   / `azure_workspace_resource_id` (opts into the Azure management
 //!   token by setting the management-token resource-id header).
+//! - `"external"` — a Python `header_provider` callable, called once per
+//!   authenticated request (see [`build_external_auth_config`]).
 //!
 //! OAuth is **kernel-owned**: the kernel acquires and refreshes tokens
 //! itself (OIDC discovery against the workspace host, transparent
 //! refresh for long-running sessions). The Python wrapper only forwards
 //! the credentials / flow parameters.
 //!
-//! `AuthConfig::OAuthFederation` and `External` remain unwired — the
+//! `AuthConfig::OAuthFederation` remains unwired — the
 //! wrapper rejects unknown `auth_type` values here so the mistake
 //! surfaces at construction time, not deep inside an HTTP retry loop.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use databricks_sql_kernel::{AuthConfig, TokenCacheConfig};
+use databricks_sql_kernel::config::HeaderProviderFn;
+use databricks_sql_kernel::{AuthConfig, Error as KError, TokenCacheConfig};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use pyo3::{PyTraverseError, PyVisit};
 
 /// OAuth parameters forwarded from the Python `Session` constructor.
 ///
@@ -362,9 +368,137 @@ fn build_auth_config_inner(
         }
         other => Err(format!(
             "unsupported auth_type {other:?}; expected one of 'pat', 'oauth-m2m', \
-             'oauth-m2m-jwt', 'oauth-u2m', 'azure-sp-m2m'"
+             'oauth-m2m-jwt', 'oauth-u2m', 'azure-sp-m2m', 'external'"
         )),
     }
+}
+
+/// Build `AuthConfig::External` for `auth_type="external"` from a Python
+/// callable. The kernel calls it once per authenticated request, with the
+/// GIL acquired only for the call; it returns the request headers as a
+/// `dict[str, str]` (or a list of `(name, value)` pairs). An exception it
+/// raises fails that request with `KernelError(code="Unauthenticated")`
+/// whose message includes the exception's text. No caching or federation is
+/// added: the Python connector passes its own provider chain.
+///
+/// The callable is owned by a [`HeaderProviderOwner`]; the returned link is
+/// the `Session`'s reference to it, which each child handle clones.
+pub(crate) fn build_external_auth_config(
+    header_provider: Option<Py<PyAny>>,
+) -> PyResult<(AuthConfig, ProviderLink)> {
+    let callable = header_provider
+        .ok_or_else(|| PyValueError::new_err("auth_type='external' requires header_provider"))?;
+    if !Python::attach(|py| callable.bind(py).is_callable()) {
+        return Err(PyValueError::new_err("header_provider must be callable"));
+    }
+    let slot: HeaderProviderSlot = Arc::new(Mutex::new(Some(callable)));
+    let owner = Python::attach(|py| {
+        let slot = Arc::clone(&slot);
+        Py::new(py, HeaderProviderOwner { slot })
+    })?;
+    let auth = AuthConfig::External(Box::new(HeaderProviderFn(move || {
+        let slot = Arc::clone(&slot);
+        // The GIL wait and the Python call are synchronous: run them on the
+        // blocking pool so they never hold a runtime worker that other
+        // in-flight requests need.
+        async move {
+            let call = move || Python::attach(|py| call_header_provider(py, &slot));
+            match tokio::task::spawn_blocking(call).await {
+                Ok(headers) => headers,
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(e) => {
+                    Err(KError::io().message(format!("header_provider call did not finish: {e}")))
+                }
+            }
+        }
+    })));
+    Ok((auth, ProviderLink(Some(owner))))
+}
+
+/// The `header_provider` callable; `None` once the cycle collector cleared it.
+type HeaderProviderSlot = Arc<Mutex<Option<Py<PyAny>>>>;
+
+/// The one Python object that reports the `header_provider` callable to the
+/// cycle collector. The kernel callback reads the same slot from Rust, which
+/// Python cannot see, so the callable's reference is attributed here.
+///
+/// Every handle sharing the kernel session (`Session`, `Statement`,
+/// `ResultStream`, ...) holds a [`ProviderLink`] to this owner. A reachable
+/// handle therefore keeps the callable alive, and a cycle from the provider
+/// back to any set of handles is collectable once none is reachable.
+#[pyclass(name = "_HeaderProviderOwner")]
+pub(crate) struct HeaderProviderOwner {
+    slot: HeaderProviderSlot,
+}
+
+#[pymethods]
+impl HeaderProviderOwner {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        // A call in flight holds the lock: skipping it only keeps the
+        // callable alive for this pass.
+        if let Ok(callable) = self.slot.try_lock() {
+            visit.call(&*callable)?;
+        }
+        Ok(())
+    }
+
+    /// Runs only when every handle is unreachable; later provider calls (a
+    /// best-effort close) fail with `Unauthenticated`.
+    fn __clear__(&mut self) {
+        let callable = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(callable);
+    }
+}
+
+/// A handle's GC-visible reference to its session's [`HeaderProviderOwner`];
+/// empty unless `auth_type="external"`.
+#[derive(Default)]
+pub(crate) struct ProviderLink(Option<Py<HeaderProviderOwner>>);
+
+impl ProviderLink {
+    /// The link for a child handle created from this one.
+    pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
+        Self(self.0.as_ref().map(|owner| owner.clone_ref(py)))
+    }
+
+    /// For the holder's `__traverse__`.
+    pub(crate) fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.0)
+    }
+
+    /// For the holder's `__clear__`.
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// Call the Python header provider and convert its result.
+fn call_header_provider(
+    py: Python<'_>,
+    slot: &Mutex<Option<Py<PyAny>>>,
+) -> databricks_sql_kernel::Result<Vec<(String, String)>> {
+    // Clone it out so the call runs without the lock held.
+    let callable = slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|callable| callable.clone_ref(py))
+        .ok_or_else(|| {
+            KError::unauthenticated().message("header_provider was released with its Session")
+        })?;
+    let to_kernel = |e: PyErr| KError::unauthenticated().message(e.to_string());
+    let result = callable.bind(py).call0().map_err(to_kernel)?;
+    if let Ok(dict) = result.cast::<PyDict>() {
+        dict.iter()
+            .map(|(name, value)| Ok((name.extract()?, value.extract()?)))
+            .collect::<PyResult<Vec<(String, String)>>>()
+    } else {
+        result.extract::<Vec<(String, String)>>()
+    }
+    .map_err(|_| {
+        KError::unauthenticated()
+            .message("header_provider must return a dict of str to str or a list of (str, str)")
+    })
 }
 
 /// Unwrap an `Option<String>` that must be present and non-empty,
@@ -838,5 +972,66 @@ mod tests {
     fn unknown_auth_type_rejected() {
         let err = build_auth_config_inner("kerberos", None, OAuthParams::default()).unwrap_err();
         assert!(err.contains("unsupported auth_type"));
+    }
+
+    /// A slow Python provider (GIL wait plus call) runs on the blocking pool,
+    /// so it never holds the runtime's only worker: another task keeps making
+    /// progress meanwhile. Bounded by the provider's own 10 s wait.
+    #[test]
+    fn slow_header_provider_does_not_hold_a_runtime_worker() {
+        Python::initialize();
+        let (callable, entered, release) = Python::attach(|py| -> PyResult<_> {
+            let globals = PyDict::new(py);
+            py.run(
+                c"import threading
+entered = threading.Event()
+release = threading.Event()
+def provider():
+    entered.set()
+    release.wait(10)
+    return {'Authorization': 'Bearer slow'}
+",
+                Some(&globals),
+                None,
+            )?;
+            let get = |name: &str| -> PyResult<Py<PyAny>> {
+                Ok(globals.get_item(name)?.expect("defined above").unbind())
+            };
+            Ok((get("provider")?, get("entered")?, get("release")?))
+        })
+        .unwrap();
+        let (auth, link) = build_external_auth_config(Some(callable)).unwrap();
+        let provider = match auth {
+            AuthConfig::External(provider) => provider,
+            other => panic!("expected External, got {other:?}"),
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let slow_call = rt.spawn(async move { provider.headers().await });
+        // `Event.wait` releases the GIL, so the provider can take it.
+        let started = Python::attach(|py| {
+            entered
+                .bind(py)
+                .call_method1("wait", (10,))?
+                .extract::<bool>()
+        })
+        .unwrap();
+        assert!(started, "provider started");
+        let (progress_tx, progress) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            let _ = progress_tx.send(());
+        });
+        let progressed = progress.recv_timeout(Duration::from_secs(5)).is_ok();
+        Python::attach(|py| release.bind(py).call_method0("set").map(drop)).unwrap();
+        let headers = rt.block_on(slow_call).unwrap().expect("headers");
+        assert!(progressed, "a slow provider held the only runtime worker");
+        assert_eq!(
+            headers,
+            vec![("Authorization".to_string(), "Bearer slow".to_string())]
+        );
+        Python::attach(|_py| drop((link, entered, release)));
     }
 }

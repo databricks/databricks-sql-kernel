@@ -149,6 +149,85 @@ static void test_open_unreachable_host_errors(void) {
   CHECK(err.message != NULL, "error has a message");
 }
 
+/* Host credentials callback. Session open asks for the auth headers before
+ * any network I/O, so a failing or invalid callback fails open fast. */
+typedef struct {
+  int calls;
+  int releases;
+  const char* mode; /* "fail" or "crlf" */
+} ExternalProbe;
+
+static int32_t probe_headers(void* user_data, KernelAuthHeaders* headers) {
+  ExternalProbe* probe = (ExternalProbe*)user_data;
+  probe->calls++;
+  if (strcmp(probe->mode, "fail") == 0) {
+    (void)kernel_auth_headers_set_error(headers, "probe provider says no");
+    return 1;
+  }
+  (void)kernel_auth_headers_add(headers, "Authorization", "Bearer tok\r\nX-Injected: 1");
+  return 0;
+}
+
+static void probe_release(void* user_data) { ((ExternalProbe*)user_data)->releases++; }
+
+static void test_auth_external_setter(void) {
+  KernelSessionConfig* config = NULL;
+  ExternalProbe probe = {0, 0, "fail"};
+
+  /* Rejected calls never take ownership of user_data. */
+  KernelStatusCode rc = kernel_session_config_set_auth_external(NULL, probe_headers,
+                                                                probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_auth_external(NULL cfg) → InvalidArgument");
+  (void)kernel_session_config_new(&config);
+  rc = kernel_session_config_set_auth_external(config, NULL, probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "set_auth_external(NULL callback) → InvalidArgument");
+  CHECK(probe.releases == 0, "rejected set_auth_external does not release user_data");
+
+  /* Replacing the callback releases it exactly once. */
+  rc = kernel_session_config_set_auth_external(config, probe_headers, probe_release, &probe);
+  CHECK(rc == KernelStatusCode_Success, "set_auth_external succeeds");
+  rc = kernel_session_config_set_auth_pat(config, "dapi-not-a-real-token");
+  CHECK(probe.releases == 1, "a later set_auth_* releases the callback once");
+  kernel_session_config_free(config);
+  CHECK(probe.releases == 1 && probe.calls == 0, "replaced callback is never called");
+
+  /* A failing callback fails open with its message, once, without retry. */
+  config = NULL;
+  probe.releases = 0;
+  (void)kernel_session_config_new(&config);
+  (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
+  (void)kernel_session_config_set_auth_external(config, probe_headers, probe_release, &probe);
+  kernel_session_t* session = NULL;
+  rc = kernel_session_open(config, &session);
+  CHECK(rc == KernelStatusCode_Unauthenticated, "failing callback → Unauthenticated");
+  CHECK(session == NULL, "session stays null when the callback fails");
+  KernelError err;
+  memset(&err, 0, sizeof(err));
+  CHECK(kernel_get_last_error(&err) && err.message != NULL &&
+            strstr(err.message, "probe provider says no") != NULL,
+        "open error carries the callback's message");
+  CHECK(probe.calls == 1, "failing callback is called once (fail fast, no retry)");
+  CHECK(probe.releases == 1, "failed open releases user_data once");
+
+  /* A header value with CR/LF is rejected and never echoed. */
+  config = NULL;
+  probe = (ExternalProbe){0, 0, "crlf"};
+  (void)kernel_session_config_new(&config);
+  (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
+  (void)kernel_session_config_set_auth_external(config, probe_headers, probe_release, &probe);
+  rc = kernel_session_open(config, &session);
+  CHECK(rc == KernelStatusCode_Unauthenticated, "CR/LF header value → Unauthenticated");
+  memset(&err, 0, sizeof(err));
+  CHECK(kernel_get_last_error(&err) && err.message != NULL &&
+            strstr(err.message, "X-Injected") == NULL,
+        "CR/LF rejection does not echo the value");
+  CHECK(probe.releases == 1, "CR/LF failure releases user_data once");
+
+  rc = kernel_auth_headers_add(NULL, "Authorization", "Bearer x");
+  CHECK(rc == KernelStatusCode_InvalidArgument, "auth_headers_add(NULL) → InvalidArgument");
+}
+
 /* http_path + M2M setters accept valid input. */
 static void test_http_path_and_m2m_setters(void) {
   KernelSessionConfig* config = NULL;
@@ -522,6 +601,7 @@ int main(void) {
   test_null_guards();
   test_open_requires_connection_and_auth();
   test_open_unreachable_host_errors();
+  test_auth_external_setter();
   test_http_path_and_m2m_setters();
   test_port_setter();
   test_setter_null_arg_rejected();

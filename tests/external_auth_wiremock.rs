@@ -1,0 +1,678 @@
+// Copyright (c) 2026 Databricks, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `AuthConfig::External` end to end against a mocked SEA server, through the
+//! Rust API and the C ABI: the provider runs once per authenticated request
+//! (retries included), its headers reach every request, errors fail only the
+//! affected operation, and the kernel federation exchange never runs.
+
+use std::ffi::{c_void, CString};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow_array::{Int64Array, RecordBatch};
+use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{DataType, Field, Schema};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use databricks_sql_kernel::config::TokenProvider;
+use databricks_sql_kernel::{
+    AuthConfig, ConnectionConfig, Error, ErrorCode, ExecutedStatementHandle, HttpConfig, Session,
+};
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+const WAREHOUSE: &str = "test_wh";
+const SESSIONS: &str = "/api/2.0/sql/warehouses/test_wh/sessions";
+const STATEMENTS: &str = "/api/2.0/sql/statements";
+
+/// A fake, unsigned JWT from a foreign issuer: the kernel federation exchange
+/// would try to swap it if it wrapped `External`.
+fn foreign_jwt(jti: usize) -> String {
+    let payload = URL_SAFE_NO_PAD.encode(
+        json!({"iss": "https://idp.example.com", "sub": "probe", "jti": jti, "exp": 4_102_444_800i64})
+            .to_string(),
+    );
+    format!("e30.{payload}.sig")
+}
+
+/// Provider that returns a fresh token on every call (`Bearer tok-<n>` or a
+/// foreign JWT), an extra header and `User-Agent` / `Accept-Encoding` override
+/// attempts, and can be switched to fail.
+#[derive(Default)]
+struct CountingProvider {
+    calls: AtomicUsize,
+    fail: AtomicBool,
+    jwt: bool,
+    no_authorization: bool,
+}
+
+#[async_trait::async_trait]
+impl TokenProvider for CountingProvider {
+    async fn token(&self) -> databricks_sql_kernel::Result<String> {
+        unreachable!("headers() is overridden")
+    }
+
+    async fn headers(&self) -> databricks_sql_kernel::Result<Vec<(String, String)>> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(Error::io().message("probe provider is down"));
+        }
+        let mut headers = vec![
+            ("X-Ddf-Probe".to_string(), format!("p{n}")),
+            ("User-Agent".to_string(), "provider-override".to_string()),
+            ("Accept-Encoding".to_string(), "br".to_string()),
+        ];
+        if !self.no_authorization {
+            let token = if self.jwt {
+                foreign_jwt(n)
+            } else {
+                format!("tok-{n}")
+            };
+            headers.insert(0, ("Authorization".to_string(), format!("Bearer {token}")));
+        }
+        Ok(headers)
+    }
+}
+
+/// Shares one provider between the session and the test.
+struct Shared(Arc<CountingProvider>);
+
+#[async_trait::async_trait]
+impl TokenProvider for Shared {
+    async fn token(&self) -> databricks_sql_kernel::Result<String> {
+        self.0.token().await
+    }
+    async fn headers(&self) -> databricks_sql_kernel::Result<Vec<(String, String)>> {
+        self.0.headers().await
+    }
+}
+
+/// Implements only `token()`, so the default `headers()` applies.
+struct TokenOnly;
+
+#[async_trait::async_trait]
+impl TokenProvider for TokenOnly {
+    async fn token(&self) -> databricks_sql_kernel::Result<String> {
+        Ok("tok-default".to_string())
+    }
+}
+
+fn select_one_body(statement_id: &str) -> String {
+    let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+    let mut ipc = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut ipc, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+    json!({
+        "statement_id": statement_id,
+        "status": {"state": "SUCCEEDED"},
+        "manifest": {
+            "format": "ARROW_STREAM",
+            "schema": {"column_count": 1, "columns": [
+                {"name": "n", "type_name": "BIGINT", "type_text": "BIGINT", "position": 0}
+            ]},
+            "total_chunk_count": 1, "total_row_count": 1,
+            "total_byte_count": ipc.len(), "truncated": false,
+        },
+        "result": {"chunk_index": 0, "row_offset": 0, "row_count": 1,
+                   "byte_count": ipc.len(), "attachment": STANDARD.encode(&ipc)},
+    })
+    .to_string()
+}
+
+async fn mock_warehouse() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(SESSIONS))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"session_id":"sess-ext","warehouse_id":"test_wh"}"#),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(STATEMENTS))
+        .respond_with(ResponseTemplate::new(200).set_body_string(select_one_body("stmt-ext")))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn open(server: &MockServer, auth: AuthConfig) -> databricks_sql_kernel::Result<Session> {
+    open_with_headers(server, auth, Vec::new()).await
+}
+
+async fn open_with_headers(
+    server: &MockServer,
+    auth: AuthConfig,
+    custom_headers: Vec<(String, String)>,
+) -> databricks_sql_kernel::Result<Session> {
+    let mut http = HttpConfig::default();
+    http.retry_max_retries = 0;
+    http.custom_headers = custom_headers;
+    Session::builder()
+        .connection(
+            ConnectionConfig::from_http_path(
+                server.uri(),
+                &format!("/sql/1.0/warehouses/{WAREHOUSE}"),
+            )
+            .unwrap(),
+        )
+        .auth(auth)
+        .http(http)
+        .open()
+        .await
+}
+
+async fn select_one(session: &Session) -> databricks_sql_kernel::Result<()> {
+    let mut stmt = session.statement();
+    stmt.spec().sql("SELECT 1 AS n");
+    let mut exec = stmt.execute().await?;
+    while exec.result_stream_mut().next_batch().await?.is_some() {}
+    exec.close().await
+}
+
+/// Requests to the SQL API (session, statement, close), in arrival order.
+async fn sql_requests(server: &MockServer) -> Vec<Request> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.url.path().starts_with("/api/2.0/sql/"))
+        .collect()
+}
+
+fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request.headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_headers_reach_every_request_and_refresh_per_request() {
+    let server = mock_warehouse().await;
+    let provider = Arc::new(CountingProvider {
+        jwt: true,
+        ..Default::default()
+    });
+    let session = open(
+        &server,
+        AuthConfig::External(Box::new(Shared(provider.clone()))),
+    )
+    .await
+    .expect("open");
+    select_one(&session).await.expect("first query");
+    select_one(&session).await.expect("second query");
+    session.close().await.expect("close");
+
+    let requests = sql_requests(&server).await;
+    assert!(
+        requests.len() >= 5,
+        "session, 2 statements, closes: {}",
+        requests.len()
+    );
+    let mut seen = std::collections::HashSet::new();
+    for r in &requests {
+        let auth = header(r, "authorization").expect("Authorization on every request");
+        assert!(
+            auth.starts_with("Bearer e30."),
+            "provider token on the wire: {auth}"
+        );
+        assert!(
+            seen.insert(auth.to_string()),
+            "a fresh provider call per request"
+        );
+        assert!(
+            header(r, "x-ddf-probe").is_some(),
+            "extra header on every request"
+        );
+        assert_ne!(header(r, "user-agent"), Some("provider-override"));
+        assert_eq!(header(r, "accept-encoding"), Some("identity"));
+    }
+    assert!(provider.calls.load(Ordering::SeqCst) >= requests.len());
+    let exchanges = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == "/oidc/v1/token")
+        .count();
+    assert_eq!(
+        exchanges, 0,
+        "the kernel federation exchange does not wrap External"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn token_only_provider_sends_bearer_on_a_current_thread_runtime() {
+    let server = mock_warehouse().await;
+    let session = open(&server, AuthConfig::External(Box::new(TokenOnly)))
+        .await
+        .expect("open");
+    select_one(&session).await.expect("query");
+    for r in sql_requests(&server).await {
+        assert_eq!(header(&r, "authorization"), Some("Bearer tok-default"));
+    }
+}
+
+/// Gets its token from a task on the session's own runtime.
+struct ViaRuntimeTask(tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<String>>);
+
+#[async_trait::async_trait]
+impl TokenProvider for ViaRuntimeTask {
+    async fn token(&self) -> databricks_sql_kernel::Result<String> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let gone = || Error::io().message("token task gone");
+        self.0.send(reply).await.map_err(|_| gone())?;
+        answer.await.map_err(|_| gone())
+    }
+}
+
+/// A provider awaiting a task scheduled on the session's current-thread
+/// runtime: open, a query and close must all finish. Runs on its own thread
+/// so a deadlock fails the test after 30 s instead of hanging it.
+#[test]
+fn provider_awaiting_the_session_runtime_completes_on_a_current_thread_runtime() {
+    let (done, outcome) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = rt.block_on(async {
+            let server = mock_warehouse().await;
+            let (requests, mut inbox) =
+                tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<String>>(1);
+            tokio::spawn(async move {
+                while let Some(reply) = inbox.recv().await {
+                    let _ = reply.send("tok-task".to_string());
+                }
+            });
+            let session = open(
+                &server,
+                AuthConfig::External(Box::new(ViaRuntimeTask(requests))),
+            )
+            .await?;
+            select_one(&session).await?;
+            session.close().await?;
+            let requests = sql_requests(&server).await;
+            Ok::<_, Error>(
+                requests
+                    .iter()
+                    .map(|r| header(r, "authorization").map(str::to_string))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let _ = done.send(result);
+    });
+    let seen = outcome
+        .recv_timeout(Duration::from_secs(30))
+        .expect("provider deadlocked the session's current-thread runtime")
+        .expect("open, query and close");
+    assert!(!seen.is_empty());
+    for auth in seen {
+        assert_eq!(auth.as_deref(), Some("Bearer tok-task"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_without_authorization_sends_only_its_headers() {
+    let server = mock_warehouse().await;
+    let provider = CountingProvider {
+        no_authorization: true,
+        ..Default::default()
+    };
+    let session = open(&server, AuthConfig::External(Box::new(provider)))
+        .await
+        .expect("open");
+    select_one(&session).await.expect("query");
+    for r in sql_requests(&server).await {
+        assert_eq!(header(&r, "authorization"), None);
+        assert!(header(&r, "x-ddf-probe").is_some());
+    }
+}
+
+/// A provider header replaces a configured header of the same name (any case),
+/// as on Thrift, so a stale static value never rides next to the fresh one.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_headers_replace_same_named_configured_headers() {
+    for no_authorization in [false, true] {
+        let server = mock_warehouse().await;
+        let provider = CountingProvider {
+            no_authorization,
+            ..Default::default()
+        };
+        let custom = vec![
+            ("x-ddf-probe".to_string(), "stale".to_string()),
+            ("X-Static".to_string(), "keep".to_string()),
+        ];
+        let session = open_with_headers(&server, AuthConfig::External(Box::new(provider)), custom)
+            .await
+            .expect("open");
+        select_one(&session).await.expect("query");
+        session.close().await.expect("close");
+        let requests = sql_requests(&server).await;
+        assert!(!requests.is_empty());
+        for r in &requests {
+            let probe: Vec<_> = r.headers.get_all("x-ddf-probe").iter().collect();
+            assert_eq!(
+                probe.len(),
+                1,
+                "one value (no_authorization={no_authorization})"
+            );
+            assert!(
+                probe[0].to_str().unwrap().starts_with('p'),
+                "the provider value wins: {:?}",
+                probe[0]
+            );
+            assert_eq!(header(r, "x-static"), Some("keep"));
+            assert_eq!(header(r, "authorization").is_some(), !no_authorization);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_error_at_open_fails_fast_without_a_request() {
+    let server = mock_warehouse().await;
+    let provider = Arc::new(CountingProvider::default());
+    provider.fail.store(true, Ordering::SeqCst);
+    let err = open(
+        &server,
+        AuthConfig::External(Box::new(Shared(provider.clone()))),
+    )
+    .await
+    .expect_err("open must fail");
+    assert_eq!(err.code, ErrorCode::Unauthenticated);
+    assert!(
+        err.message.contains("probe provider is down"),
+        "{}",
+        err.message
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1, "no retry");
+    assert!(sql_requests(&server).await.is_empty(), "nothing sent");
+}
+
+/// The open-time check reuses its headers for CreateSession, so the provider
+/// runs exactly once per authenticated request, as on the Thrift baseline.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_calls_equal_authenticated_requests() {
+    let server = mock_warehouse().await;
+    let provider = Arc::new(CountingProvider::default());
+    let session = open(
+        &server,
+        AuthConfig::External(Box::new(Shared(provider.clone()))),
+    )
+    .await
+    .expect("open");
+    assert_eq!(sql_requests(&server).await.len(), 1, "CreateSession only");
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1,
+        "no extra preflight call"
+    );
+    session.close().await.expect("close");
+    assert_eq!(sql_requests(&server).await.len(), 2, "plus CloseSession");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_error_mid_session_fails_only_that_operation() {
+    let server = mock_warehouse().await;
+    let provider = Arc::new(CountingProvider::default());
+    let session = open(
+        &server,
+        AuthConfig::External(Box::new(Shared(provider.clone()))),
+    )
+    .await
+    .expect("open");
+    let before = sql_requests(&server).await.len();
+
+    provider.fail.store(true, Ordering::SeqCst);
+    let calls = provider.calls.load(Ordering::SeqCst);
+    let err = select_one(&session).await.expect_err("query must fail");
+    assert_eq!(err.code, ErrorCode::Unauthenticated);
+    assert!(
+        err.message.contains("probe provider is down"),
+        "{}",
+        err.message
+    );
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        calls + 1,
+        "fail fast"
+    );
+    assert_eq!(sql_requests(&server).await.len(), before, "nothing sent");
+
+    provider.fail.store(false, Ordering::SeqCst);
+    select_one(&session).await.expect("the session still works");
+}
+
+/// Answers 503 to the first `CreateSession`, then succeeds.
+struct FlakySessionCreate(AtomicUsize);
+
+impl Respond for FlakySessionCreate {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            ResponseTemplate::new(503)
+        } else {
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"session_id":"sess-ext","warehouse_id":"test_wh"}"#)
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_retry_attempt_calls_the_provider_again() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(SESSIONS))
+        .respond_with(FlakySessionCreate(AtomicUsize::new(0)))
+        .mount(&server)
+        .await;
+    let mut http = HttpConfig::default();
+    http.retry_max_retries = 2;
+    http.retry_min_wait = Duration::from_millis(10);
+    http.retry_max_wait = Duration::from_millis(10);
+    Session::builder()
+        .connection(
+            ConnectionConfig::from_http_path(server.uri(), "/sql/1.0/warehouses/test_wh").unwrap(),
+        )
+        .auth(AuthConfig::External(Box::new(CountingProvider::default())))
+        .http(http)
+        .open()
+        .await
+        .expect("open after one retry");
+    let creates: Vec<_> = sql_requests(&server)
+        .await
+        .into_iter()
+        .filter(|r| r.url.path() == SESSIONS)
+        .collect();
+    assert_eq!(creates.len(), 2);
+    assert_ne!(
+        header(&creates[0], "authorization"),
+        header(&creates[1], "authorization"),
+        "the retry carries a fresh provider value"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_statements_share_one_provider() {
+    let server = mock_warehouse().await;
+    let provider = Arc::new(CountingProvider::default());
+    let session = Arc::new(
+        open(
+            &server,
+            AuthConfig::External(Box::new(Shared(provider.clone()))),
+        )
+        .await
+        .expect("open"),
+    );
+    let tasks: Vec<_> = (0..4)
+        .map(|_| {
+            let session = session.clone();
+            tokio::spawn(async move { select_one(&session).await })
+        })
+        .collect();
+    let done = tokio::time::timeout(Duration::from_secs(30), futures::future::join_all(tasks))
+        .await
+        .expect("no deadlock");
+    for result in done {
+        result.expect("task").expect("parallel query");
+    }
+    let statements = sql_requests(&server)
+        .await
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == STATEMENTS)
+        .count();
+    assert_eq!(statements, 4);
+    assert!(provider.calls.load(Ordering::SeqCst) >= statements);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_carries_the_provider_credential() {
+    let server = mock_warehouse().await;
+    Mock::given(method("POST"))
+        .and(path(STATEMENTS))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            json!({"statement_id": "stmt-run", "status": {"state": "PENDING"}}).to_string(),
+        ))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements/stmt-run/cancel"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    let session = open(
+        &server,
+        AuthConfig::External(Box::new(CountingProvider::default())),
+    )
+    .await
+    .expect("open");
+    let mut stmt = session.statement();
+    stmt.spec().sql("SELECT 1");
+    let running = stmt.submit().await.expect("submit");
+    running.cancel().await.expect("cancel");
+    let cancel = sql_requests(&server)
+        .await
+        .into_iter()
+        .find(|r| r.url.path().ends_with("/cancel"))
+        .expect("cancel request");
+    assert!(header(&cancel, "authorization").is_some_and(|v| v.starts_with("Bearer tok-")));
+    assert!(header(&cancel, "x-ddf-probe").is_some());
+}
+
+// ─── C ABI ──────────────────────────────────────────────────────────
+
+mod c_abi {
+    use super::*;
+    use databricks_sql_kernel::c_abi::session::{
+        kernel_auth_headers_add, kernel_session_close, kernel_session_config_new,
+        kernel_session_config_set_auth_external, kernel_session_config_set_http_path,
+        kernel_session_open, kernel_session_t, KernelAuthHeaders, KernelSessionConfig,
+    };
+    use databricks_sql_kernel::c_abi::KernelStatusCode;
+
+    #[derive(Default)]
+    struct Probe {
+        calls: AtomicUsize,
+        releases: AtomicUsize,
+    }
+
+    unsafe extern "C" fn headers(user_data: *mut c_void, out: *mut KernelAuthHeaders) -> i32 {
+        let probe = &*(user_data as *const Probe);
+        let n = probe.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let value = CString::new(format!("Bearer c-tok-{n}")).unwrap();
+        let name = CString::new("Authorization").unwrap();
+        let extra = CString::new("X-Ddf-Probe").unwrap();
+        let extra_value = CString::new("c").unwrap();
+        // The kernel copies both strings, so they may be freed on return.
+        assert_eq!(
+            kernel_auth_headers_add(out, name.as_ptr(), value.as_ptr()),
+            KernelStatusCode::Success
+        );
+        assert_eq!(
+            kernel_auth_headers_add(out, extra.as_ptr(), extra_value.as_ptr()),
+            KernelStatusCode::Success
+        );
+        0
+    }
+
+    unsafe extern "C" fn release(user_data: *mut c_void) {
+        (*(user_data as *const Probe))
+            .releases
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn callback_headers_reach_the_wire_and_user_data_is_released() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(mock_warehouse());
+        let probe = Arc::new(Probe::default());
+        unsafe {
+            let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_config_new(&mut config),
+                KernelStatusCode::Success
+            );
+            let host = CString::new(server.uri()).unwrap();
+            let http_path = CString::new("/sql/1.0/warehouses/test_wh").unwrap();
+            kernel_session_config_set_http_path(config, host.as_ptr(), http_path.as_ptr());
+            assert_eq!(
+                kernel_session_config_set_auth_external(
+                    config,
+                    Some(headers),
+                    Some(release),
+                    Arc::as_ptr(&probe) as *mut c_void,
+                ),
+                KernelStatusCode::Success
+            );
+            let mut session: *mut kernel_session_t = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_open(config, &mut session),
+                KernelStatusCode::Success
+            );
+            assert_eq!(probe.releases.load(Ordering::SeqCst), 0, "held while open");
+            assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+        }
+        let released = rt.block_on(async {
+            for _ in 0..100 {
+                if probe.releases.load(Ordering::SeqCst) == 1 {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        });
+        assert!(released, "release runs once after close");
+        let requests = rt.block_on(sql_requests(&server));
+        assert!(!requests.is_empty());
+        for r in &requests {
+            let auth = header(r, "authorization").expect("Authorization");
+            assert!(auth.starts_with("Bearer c-tok-"), "{auth}");
+            assert_eq!(header(r, "x-ddf-probe"), Some("c"));
+        }
+        assert!(probe.calls.load(Ordering::SeqCst) >= requests.len());
+    }
+}

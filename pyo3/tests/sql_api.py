@@ -23,11 +23,12 @@ from types import SimpleNamespace
 
 
 @contextmanager
-def sql_api(session_type, arrow_bytes=None, statement_response=None):
+def sql_api(session_type, arrow_bytes=None, statement_response=None, **auth):
     state = SimpleNamespace(
         batches=[[1, 2]] if arrow_bytes else [],
         mode="buffered",
         requests=[],
+        headers=[],
         statement_bodies=[],
         chunk_requested=threading.Event(),
         release_chunk=threading.Event(),
@@ -41,6 +42,7 @@ def sql_api(session_type, arrow_bytes=None, statement_response=None):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             path = self.path.split("?")[0]
             state.requests.append((self.command, path))
+            state.headers.append({k.lower(): v for k, v in self.headers.items()})
             status, response = 200, {}
             if self.command == "POST" and path.endswith("/sessions"):
                 response = {"session_id": "00000000-0000-0000-0000-000000000001"}
@@ -152,7 +154,7 @@ def sql_api(session_type, arrow_bytes=None, statement_response=None):
         state.session = session_type(
             host=state.host,
             http_path="/sql/1.0/warehouses/0000000000000001",
-            access_token="test-token",
+            **(auth or {"access_token": "test-token"}),
             telemetry_enabled=False,
             request_timeout_secs=2,
             retry_max_attempts=1,

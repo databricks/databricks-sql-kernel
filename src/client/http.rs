@@ -1322,6 +1322,16 @@ impl DatabricksHttpClient {
         provider.extra_headers()
     }
 
+    /// All auth headers for one authenticated request (`Authorization` plus
+    /// any extra auth headers), from a single provider call. Errors if the
+    /// auth provider has not been set.
+    pub async fn auth_request_headers(&self) -> Result<Vec<(String, String)>> {
+        let provider = self.auth_provider.get().ok_or_else(|| {
+            Error::invalid_state().message("Auth provider not set. Call set_auth_provider() first.")
+        })?;
+        provider.request_headers_async().await
+    }
+
     /// Returns the retry config for the given request category.
     fn retry_config(&self, category: RequestCategory) -> &RetryConfig {
         self.retry_configs
@@ -1468,6 +1478,18 @@ impl DatabricksHttpClient {
             // Build a fresh request for this attempt
             let mut req_builder = self.client.request(method.clone(), url.clone());
 
+            // `Authorization` plus extra auth headers (the Azure SP
+            // management-token pair, or a custom provider's headers), from
+            // one provider call per attempt. Applied only on authenticated
+            // requests, never on the token/OIDC calls that use
+            // `execute_without_auth`. They replace same-named headers below.
+            let auth_headers = if with_auth {
+                self.auth_request_headers().await?
+            } else {
+                Vec::new()
+            };
+            let replaced = |name: &str| crate::auth::replaced_by_auth(&auth_headers, name);
+
             // Caller-supplied custom headers go on FIRST, so the
             // kernel's own auth / routing headers (set last, below) take
             // precedence — matching the Thrift connector, where
@@ -1508,23 +1530,24 @@ impl DatabricksHttpClient {
                     );
                     continue;
                 }
+                if replaced(name) {
+                    debug!(header = %name, "custom header replaced by an auth header");
+                    continue;
+                }
                 req_builder = req_builder.header(name, value);
             }
 
             for (name, value) in headers.iter() {
-                req_builder = req_builder.header(name, value);
+                if !replaced(name.as_str()) {
+                    req_builder = req_builder.header(name, value);
+                }
             }
 
             if with_auth {
                 if !self.config.sea_response_compression_enabled {
                     req_builder = req_builder.header("Accept-Encoding", "identity");
                 }
-                let auth_header = self.auth_header()?;
-                req_builder = req_builder.header("Authorization", auth_header);
-                // Extra auth headers (Azure SP management-token pair). Empty for
-                // every other provider. Applied only on authenticated requests,
-                // never on the token/OIDC calls that use `execute_without_auth`.
-                for (name, value) in self.auth_extra_headers()? {
+                for (name, value) in auth_headers {
                     req_builder = req_builder.header(name, value);
                 }
             }
@@ -1905,6 +1928,107 @@ mod tests {
         // If the matchers above didn't all match, wiremock returns the
         // default 404 and the status assert fails — so a 200 confirms
         // custom header + caller UA present AND auth = real-token.
+    }
+
+    use crate::auth::test_headers::{collision_cases, FixedAuthHeaders};
+
+    /// Every value of `name` on a received request, in order.
+    fn wire_values(request: &wiremock::Request, name: &str) -> Vec<String> {
+        request
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn auth_headers_replace_same_named_custom_headers() {
+        let server = wiremock::MockServer::start().await;
+        for (custom, auth, expected) in collision_cases() {
+            server.reset().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            let config = HttpClientConfig {
+                custom_headers: custom.clone(),
+                ..HttpClientConfig::default()
+            };
+            let client = DatabricksHttpClient::new(config, default_retry_configs()).unwrap();
+            client.set_auth_provider(Arc::new(FixedAuthHeaders(auth.clone())));
+            let req = client
+                .inner()
+                .request(reqwest::Method::GET, format!("{}/probe", server.uri()))
+                .build()
+                .unwrap();
+            client
+                .execute(req, RequestType::GetStatementStatus)
+                .await
+                .expect("request");
+            let received = server.received_requests().await.unwrap();
+            assert_eq!(received.len(), 1);
+            for (name, want) in expected {
+                assert_eq!(
+                    wire_values(&received[0], name),
+                    want,
+                    "{name}: custom {custom:?}, auth {auth:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn external_provider_cannot_override_per_request_routing_headers() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let client = DatabricksHttpClient::with_default_retry(HttpClientConfig::default()).unwrap();
+        let provider = crate::config::HeaderProviderFn(|| async {
+            Ok(vec![
+                ("Authorization".into(), "Bearer test".into()),
+                (
+                    "X-Databricks-Metadata-Operation-Type".into(),
+                    "wrong".into(),
+                ),
+                ("X-Databricks-Sea-Can-Run-Fully-Sync".into(), "wrong".into()),
+                (
+                    "X-Databricks-Require-Thrift-Native-Metadata".into(),
+                    "wrong".into(),
+                ),
+            ])
+        });
+        client.set_auth_provider(Arc::new(crate::auth::external::ExternalAuthProvider::new(
+            Box::new(provider),
+        )));
+        let req = client
+            .inner()
+            .get(format!("{}/probe", server.uri()))
+            .header("x-databricks-metadata-operation-type", "GetCatalogs")
+            .header("x-databricks-sea-can-run-fully-sync", "true")
+            .header("x-databricks-require-thrift-native-metadata", "true")
+            .build()
+            .unwrap();
+        client
+            .execute(req, RequestType::GetStatementStatus)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            wire_values(&requests[0], "x-databricks-metadata-operation-type"),
+            vec!["GetCatalogs"]
+        );
+        assert_eq!(
+            wire_values(&requests[0], "x-databricks-sea-can-run-fully-sync"),
+            vec!["true"]
+        );
+        assert_eq!(
+            wire_values(&requests[0], "x-databricks-require-thrift-native-metadata"),
+            vec!["true"]
+        );
     }
 
     #[tokio::test]
