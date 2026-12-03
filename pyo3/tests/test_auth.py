@@ -61,6 +61,40 @@ def test_external_auth_type_requires_a_callable_header_provider():
             )
 
 
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("access_token", "token"),
+        ("client_id", "client"),
+        ("client_secret", "secret"),
+        ("oauth_scopes", ["sql"]),
+        ("token_url", "https://example.invalid/token"),
+        ("redirect_ports", [8030]),
+        ("oauth_callback_timeout_secs", 10),
+        ("jwt_key_file", "key.pem"),
+        ("jwt_kid", "kid"),
+        ("jwt_passphrase", "passphrase"),
+        ("jwt_algorithm", "RS256"),
+        ("identity_federation_client_id", "federation"),
+        ("azure_client_id", "client"),
+        ("azure_client_secret", "secret"),
+        ("azure_tenant_id", "tenant"),
+        ("azure_workspace_resource_id", "workspace"),
+        ("token_cache_enabled", False),
+        ("token_cache_passphrase", "passphrase"),
+    ],
+)
+def test_external_auth_rejects_other_auth_options(name, value):
+    with pytest.raises(ValueError, match=name):
+        k.Session(
+            host="x.databricks.com",
+            http_path="/sql/1.0/warehouses/abc",
+            auth_type="external",
+            header_provider=lambda: {},
+            **{name: value},
+        )
+
+
 def test_header_provider_requires_external_auth_type():
     with pytest.raises(ValueError, match="auth_type='external'"):
         k.Session(

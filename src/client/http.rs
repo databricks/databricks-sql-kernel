@@ -1447,25 +1447,7 @@ mod tests {
         // custom header + caller UA present AND auth = real-token.
     }
 
-    /// Auth provider returning fixed request headers.
-    #[derive(Debug)]
-    struct FixedAuthHeaders(Vec<(String, String)>);
-
-    impl AuthProvider for FixedAuthHeaders {
-        fn get_auth_header(&self) -> Result<String> {
-            unreachable!("request_headers() is overridden")
-        }
-
-        fn request_headers(&self) -> Result<Vec<(String, String)>> {
-            Ok(self.0.clone())
-        }
-    }
-
-    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
-        list.iter()
-            .map(|(n, v)| (n.to_string(), v.to_string()))
-            .collect()
-    }
+    use crate::auth::test_headers::{collision_cases, FixedAuthHeaders};
 
     /// Every value of `name` on a received request, in order.
     fn wire_values(request: &wiremock::Request, name: &str) -> Vec<String> {
@@ -1477,48 +1459,10 @@ mod tests {
             .collect()
     }
 
-    /// (custom headers, auth headers, expected wire values per header name)
-    type CollisionCase = (
-        Vec<(String, String)>,
-        Vec<(String, String)>,
-        Vec<(&'static str, Vec<&'static str>)>,
-    );
-
-    /// An auth header replaces same-named custom headers (case-insensitive),
-    /// keeps its own multiple values, and leaves other custom headers alone.
-    fn auth_collision_cases() -> Vec<CollisionCase> {
-        vec![
-            (
-                pairs(&[("X-Credential", "old"), ("X-Static", "keep")]),
-                pairs(&[("Authorization", "Bearer t"), ("x-credential", "fresh")]),
-                vec![
-                    ("x-credential", vec!["fresh"]),
-                    ("authorization", vec!["Bearer t"]),
-                    ("x-static", vec!["keep"]),
-                ],
-            ),
-            // Extra-only provider: no Authorization header at all.
-            (
-                pairs(&[("x-token", "stale")]),
-                pairs(&[("X-Token", "new")]),
-                vec![("x-token", vec!["new"]), ("authorization", vec![])],
-            ),
-            (
-                pairs(&[("X-Multi", "stale")]),
-                pairs(&[
-                    ("Authorization", "Bearer t"),
-                    ("X-Multi", "a"),
-                    ("x-multi", "b"),
-                ]),
-                vec![("x-multi", vec!["a", "b"])],
-            ),
-        ]
-    }
-
     #[tokio::test]
     async fn auth_headers_replace_same_named_custom_headers() {
         let server = wiremock::MockServer::start().await;
-        for (custom, auth, expected) in auth_collision_cases() {
+        for (custom, auth, expected) in collision_cases() {
             server.reset().await;
             wiremock::Mock::given(wiremock::matchers::any())
                 .respond_with(wiremock::ResponseTemplate::new(200))
@@ -1549,6 +1493,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn external_provider_cannot_override_per_request_routing_headers() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let client = DatabricksHttpClient::with_default_retry(HttpClientConfig::default()).unwrap();
+        let provider = crate::config::HeaderProviderFn(|| async {
+            Ok(vec![
+                ("Authorization".into(), "Bearer test".into()),
+                (
+                    "X-Databricks-Metadata-Operation-Type".into(),
+                    "wrong".into(),
+                ),
+                ("X-Databricks-Sea-Can-Run-Fully-Sync".into(), "wrong".into()),
+                (
+                    "X-Databricks-Require-Thrift-Native-Metadata".into(),
+                    "wrong".into(),
+                ),
+            ])
+        });
+        client.set_auth_provider(Arc::new(crate::auth::external::ExternalAuthProvider::new(
+            Box::new(provider),
+        )));
+        let req = client
+            .inner()
+            .get(format!("{}/probe", server.uri()))
+            .header("x-databricks-metadata-operation-type", "GetCatalogs")
+            .header("x-databricks-sea-can-run-fully-sync", "true")
+            .header("x-databricks-require-thrift-native-metadata", "true")
+            .build()
+            .unwrap();
+        client
+            .execute(req, RequestType::GetStatementStatus)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            wire_values(&requests[0], "x-databricks-metadata-operation-type"),
+            vec!["GetCatalogs"]
+        );
+        assert_eq!(
+            wire_values(&requests[0], "x-databricks-sea-can-run-fully-sync"),
+            vec!["true"]
+        );
+        assert_eq!(
+            wire_values(&requests[0], "x-databricks-require-thrift-native-metadata"),
+            vec!["true"]
+        );
     }
 
     #[tokio::test]

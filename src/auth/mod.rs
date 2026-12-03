@@ -55,8 +55,8 @@ pub trait AuthProvider: Send + Sync + Debug {
 
     /// All auth headers for one authenticated request, in send order.
     /// Defaults to `Authorization` followed by [`extra_headers`](Self::extra_headers).
-    /// The external provider overrides it so its host callback runs once per
-    /// request and may omit `Authorization`.
+    /// The external provider does not support this synchronous method; its
+    /// async override calls the host once per request and may omit `Authorization`.
     fn request_headers(&self) -> Result<Vec<(String, String)>> {
         let mut headers = vec![("Authorization".to_string(), self.get_auth_header()?)];
         headers.extend(self.extra_headers()?);
@@ -87,4 +87,63 @@ pub(crate) fn replaced_by_auth(auth_headers: &[(String, String)], name: &str) ->
     auth_headers
         .iter()
         .any(|(auth_name, _)| auth_name.eq_ignore_ascii_case(name))
+}
+
+#[cfg(test)]
+pub(crate) mod test_headers {
+    use super::AuthProvider;
+    use crate::kernel_error::Result;
+
+    #[derive(Debug)]
+    pub(crate) struct FixedAuthHeaders(pub Vec<(String, String)>);
+
+    impl AuthProvider for FixedAuthHeaders {
+        fn get_auth_header(&self) -> Result<String> {
+            unreachable!("request_headers() is overridden")
+        }
+
+        fn request_headers(&self) -> Result<Vec<(String, String)>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    type CollisionCase = (
+        Vec<(String, String)>,
+        Vec<(String, String)>,
+        Vec<(&'static str, Vec<&'static str>)>,
+    );
+
+    pub(crate) fn collision_cases() -> Vec<CollisionCase> {
+        vec![
+            (
+                pairs(&[("X-Credential", "old"), ("X-Static", "keep")]),
+                pairs(&[("Authorization", "Bearer t"), ("x-credential", "fresh")]),
+                vec![
+                    ("x-credential", vec!["fresh"]),
+                    ("authorization", vec!["Bearer t"]),
+                    ("x-static", vec!["keep"]),
+                ],
+            ),
+            (
+                pairs(&[("x-token", "stale")]),
+                pairs(&[("X-Token", "new")]),
+                vec![("x-token", vec!["new"]), ("authorization", vec![])],
+            ),
+            (
+                pairs(&[("X-Multi", "stale")]),
+                pairs(&[
+                    ("Authorization", "Bearer t"),
+                    ("X-Multi", "a"),
+                    ("x-multi", "b"),
+                ]),
+                vec![("x-multi", vec!["a", "b"])],
+            ),
+        ]
+    }
 }

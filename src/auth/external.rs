@@ -24,10 +24,9 @@ use super::AuthProvider;
 use crate::config::TokenProvider;
 use crate::kernel_error::{Error, Result};
 use std::sync::Mutex;
-use tokio::runtime::{Handle as RuntimeHandle, RuntimeFlavor};
 
 /// Headers the kernel sets itself. A provider cannot override them.
-const KERNEL_MANAGED_HEADERS: [&str; 8] = [
+const KERNEL_MANAGED_HEADERS: [&str; 11] = [
     "user-agent",
     "content-type",
     "content-length",
@@ -36,6 +35,9 @@ const KERNEL_MANAGED_HEADERS: [&str; 8] = [
     "connection",
     "accept-encoding",
     "x-databricks-org-id",
+    "x-databricks-metadata-operation-type",
+    "x-databricks-sea-can-run-fully-sync",
+    "x-databricks-require-thrift-native-metadata",
 ];
 
 type Headers = Vec<(String, String)>;
@@ -43,9 +45,6 @@ type Headers = Vec<(String, String)>;
 /// Adapts a [`TokenProvider`] to the kernel's per-request [`AuthProvider`].
 pub(crate) struct ExternalAuthProvider {
     provider: Box<dyn TokenProvider>,
-    /// Captured at session open so the sync `AuthProvider` methods can drive
-    /// the provider's async `headers()`.
-    runtime_handle: RuntimeHandle,
     /// Headers from the session-open [`preflight`](AuthProvider::preflight),
     /// handed to the next request so it does not call the provider again.
     primed: Mutex<Option<Headers>>,
@@ -58,11 +57,9 @@ impl std::fmt::Debug for ExternalAuthProvider {
 }
 
 impl ExternalAuthProvider {
-    /// Must be called inside a tokio runtime (`Session::open`).
     pub(crate) fn new(provider: Box<dyn TokenProvider>) -> Self {
         Self {
             provider,
-            runtime_handle: RuntimeHandle::current(),
             primed: Mutex::new(None),
         }
     }
@@ -77,27 +74,6 @@ impl ExternalAuthProvider {
     async fn call_provider_async(&self) -> Result<Headers> {
         checked(self.provider.headers().await)
     }
-
-    /// Synchronous [`call_provider_async`](Self::call_provider_async), for the
-    /// sync [`AuthProvider`] methods only.
-    fn call_provider(&self) -> Result<Headers> {
-        let fut = self.provider.headers();
-        let multi_thread =
-            |handle: &RuntimeHandle| matches!(handle.runtime_flavor(), RuntimeFlavor::MultiThread);
-        let result = match RuntimeHandle::try_current() {
-            Ok(handle) if multi_thread(&handle) => {
-                tokio::task::block_in_place(|| self.runtime_handle.block_on(fut))
-            }
-            Err(_) if multi_thread(&self.runtime_handle) => self.runtime_handle.block_on(fut),
-            // A current-thread runtime is driven only by the thread blocked
-            // here, so a provider awaiting its timers or I/O would never
-            // finish. Drive the provider on a helper thread with its own
-            // runtime instead. Work the provider awaits on the blocked
-            // runtime cannot progress here; the async path has no such limit.
-            _ => block_on_helper_thread(fut),
-        };
-        checked(result)
-    }
 }
 
 /// Maps a provider error to `Unauthenticated` and validates the headers.
@@ -108,31 +84,6 @@ fn checked(result: Result<Headers>) -> Result<Headers> {
             .with_cause(e)
     })?;
     validate_headers(headers)
-}
-
-/// Runs `fut` to completion on a scoped thread with a fresh current-thread
-/// runtime, and blocks the caller until it finishes. A panic in the provider
-/// propagates to the caller, as it would with `block_on`.
-fn block_on_helper_thread<F>(fut: F) -> Result<Headers>
-where
-    F: std::future::Future<Output = Result<Headers>> + Send,
-{
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| {
-                        Error::io().message(format!(
-                            "Could not start a runtime for the custom credentials provider: {e}"
-                        ))
-                    })?
-                    .block_on(fut)
-            })
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
 }
 
 /// Rejects names and values that could split or smuggle a header, and drops
@@ -167,37 +118,18 @@ fn validate_headers(headers: Vec<(String, String)>) -> Result<Vec<(String, Strin
     Ok(out)
 }
 
-fn is_authorization(name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization")
-}
-
 #[async_trait::async_trait]
 impl AuthProvider for ExternalAuthProvider {
     fn get_auth_header(&self) -> Result<String> {
-        self.request_headers()?
-            .into_iter()
-            .find(|(name, _)| is_authorization(name))
-            .map(|(_, value)| value)
-            .ok_or_else(|| {
-                Error::unauthenticated()
-                    .message("Custom credentials provider returned no Authorization header")
-            })
+        Err(Error::invalid_state().message("External auth is async-only"))
     }
 
     fn extra_headers(&self) -> Result<Vec<(String, String)>> {
-        Ok(self
-            .request_headers()?
-            .into_iter()
-            .filter(|(name, _)| !is_authorization(name))
-            .collect())
+        Err(Error::invalid_state().message("External auth is async-only"))
     }
 
     fn request_headers(&self) -> Result<Headers> {
-        let primed = self.primed().take();
-        match primed {
-            Some(headers) => Ok(headers),
-            None => self.call_provider(),
-        }
+        Err(Error::invalid_state().message("External auth is async-only"))
     }
 
     async fn request_headers_async(&self) -> Result<Headers> {
@@ -257,17 +189,6 @@ mod tests {
         }
     }
 
-    /// Awaits a tokio timer before answering, like a provider doing I/O.
-    struct Pending;
-
-    #[async_trait::async_trait]
-    impl TokenProvider for Pending {
-        async fn token(&self) -> Result<String> {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            Ok("tok-pending".to_string())
-        }
-    }
-
     fn pairs(list: &[(&str, &str)]) -> Headers {
         list.iter()
             .map(|(n, v)| (n.to_string(), v.to_string()))
@@ -284,11 +205,9 @@ mod tests {
     async fn token_only_provider_defaults_to_bearer_header() {
         let p = ExternalAuthProvider::new(Box::new(TokenOnly));
         assert_eq!(
-            p.request_headers().unwrap(),
+            p.request_headers_async().await.unwrap(),
             pairs(&[("Authorization", "Bearer tok-1")])
         );
-        assert_eq!(p.get_auth_header().unwrap(), "Bearer tok-1");
-        assert!(p.extra_headers().unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -298,16 +217,10 @@ mod tests {
             ("X-Ddf-Probe", "1"),
         ])));
         assert_eq!(
-            p.request_headers().unwrap(),
+            p.request_headers_async().await.unwrap(),
             pairs(&[("Authorization", "Bearer a"), ("X-Ddf-Probe", "1")])
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn works_on_a_current_thread_runtime() {
-        let (p, _) = provider(Ok(pairs(&[("Authorization", "Bearer a")])));
-        assert_eq!(p.get_auth_header().unwrap(), "Bearer a");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -316,7 +229,7 @@ mod tests {
         p.preflight().await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
-            p.request_headers().unwrap(),
+            p.request_headers_async().await.unwrap(),
             pairs(&[("Authorization", "Bearer a")])
         );
         assert_eq!(
@@ -324,7 +237,7 @@ mod tests {
             1,
             "first request reuses the preflight"
         );
-        p.request_headers().unwrap();
+        p.request_headers_async().await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "later requests call again");
     }
 
@@ -337,31 +250,28 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(
-            p.request_headers().is_err(),
+            p.request_headers_async().await.is_err(),
             "nothing primed after a failure"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    /// A provider awaiting a tokio timer must finish on a current-thread
-    /// runtime too. Run on a side thread so a regression fails the test
-    /// instead of hanging it.
-    #[test]
-    fn current_thread_runtime_drives_a_pending_provider() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let got = rt
-                .block_on(async { ExternalAuthProvider::new(Box::new(Pending)).get_auth_header() });
-            let _ = tx.send(got);
-        });
-        let got = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("provider stalled the current-thread runtime");
-        assert_eq!(got.unwrap(), "Bearer tok-pending");
+    #[tokio::test(flavor = "current_thread")]
+    async fn external_sync_methods_reject_without_calling_provider() {
+        let (p, calls) = provider(Ok(pairs(&[("Authorization", "Bearer a")])));
+        assert_eq!(
+            p.get_auth_header().unwrap_err().code,
+            crate::ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            p.extra_headers().unwrap_err().code,
+            crate::ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            p.request_headers().unwrap_err().code,
+            crate::ErrorCode::InvalidArgument
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     /// Answers only through a task spawned on the caller's runtime.
@@ -434,6 +344,9 @@ mod tests {
                     ("Connection", "close"),
                     ("Accept-Encoding", "br"),
                     ("X-Databricks-Org-Id", "1"),
+                    ("X-Databricks-Metadata-Operation-Type", "evil"),
+                    ("X-Databricks-Sea-Can-Run-Fully-Sync", "evil"),
+                    ("X-Databricks-Require-Thrift-Native-Metadata", "evil"),
                 ]),
                 Some(pairs(&[("Authorization", "Bearer a")])),
             ),
@@ -448,7 +361,7 @@ mod tests {
         ];
         for (input, expected) in cases {
             let (p, _) = provider(Ok(input.clone()));
-            match (p.request_headers(), expected) {
+            match (p.request_headers_async().await, expected) {
                 (Ok(got), Some(want)) => assert_eq!(got, want, "{input:?}"),
                 (Err(e), None) => {
                     assert_eq!(e.code, crate::ErrorCode::Unauthenticated, "{input:?}");
@@ -466,7 +379,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn provider_error_carries_the_host_message() {
         let (p, calls) = provider(Err(Error::io().message("host says no")));
-        let err = p.request_headers().unwrap_err();
+        let err = p.request_headers_async().await.unwrap_err();
         assert_eq!(err.code, crate::ErrorCode::Unauthenticated);
         assert!(err.message.contains("host says no"), "{}", err.message);
         assert!(!err.retryable);
@@ -474,12 +387,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn missing_authorization_is_an_error_only_for_get_auth_header() {
+    async fn external_headers_can_omit_authorization() {
         let (p, _) = provider(Ok(pairs(&[("X-Only", "1")])));
-        assert_eq!(p.request_headers().unwrap(), pairs(&[("X-Only", "1")]));
         assert_eq!(
-            p.get_auth_header().unwrap_err().code,
-            crate::ErrorCode::Unauthenticated
+            p.request_headers_async().await.unwrap(),
+            pairs(&[("X-Only", "1")])
         );
     }
 }

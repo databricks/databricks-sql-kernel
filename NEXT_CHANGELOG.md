@@ -31,6 +31,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
   allowed directories. A transfer fails after `HttpConfig::request_timeout`
   without progress. On Unix a GET can also write into an existing pipe or
   character device as the download arrives.
+- Configure the Arrow result LZ4 session default with `ResultConfig.lz4_compression_enabled`
+  (client config key `lz4_compression_enabled`) and override it with `StatementSpec::lz4_compression`.
+  ADBC exposes the default through `adbc.databricks.enable_query_result_lz4_compression`.
 
 ### Changed
 

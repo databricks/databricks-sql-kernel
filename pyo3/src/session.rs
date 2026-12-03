@@ -558,6 +558,46 @@ impl Session {
                 ));
             }
         };
+        if resolved_auth_type == "external" {
+            let conflicts = [
+                ("access_token", access_token.is_some()),
+                ("client_id", client_id.is_some()),
+                ("client_secret", client_secret.is_some()),
+                ("oauth_scopes", oauth_scopes.is_some()),
+                ("token_url", token_url.is_some()),
+                ("redirect_ports", redirect_ports.is_some()),
+                (
+                    "oauth_callback_timeout_secs",
+                    oauth_callback_timeout_secs.is_some(),
+                ),
+                ("jwt_key_file", jwt_key_file.is_some()),
+                ("jwt_kid", jwt_kid.is_some()),
+                ("jwt_passphrase", jwt_passphrase.is_some()),
+                ("jwt_algorithm", jwt_algorithm.is_some()),
+                (
+                    "identity_federation_client_id",
+                    identity_federation_client_id.is_some(),
+                ),
+                ("azure_client_id", azure_client_id.is_some()),
+                ("azure_client_secret", azure_client_secret.is_some()),
+                ("azure_tenant_id", azure_tenant_id.is_some()),
+                (
+                    "azure_workspace_resource_id",
+                    azure_workspace_resource_id.is_some(),
+                ),
+                ("token_cache_enabled", token_cache_enabled.is_some()),
+                ("token_cache_passphrase", token_cache_passphrase.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(name, present)| present.then_some(name))
+            .collect::<Vec<_>>();
+            if !conflicts.is_empty() {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "auth_type='external' cannot be combined with {}",
+                    conflicts.join(", ")
+                )));
+            }
+        }
         let oauth = OAuthParams {
             client_id,
             client_secret,

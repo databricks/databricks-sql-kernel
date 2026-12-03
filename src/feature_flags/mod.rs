@@ -625,47 +625,9 @@ mod tests {
     /// feature-flag GET too, keeping the provider's own multiple values.
     #[tokio::test]
     async fn auth_headers_replace_same_named_custom_headers() {
-        #[derive(Debug)]
-        struct FixedAuthHeaders(Vec<(String, String)>);
+        use crate::auth::test_headers::{collision_cases, FixedAuthHeaders};
 
-        impl AuthProvider for FixedAuthHeaders {
-            fn get_auth_header(&self) -> Result<String> {
-                unreachable!("request_headers() is overridden")
-            }
-
-            fn request_headers(&self) -> Result<Vec<(String, String)>> {
-                Ok(self.0.clone())
-            }
-        }
-
-        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
-            list.iter()
-                .map(|(n, v)| (n.to_string(), v.to_string()))
-                .collect()
-        };
-        // (custom headers, auth headers, expected values per header name)
-        let cases = [
-            (
-                pairs(&[("X-Credential", "old"), ("X-Static", "keep")]),
-                pairs(&[("Authorization", "Bearer t"), ("x-credential", "fresh")]),
-                vec![
-                    ("x-credential", vec!["fresh"]),
-                    ("authorization", vec!["Bearer t"]),
-                    ("x-static", vec!["keep"]),
-                ],
-            ),
-            (
-                pairs(&[("x-token", "stale")]),
-                pairs(&[("X-Token", "new")]),
-                vec![("x-token", vec!["new"]), ("authorization", vec![])],
-            ),
-            (
-                pairs(&[("X-Multi", "stale")]),
-                pairs(&[("X-Multi", "a"), ("x-multi", "b")]),
-                vec![("x-multi", vec!["a", "b"])],
-            ),
-        ];
-        for (custom, auth, expected) in cases {
+        for (custom, auth, expected) in collision_cases() {
             let http_client = Arc::new(
                 DatabricksHttpClient::new(
                     HttpClientConfig {
