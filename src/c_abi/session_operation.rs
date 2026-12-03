@@ -119,9 +119,11 @@ async fn open(config: KernelSessionConfig, setup: OpenSetup) -> Result<Option<Se
         for (keyword, value) in [("CATALOG", setup.catalog), ("SCHEMA", setup.schema)] {
             if let Some(value) = value.filter(|v| !v.is_empty()) {
                 if let Err(error) = run_use(&session, keyword, &value).await {
-                    if error.code != ErrorCode::NotFound
-                        && !matches!(error.sql_state.as_deref(), Some("42704" | "42P01" | "42S02"))
-                    {
+                    let not_found = match error.sql_state.as_deref() {
+                        Some(state) => matches!(state, "42704" | "42P01" | "42S02"),
+                        None => error.code == ErrorCode::NotFound,
+                    };
+                    if !not_found {
                         return Err(error);
                     }
                     tracing::warn!("Requested {keyword} was not found; continuing with the session default: {error}");

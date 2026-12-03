@@ -110,6 +110,25 @@ fn success() -> ResponseTemplate {
         .set_body_json(json!({"statement_id":"stmt-test", "status":{"state":"CLOSED"}}))
 }
 
+async fn mount_held_get(server: &MockServer, released: &Arc<AtomicBool>) {
+    let gate = Arc::clone(released);
+    Mock::given(method("GET")).and(path("/api/2.0/sql/statements/held"))
+        .respond_with(move |_: &Request| ResponseTemplate::new(200).set_body_json(json!({"statement_id":"held", "status":{"state":if gate.load(Ordering::Acquire) {"CLOSED"} else {"RUNNING"}}})))
+        .mount(server).await;
+}
+
+fn submitted_sql(rt: &tokio::runtime::Runtime, server: &MockServer) -> Vec<String> {
+    requests(rt, server, "POST", STATEMENTS)
+        .iter()
+        .map(|r| {
+            r.body_json::<serde_json::Value>().unwrap()["statement"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
 unsafe fn open(server: &MockServer, ignore: bool) -> *mut kernel_session_t {
     let mut op = ptr::null_mut();
     assert_eq!(
@@ -131,16 +150,20 @@ fn open_owns_setup_runs_in_order_and_takes_session_once() {
     let (rt, server) = server();
     let released = Arc::new(AtomicBool::new(false));
     rt.block_on(async {
-        Mock::given(method("POST")).and(path(STATEMENTS))
+        Mock::given(method("POST"))
+            .and(path(STATEMENTS))
             .respond_with(|r: &Request| {
-                if r.body_json::<serde_json::Value>().unwrap()["statement"] == "USE CATALOG `ca``t`" {
-                    ResponseTemplate::new(200).set_body_json(json!({"statement_id":"held", "status":{"state":"RUNNING"}}))
-                } else { success() }
-            }).mount(&server).await;
-        let gate = Arc::clone(&released);
-        Mock::given(method("GET")).and(path("/api/2.0/sql/statements/held"))
-            .respond_with(move |_: &Request| ResponseTemplate::new(200).set_body_json(json!({"statement_id":"held", "status":{"state":if gate.load(Ordering::Acquire) {"CLOSED"} else {"RUNNING"}}})))
-            .mount(&server).await;
+                if r.body_json::<serde_json::Value>().unwrap()["statement"] == "USE CATALOG `ca``t`"
+                {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"statement_id":"held", "status":{"state":"RUNNING"}}))
+                } else {
+                    success()
+                }
+            })
+            .mount(&server)
+            .await;
+        mount_held_get(&server, &released).await;
     });
     unsafe {
         let catalog = CString::new("ca`t").unwrap();
@@ -190,15 +213,7 @@ fn open_owns_setup_runs_in_order_and_takes_session_once() {
             Code::Success
         );
         assert!(!autocommit);
-        let sql: Vec<_> = requests(&rt, &server, "POST", STATEMENTS)
-            .iter()
-            .map(|r| {
-                r.body_json::<serde_json::Value>().unwrap()["statement"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
+        let sql = submitted_sql(&rt, &server);
         assert_eq!(
             sql,
             [
@@ -225,17 +240,28 @@ fn open_owns_setup_runs_in_order_and_takes_session_once() {
 
 #[test]
 fn setup_not_found_is_best_effort_but_other_errors_close_and_repeat_on_caller_thread() {
-    for (state, expected) in [
-        ("42P01", Code::Success),
-        ("42704", Code::Success),
-        ("42S02", Code::Success),
-        ("42501", Code::SqlError),
+    let failed = |state| {
+        ResponseTemplate::new(200).set_body_json(json!({"statement_id":"failed", "status":{"state":"FAILED", "sql_state":state, "error":{"error_code":"TEST_ERROR", "message":"setup failed"}}}))
+    };
+    for (response, expected) in [
+        (failed("42P01"), Code::Success),
+        (failed("42704"), Code::Success),
+        (failed("42S02"), Code::Success),
+        (failed("42501"), Code::SqlError),
+        (
+            ResponseTemplate::new(404).set_body_json(
+                json!({"error_code":"TEST_ERROR", "message":"setup failed", "sql_state":"42501"}),
+            ),
+            Code::NotFound,
+        ),
     ] {
         let (rt, server) = server();
         rt.block_on(async {
-            Mock::given(method("POST")).and(path(STATEMENTS))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"statement_id":"failed", "status":{"state":"FAILED", "sql_state":state, "error":{"error_code":"TEST_ERROR", "message":"setup failed"}}})))
-                .mount(&server).await;
+            Mock::given(method("POST"))
+                .and(path(STATEMENTS))
+                .respond_with(response)
+                .mount(&server)
+                .await;
         });
         unsafe {
             let setup = KernelSessionOpenSetup {
@@ -315,15 +341,19 @@ fn fixed_controls_own_catalog_and_preserve_transaction_noops() {
                 assert_eq!(terminal(op), Code::Success);
                 assert_eq!(kernel_session_operation_close(op), Code::Success);
             }
-            let mut op = ptr::null_mut();
+            let mut op = ptr::dangling_mut();
             assert_eq!(
                 kernel_session_control_submit(session, u32::MAX, ptr::null(), &mut op),
                 Code::InvalidArgument
             );
+            assert!(op.is_null());
+            op = ptr::dangling_mut();
             assert_eq!(
                 kernel_session_control_submit(session, 4, ptr::null(), &mut op),
                 Code::InvalidArgument
             );
+            assert!(op.is_null());
+            op = ptr::dangling_mut();
             assert_eq!(
                 kernel_session_control_submit(session, 0, c"unexpected".as_ptr(), &mut op),
                 Code::InvalidArgument
@@ -331,15 +361,7 @@ fn fixed_controls_own_catalog_and_preserve_transaction_noops() {
             assert!(op.is_null());
             assert_eq!(kernel_session_close(session), Code::Success);
         }
-        let sql: Vec<_> = requests(&rt, &server, "POST", STATEMENTS)
-            .iter()
-            .map(|r| {
-                r.body_json::<serde_json::Value>().unwrap()["statement"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
+        let sql = submitted_sql(&rt, &server);
         if ignore {
             assert_eq!(sql, ["USE CATALOG `ne``w`"]);
         } else {
@@ -362,13 +384,15 @@ fn closing_running_open_detaches_without_aborting_and_cleans_untaken_session() {
     let (rt, server) = server();
     let released = Arc::new(AtomicBool::new(false));
     rt.block_on(async {
-        Mock::given(method("POST")).and(path(STATEMENTS))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"statement_id":"held", "status":{"state":"RUNNING"}})))
-            .mount(&server).await;
-        let gate = Arc::clone(&released);
-        Mock::given(method("GET")).and(path("/api/2.0/sql/statements/held"))
-            .respond_with(move |_: &Request| ResponseTemplate::new(200).set_body_json(json!({"statement_id":"held", "status":{"state":if gate.load(Ordering::Acquire) {"CLOSED"} else {"RUNNING"}}})))
-            .mount(&server).await;
+        Mock::given(method("POST"))
+            .and(path(STATEMENTS))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"statement_id":"held", "status":{"state":"RUNNING"}})),
+            )
+            .mount(&server)
+            .await;
+        mount_held_get(&server, &released).await;
     });
     unsafe {
         let setup = KernelSessionOpenSetup {
@@ -392,29 +416,37 @@ fn closing_running_open_detaches_without_aborting_and_cleans_untaken_session() {
 }
 
 #[test]
-fn invalid_arguments_consume_owned_inputs_and_clear_outputs() {
+fn invalid_arguments_are_rejected_and_writable_operation_outputs_are_cleared() {
     unsafe {
-        let mut op = ptr::null_mut();
+        let mut op = ptr::dangling_mut();
         assert_eq!(
             kernel_session_open_submit(ptr::null_mut(), ptr::null(), &mut op),
             Code::InvalidArgument
         );
+        assert!(op.is_null());
         let mut config = ptr::null_mut();
         assert_eq!(kernel_session_config_new(&mut config), Code::Success);
         assert_eq!(
             kernel_session_open_submit(config, ptr::null(), ptr::null_mut()),
             Code::InvalidArgument
         );
+        op = ptr::dangling_mut();
         assert_eq!(
             kernel_session_close_submit(ptr::null_mut(), &mut op),
             Code::InvalidArgument
         );
+        assert!(op.is_null());
         assert_eq!(
             kernel_session_operation_close(ptr::null_mut()),
             Code::InvalidArgument
         );
         assert_eq!(
             kernel_session_operation_poll(ptr::null_mut(), ptr::null_mut()),
+            Code::InvalidArgument
+        );
+        let mut done = true;
+        assert_eq!(
+            kernel_session_operation_poll(ptr::null_mut(), &mut done),
             Code::InvalidArgument
         );
     }
