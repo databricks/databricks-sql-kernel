@@ -446,6 +446,51 @@ pub unsafe extern "C" fn kernel_statement_set_query_tags(
     })
 }
 
+/// Set the Volume transfer options for later executions of `stmt`; see
+/// `StatementSpec::volume`. With them, executing a Volume PUT, GET or REMOVE
+/// also runs its file transfer, and the execution fails if the transfer does.
+/// `allowed_paths_json` is a JSON array of the local directories a transfer may
+/// use; NULL clears the options, so a Volume statement returns its instruction
+/// row without transferring. The options survive [`kernel_statement_set_sql`].
+/// This API takes no upload bytes, so `PUT '__input_stream__'` fails.
+///
+/// # Safety
+/// `stmt` must be a live statement handle; `allowed_paths_json` must be NULL or
+/// a NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_statement_set_volume_options(
+    stmt: *mut kernel_statement_t,
+    allowed_paths_json: *const c_char,
+    remove_not_found_is_success: bool,
+) -> KernelStatusCode {
+    with_statement(stmt, |stmt| {
+        let json = (!allowed_paths_json.is_null()).then(|| CStr::from_ptr(allowed_paths_json));
+        let options = volume_options(json, remove_not_found_is_success)?;
+        stmt.spec().volume(options);
+        Ok(())
+    })
+}
+
+fn volume_options(
+    allowed_paths_json: Option<&CStr>,
+    remove_not_found_is_success: bool,
+) -> Result<Option<crate::VolumeOptions>, Error> {
+    let Some(json) = allowed_paths_json else {
+        return Ok(None);
+    };
+    let roots = json
+        .to_str()
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<std::path::PathBuf>>(text).ok())
+        .ok_or_else(|| {
+            Error::invalid_argument().message("allowed_paths_json must be a JSON array of strings")
+        })?;
+    Ok(Some(crate::VolumeOptions::new(
+        roots,
+        remove_not_found_is_success,
+    )))
+}
+
 // ─── Execute (sync) ──────────────────────────────────────────────────────────
 
 /// Wait-for-result execution. Auto-cancels + closes any prior executed
@@ -816,6 +861,37 @@ pub unsafe extern "C" fn kernel_executed_statement_num_modified_rows(
         return -1;
     }
     handle.exec.num_modified_rows().unwrap_or(-1)
+}
+
+/// Whether the server marked the statement as a Volume PUT, GET or REMOVE.
+///
+/// # Safety
+/// `exec` must be a live executed handle and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_executed_statement_is_volume_operation(
+    exec: *const kernel_executed_statement_t,
+    out: *mut bool,
+) -> KernelStatusCode {
+    catch_ffi(|| {
+        let Some(handle) = (exec as *const ExecutedHandle).as_ref() else {
+            return store_invalid_arg(
+                "kernel_executed_statement_is_volume_operation: exec must not be null",
+            );
+        };
+        if out.is_null() {
+            return store_invalid_arg(
+                "kernel_executed_statement_is_volume_operation: out must not be null",
+            );
+        }
+        if !handle.exec.is_valid() {
+            return store_and_code(Error::new(
+                crate::kernel_error::ErrorCode::InvalidStatementHandle,
+                "executed statement was invalidated by a re-execute or close on its parent statement",
+            ));
+        }
+        std::ptr::write(out, handle.exec.result_stream().is_volume_operation());
+        KernelStatusCode::Success
+    })
 }
 
 /// The server statement (query) id of a successfully executed statement, as a
@@ -1271,6 +1347,29 @@ mod tests {
         // `statement::mutable`.)
         let rc =
             unsafe { kernel_statement_set_query_tags(std::ptr::null_mut(), c"team:eng".as_ptr()) };
+        assert_eq!(rc, KernelStatusCode::InvalidArgument);
+    }
+
+    #[test]
+    fn volume_options_parse_a_json_array_of_directories() {
+        let options = volume_options(Some(cr#"["/data","/tmp"]"#), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            options.allowed_paths,
+            ["/data", "/tmp"].map(std::path::PathBuf::from)
+        );
+        assert!(options.remove_not_found_is_success);
+        assert!(volume_options(None, false).unwrap().is_none());
+        for invalid in [c"/data", cr#"{"path":"/data"}"#] {
+            assert_eq!(
+                volume_options(Some(invalid), false).unwrap_err().code,
+                crate::ErrorCode::InvalidArgument
+            );
+        }
+        let rc = unsafe {
+            kernel_statement_set_volume_options(std::ptr::null_mut(), c"[]".as_ptr(), false)
+        };
         assert_eq!(rc, KernelStatusCode::InvalidArgument);
     }
 

@@ -31,6 +31,12 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - Configure the Arrow result LZ4 session default with `ResultConfig.lz4_compression_enabled`
   (client config key `lz4_compression_enabled`) and override it with `StatementSpec::lz4_compression`.
   ADBC exposes the default through `adbc.databricks.enable_query_result_lz4_compression`.
+- C ABI: `kernel_statement_set_volume_options`, the
+  `kernel_*_is_volume_operation` flags, and `kernel_get_last_error_code` /
+  `_local_os_error` / `_local_path`.
+- ADBC: the `adbc.databricks.statement.staging_allowed_local_paths` statement
+  option runs Volume transfers. The driver takes no upload bytes, so a
+  `PUT '__input_stream__'` fails with `InvalidArguments`.
 
 ### Changed
 

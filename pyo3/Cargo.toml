@@ -83,6 +83,7 @@ pyo3 = { version = "0.29", features = ["abi3-py39"] }
 
 # Multi-thread runtime — one per Session, owned on the Rust side.
 tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio-util = "0.7"
 
 # Arrow handoff. Pinned to 59 to match the kernel's arrow-* deps so we
 # share the same RecordBatch / Schema types and never have to convert.

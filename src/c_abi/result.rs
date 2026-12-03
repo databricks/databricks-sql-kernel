@@ -623,6 +623,33 @@ pub unsafe extern "C" fn kernel_result_stream_canceller_cancel(
     })
 }
 
+/// Whether the server marked this result as a Volume PUT, GET or REMOVE.
+///
+/// # Safety
+/// `stream` must be a live handle with no other call in flight on it, and
+/// `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_result_stream_is_volume_operation(
+    stream: *const kernel_result_stream_t,
+    out: *mut bool,
+) -> KernelStatusCode {
+    catch_ffi(|| {
+        if stream.is_null() || out.is_null() {
+            return store_invalid_arg("kernel_result_stream_is_volume_operation: null pointer");
+        }
+        let p = stream as *const ResultStreamInner;
+        let marked = match &*std::ptr::addr_of!((*p).shape) {
+            ResultStreamShape::Owned { stream, .. } => stream.is_volume_operation(),
+            ResultStreamShape::Executed { exec, valid } => match executed_ref(*exec, valid) {
+                Ok(exec) => exec.result_stream().is_volume_operation(),
+                Err(code) => return code,
+            },
+        };
+        std::ptr::write(out, marked);
+        KernelStatusCode::Success
+    })
+}
+
 /// Free a result-stream canceller handle. Does not touch the originating stream.
 /// Drives no RPC (only drops the box), so its order relative to
 /// `kernel_result_stream_close` is free.
