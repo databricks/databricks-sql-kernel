@@ -1123,7 +1123,8 @@ pub enum ProxyAuth {
     /// Basic credentials from the URL or `username` / `password`, or none.
     #[default]
     Default,
-    /// Kerberos via the platform GSSAPI (MIT or Heimdal) or Windows SSPI,
+    /// Kerberos via MIT GSSAPI on Linux (`libgssapi_krb5.so.2`, loaded only
+    /// when a token is needed), GSS.framework on macOS or SSPI on Windows,
     /// using the caller's ambient credentials (credential cache or logon
     /// session). No password, keytab or delegation. The target is
     /// `<service>/<host>[@<realm>]`, by default `HTTP/<proxy host>` in the

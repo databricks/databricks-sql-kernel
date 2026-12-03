@@ -170,9 +170,12 @@ jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"]
 pkcs8 = { version = "0.10", features = ["encryption", "pem", "std"] }            # PKCS#8 PEM parsing + PBES2 passphrase decryption
 
 # Kerberos/SPNEGO (`Proxy-Authorization: Negotiate`) proxy auth, behind the
-# non-default `proxy-negotiate` feature. MIT GSSAPI or Heimdal via
-# `libgssapi` on Unix (dynamically links `libgssapi_krb5`; building needs
-# the GSSAPI headers and libclang), SSPI on Windows. MIT.
+# non-default `proxy-negotiate` feature, on macOS (GSS.framework; building
+# needs libclang) and Windows (SSPI), whose libraries ship with the OS. Linux
+# and other Unix load MIT GSSAPI (`libgssapi_krb5.so.2`) at run time instead
+# (`src/client/gssapi_runtime.rs`), so they link no GSSAPI library and need
+# no GSSAPI headers to build. MIT.
+[target.'cfg(any(windows, target_vendor = "apple"))'.dependencies]
 cross-krb5 = { version = "0.5", optional = true, default-features = false }
 
 # Windows CryptoAPI for TLS certificate revocation (`src/client/tls_revocation.rs`).
@@ -254,9 +257,10 @@ tls-rustls = [
     "dep:webpki-roots",
     "dep:rustls-native-certs",
 ]
-# Kerberos token generation for `ProxyAuth::Negotiate`. Off by default so
-# default builds link no GSSAPI library; without it `Negotiate` is rejected
-# as unsupported. `ProxyAuth::NegotiateCallback` works either way.
+# Kerberos token generation for `ProxyAuth::Negotiate`; without it `Negotiate`
+# is rejected as unsupported. On Linux the feature adds no link dependency:
+# MIT GSSAPI is loaded only when a token is needed (see `cross-krb5` above).
+# `ProxyAuth::NegotiateCallback` works either way.
 proxy-negotiate = ["dep:cross-krb5"]
 
 [lib]

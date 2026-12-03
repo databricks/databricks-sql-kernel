@@ -155,19 +155,38 @@ fn target_name(
 
 #[cfg(feature = "proxy-negotiate")]
 fn kerberos_token(target: &str) -> Result<Vec<u8>> {
-    // Ambient credentials (`None` principal); no delegation. Unix sends a
-    // raw Kerberos token (accepted under `Negotiate` by MIT/Heimdal
-    // acceptors); Windows uses the SSPI Negotiate package.
+    platform_token(target).map_err(|e| {
+        Error::unauthenticated().message(format!(
+            "Negotiate proxy authentication failed: no Kerberos token for {target}: {e}"
+        ))
+    })
+}
+
+/// Linux and other non-Apple Unix: MIT GSSAPI, loaded at run time only when
+/// a token is needed, so the binary does not depend on it. A raw Kerberos
+/// token, accepted under `Negotiate` by MIT and Heimdal acceptors.
+#[cfg(all(feature = "proxy-negotiate", unix, not(target_vendor = "apple")))]
+fn platform_token(target: &str) -> std::result::Result<Vec<u8>, String> {
+    super::gssapi_runtime::initial_token(target)
+}
+
+/// macOS (GSS.framework, a raw Kerberos token) and Windows (the SSPI
+/// Negotiate package), linked through cross-krb5; both ship with the OS.
+/// Ambient credentials (`None` principal); no delegation.
+#[cfg(all(feature = "proxy-negotiate", any(windows, target_vendor = "apple")))]
+fn platform_token(target: &str) -> std::result::Result<Vec<u8>, String> {
     #[cfg(windows)]
     let flags = cross_krb5::InitiateFlags::NEGOTIATE_TOKEN;
     #[cfg(not(windows))]
     let flags = cross_krb5::InitiateFlags::empty();
-    let (_pending, token) = cross_krb5::ClientCtx::new(flags, None, target, None).map_err(|e| {
-        Error::unauthenticated().message(format!(
-            "Negotiate proxy authentication failed: no Kerberos token for {target}: {e:#}"
-        ))
-    })?;
+    let (_pending, token) =
+        cross_krb5::ClientCtx::new(flags, None, target, None).map_err(|e| format!("{e:#}"))?;
     Ok(token.to_vec())
+}
+
+#[cfg(all(feature = "proxy-negotiate", not(any(unix, windows))))]
+fn platform_token(_target: &str) -> std::result::Result<Vec<u8>, String> {
+    Err("Kerberos is not supported on this platform".to_string())
 }
 
 /// Whether a request failed because the proxy answered `CONNECT` with 407.
