@@ -173,12 +173,13 @@ jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"]
 pkcs8 = { version = "0.10", features = ["encryption", "pem", "std"] }            # PKCS#8 PEM parsing + PBES2 passphrase decryption
 
 # Kerberos/SPNEGO (`Proxy-Authorization: Negotiate`) proxy auth, behind the
-# non-default `proxy-negotiate` feature, on macOS (GSS.framework; building
-# needs libclang) and Windows (SSPI), whose libraries ship with the OS. Linux
-# and other Unix load MIT GSSAPI (`libgssapi_krb5.so.2`) at run time instead
-# (`src/client/gssapi_runtime.rs`), so they link no GSSAPI library and need
+# non-default `proxy-negotiate` feature. Non-Linux platforms use cross-krb5:
+# GSS.framework on macOS (building needs libclang), SSPI on Windows, and
+# system GSSAPI on other Unix, including BSDs, illumos and Android. Only Linux
+# loads MIT GSSAPI (`libgssapi_krb5.so.2`) at run time instead
+# (`src/client/gssapi_runtime.rs`), so Linux links no GSSAPI library and needs
 # no GSSAPI headers to build. MIT.
-[target.'cfg(any(windows, target_vendor = "apple"))'.dependencies]
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 cross-krb5 = { version = "0.5", optional = true, default-features = false }
 
 # Windows CryptoAPI for TLS certificate revocation (`src/client/tls_revocation.rs`).

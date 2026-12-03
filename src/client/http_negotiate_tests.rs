@@ -477,6 +477,10 @@ async fn negotiate_first_token_times_out() {
         Err(e) => e,
     };
     assert_eq!(err.code, ErrorCode::Timeout, "{}", err.message);
+    assert!(
+        !err.retryable,
+        "token timeouts must not start more blocking calls"
+    );
     assert!(err.message.contains("no token within"), "{}", err.message);
     assert!(
         started.elapsed() < Duration::from_secs(1),
@@ -517,12 +521,71 @@ async fn negotiate_session_open_reports_a_token_timeout() {
         .map(|_| ())
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Timeout, "{}", err.message);
+    assert!(
+        !err.retryable,
+        "token timeouts must not start more blocking calls"
+    );
     assert!(err.message.contains("no token within"), "{}", err.message);
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "{:?}",
         started.elapsed()
     );
+}
+
+/// The probe shares its timeout between a new token and the GET rather than
+/// letting each spend a full request timeout.
+#[tokio::test]
+async fn negotiate_probe_deadline_spans_token_and_request() {
+    let proxy = StubProxy::start(false, Duration::from_millis(1500)).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut client = slow_token_client(&proxy, &calls, false, Duration::from_secs(1)).unwrap();
+    let budget = Duration::from_secs(2);
+    client.config.read_timeout = budget;
+    let started = tokio::time::Instant::now();
+    let err = client
+        .first_redirect_location("https://origin.test/aad/auth")
+        .await
+        .expect_err("the token and origin delays together exceed the request timeout");
+    assert_eq!(err.code, ErrorCode::NetworkError, "{}", err.message);
+    assert!(
+        err.message
+            .starts_with("Redirect-probe request to https://origin.test/aad/auth failed:"),
+        "{}",
+        err.message
+    );
+    assert!(started.elapsed() < budget + Duration::from_millis(1500));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let seen = proxy.seen.lock().unwrap();
+    assert_eq!(seen.connects.len(), 1);
+    assert_eq!(
+        seen.requests.len(),
+        1,
+        "the token was ready before the deadline"
+    );
+    assert_negotiate_only(&seen);
+}
+
+#[tokio::test]
+async fn negotiate_probe_token_timeout_is_not_retryable() {
+    let proxy = StubProxy::start(false, Duration::ZERO).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut client = slow_token_client(&proxy, &calls, false, Duration::from_secs(2)).unwrap();
+    client.config.read_timeout = Duration::from_millis(100);
+    let started = tokio::time::Instant::now();
+    let err = client
+        .first_redirect_location("https://origin.test/aad/auth")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Timeout);
+    assert!(!err.retryable);
+    assert_eq!(
+        err.message,
+        "Negotiate proxy authentication timed out: no token within the 100ms request timeout"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(proxy.seen.lock().unwrap().connects.is_empty());
 }
 
 /// An extreme request timeout (`Duration::MAX`) does not overflow the
@@ -550,6 +613,11 @@ async fn negotiate_extreme_timeout_does_not_overflow() {
         get(&client, "https://origin.test/probe").await.unwrap(),
         200
     );
+    assert!(client
+        .first_redirect_location("https://origin.test/aad/auth")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -824,6 +892,7 @@ async fn negotiate_deadline_spans_redirects_token_and_body() {
             }
             Err(e) => {
                 assert_eq!(e.code, ErrorCode::Timeout, "{name}: {}", e.message);
+                assert!(!e.retryable, "{name}: token timeouts must not be retried");
                 assert!(e.message.contains("fresh token"), "{name}: {}", e.message);
                 Err("token timed out".to_string())
             }

@@ -31,7 +31,7 @@
 //! [`transport`]: self::transport
 //! [`sea`]: self::sea
 
-#[cfg(all(feature = "proxy-negotiate", unix, not(target_vendor = "apple")))]
+#[cfg(all(feature = "proxy-negotiate", target_os = "linux"))]
 mod gssapi_runtime;
 pub mod http;
 pub(crate) mod proxy_negotiate;

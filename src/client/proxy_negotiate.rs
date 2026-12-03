@@ -87,7 +87,7 @@ impl NegotiateSource {
         };
         // IPv6 literals keep their URL brackets in `host_str`.
         let proxy_host = proxy_host.trim_start_matches('[').trim_end_matches(']');
-        let target = target_name(service, host, realm, proxy_host);
+        let target = target_name(service, host, realm, proxy_host)?;
         #[cfg(feature = "proxy-negotiate")]
         {
             Ok(Some(NegotiateSource::Kerberos { target }))
@@ -134,7 +134,14 @@ fn target_name(
     host: &Option<String>,
     realm: &Option<String>,
     proxy_host: &str,
-) -> String {
+) -> Result<String> {
+    for (field, value) in [("service", service), ("host", host), ("realm", realm)] {
+        if value.as_deref().is_some_and(|v| v.contains('\0')) {
+            return Err(Error::invalid_argument().message(format!(
+                "Negotiate proxy authentication {field} must not contain NUL bytes"
+            )));
+        }
+    }
     let pick = |v: &Option<String>| {
         v.as_deref()
             .map(str::trim)
@@ -150,7 +157,7 @@ fn target_name(
         target.push('@');
         target.push_str(&realm);
     }
-    target
+    Ok(target)
 }
 
 #[cfg(feature = "proxy-negotiate")]
@@ -162,18 +169,23 @@ fn kerberos_token(target: &str) -> Result<Vec<u8>> {
     })
 }
 
-/// Linux and other non-Apple Unix: MIT GSSAPI, loaded at run time only when
-/// a token is needed, so the binary does not depend on it. A raw Kerberos
-/// token, accepted under `Negotiate` by MIT and Heimdal acceptors.
-#[cfg(all(feature = "proxy-negotiate", unix, not(target_vendor = "apple")))]
+/// Linux: MIT GSSAPI, loaded at run time only when a token is needed, so the
+/// binary does not depend on it. A raw Kerberos token, accepted under
+/// `Negotiate` by MIT and Heimdal acceptors.
+#[cfg(all(feature = "proxy-negotiate", target_os = "linux"))]
 fn platform_token(target: &str) -> std::result::Result<Vec<u8>, String> {
     super::gssapi_runtime::initial_token(target)
 }
 
-/// macOS (GSS.framework, a raw Kerberos token) and Windows (the SSPI
-/// Negotiate package), linked through cross-krb5; both ship with the OS.
+/// Non-Linux platforms, linked through cross-krb5: macOS (GSS.framework),
+/// Windows (the SSPI Negotiate package), and system GSSAPI on other Unix
+/// (including BSDs, illumos and Android). Unix sends a raw Kerberos token.
 /// Ambient credentials (`None` principal); no delegation.
-#[cfg(all(feature = "proxy-negotiate", any(windows, target_vendor = "apple")))]
+#[cfg(all(
+    feature = "proxy-negotiate",
+    not(target_os = "linux"),
+    any(unix, windows)
+))]
 fn platform_token(target: &str) -> std::result::Result<Vec<u8>, String> {
     #[cfg(windows)]
     let flags = cross_krb5::InitiateFlags::NEGOTIATE_TOKEN;
@@ -393,8 +405,27 @@ mod tests {
                 &to_owned(host),
                 &to_owned(realm),
                 "proxy.corp",
-            );
+            )
+            .unwrap();
             assert_eq!(target, expected);
+        }
+    }
+
+    #[test]
+    fn nul_in_kerberos_target_components_is_invalid_before_io() {
+        for (field, auth) in [
+            ("service", kerberos(Some("HTTP\0suffix"), None, None)),
+            ("host", kerberos(None, Some("proxy.test\0suffix"), None)),
+            ("realm", kerberos(None, None, Some("REALM\0suffix"))),
+        ] {
+            let error = NegotiateSource::resolve(Some("http://proxy.test:3128"), None, None, &auth)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert!(!error.retryable);
+            assert_eq!(
+                error.message,
+                format!("Negotiate proxy authentication {field} must not contain NUL bytes")
+            );
         }
     }
 

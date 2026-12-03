@@ -1128,11 +1128,13 @@ pub enum ProxyAuth {
     #[default]
     Default,
     /// Kerberos via MIT GSSAPI on Linux (`libgssapi_krb5.so.2`, loaded only
-    /// when a token is needed), GSS.framework on macOS or SSPI on Windows,
-    /// using the caller's ambient credentials (credential cache or logon
+    /// when a token is needed). Non-Linux platforms link through cross-krb5:
+    /// GSS.framework on macOS, SSPI on Windows, and system GSSAPI on other
+    /// Unix (including BSDs, illumos and Android). Uses the caller's ambient
+    /// credentials (credential cache or logon
     /// session). No password, keytab or delegation. The target is
     /// `<service>/<host>[@<realm>]`, by default `HTTP/<proxy host>` in the
-    /// default realm. On Linux and macOS the token is a raw Kerberos token,
+    /// default realm. On Unix the token is a raw Kerberos token,
     /// which MIT and Heimdal acceptors (such as squid's
     /// `negotiate_kerberos_auth`) accept under `Negotiate`; a proxy that
     /// accepts only SPNEGO-wrapped tokens rejects it with 407. Windows sends

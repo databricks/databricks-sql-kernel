@@ -607,6 +607,10 @@ impl DatabricksHttpClient {
     /// Auth provider must be set separately via `set_auth_provider()` before
     /// calling `execute()`. Use `execute_without_auth()` for requests that
     /// don't need authentication (e.g., OAuth token endpoint calls).
+    ///
+    /// With Negotiate, this creates the first token on the caller's thread
+    /// with no deadline. Async callers should use [`Session::open`](crate::Session::open),
+    /// which creates it off the async workers within the request timeout.
     pub fn new(
         config: HttpClientConfig,
         retry_configs: HashMap<RequestCategory, RetryConfig>,
@@ -617,6 +621,10 @@ impl DatabricksHttpClient {
     /// Like [`Self::new`], with a revocation policy applied to every connection this client
     /// makes. The policy is kept outside [`TlsConfig`], so that struct keeps its published
     /// shape.
+    ///
+    /// With Negotiate, this creates the first token on the caller's thread
+    /// with no deadline. Async callers should use [`Session::open`](crate::Session::open),
+    /// which bounds token creation by the request timeout.
     pub(crate) fn with_revocation(
         mut config: HttpClientConfig,
         retry_configs: HashMap<RequestCategory, RetryConfig>,
@@ -769,10 +777,12 @@ impl DatabricksHttpClient {
             Ok(joined) => joined.map_err(|e| {
                 Error::internal().message(format!("Negotiate token task failed: {e}"))
             })?,
-            Err(_) => Err(Error::timeout().message(format!(
-                "Negotiate proxy authentication timed out: no token within the {budget:?} \
-                 request timeout"
-            ))),
+            Err(_) => Err(Error::timeout()
+                .message(format!(
+                    "Negotiate proxy authentication timed out: no token within the {budget:?} \
+                     request timeout"
+                ))
+                .with_retryable(false)),
         }
     }
 
@@ -1037,6 +1047,10 @@ impl DatabricksHttpClient {
     ///
     /// Convenience method for tests and simple use cases where custom retry
     /// configuration is not needed.
+    ///
+    /// With Negotiate, this creates the first token on the caller's thread
+    /// with no deadline. Async callers should use [`Session::open`](crate::Session::open),
+    /// which bounds token creation by the request timeout.
     pub fn with_default_retry(config: HttpClientConfig) -> Result<Self> {
         use crate::client::retry::build_retry_configs;
         let retry_configs =
@@ -1086,10 +1100,12 @@ impl DatabricksHttpClient {
             Ok(joined) => joined.map_err(|e| {
                 Error::internal().message(format!("Negotiate token task failed: {e}"))
             })?,
-            Err(_) => Err(Error::timeout().message(format!(
-                "Negotiate proxy authentication timed out: no token within the {budget:?} \
-                 request timeout"
-            ))),
+            Err(_) => Err(Error::timeout()
+                .message(format!(
+                    "Negotiate proxy authentication timed out: no token within the {budget:?} \
+                     request timeout"
+                ))
+                .with_retryable(false)),
         }
     }
 
@@ -1254,10 +1270,12 @@ impl DatabricksHttpClient {
                         client = tokio::time::timeout(remaining(), self.rebuild_negotiate_client())
                             .await
                             .map_err(|_| {
-                                Error::timeout().message(format!(
-                                    "Negotiate proxy authentication timed out: no fresh token \
-                                     within the {budget:?} request timeout"
-                                ))
+                                Error::timeout()
+                                    .message(format!(
+                                        "Negotiate proxy authentication timed out: no fresh token \
+                                         within the {budget:?} request timeout"
+                                    ))
+                                    .with_retryable(false)
                             })??;
                         (rebuilt, fresh_token) = (true, true);
                     }
@@ -1351,8 +1369,14 @@ impl DatabricksHttpClient {
     /// discovery is fatal to `Session::open` for a zero-config-tenant
     /// `azure-sp-m2m` caller; the recourse is to re-run with an explicit
     /// `azure_tenant_id` (which skips discovery entirely). A single hop is
-    /// sufficient for discovery, so no retry is attempted here.
+    /// sufficient for discovery, so no retry is attempted here. One request
+    /// timeout covers both token creation and the GET.
     pub async fn first_redirect_location(&self, url: &str) -> Result<Option<String>> {
+        let budget = self.config.read_timeout;
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            .checked_add(budget)
+            .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600));
         let redirect = reqwest::redirect::Policy::none();
         let client = if matches!(self.config.proxy.auth, crate::config::ProxyAuth::Default) {
             Self::build_reqwest_client(
@@ -1371,30 +1395,38 @@ impl DatabricksHttpClient {
                      plain-HTTP tenant-discovery probe",
                 ));
             }
-            let budget = self.config.read_timeout;
-            tokio::time::timeout(budget, self.build_negotiate_client(redirect))
+            tokio::time::timeout_at(deadline, self.build_negotiate_client(redirect))
                 .await
                 .map_err(|_| {
-                    Error::timeout().message(format!(
-                        "Negotiate proxy authentication timed out: no token within the \
-                         {budget:?} request timeout"
-                    ))
+                    Error::timeout()
+                        .message(format!(
+                            "Negotiate proxy authentication timed out: no token within the \
+                             {budget:?} request timeout"
+                        ))
+                        .with_retryable(false)
                 })??
         };
         let negotiate = !matches!(self.config.proxy.auth, crate::config::ProxyAuth::Default);
-        let response = client.get(url).send().await.map_err(|e| {
-            // The probe's client carries a fresh token, so a 407 fails closed
-            // as `send_once` does after its retry.
-            if negotiate && is_proxy_auth_required(&e) {
-                Error::unauthenticated().message(format!(
-                    "Negotiate proxy authentication failed: the proxy rejected a fresh token \
+        // Token creation and the probe share one budget, just as send_once's
+        // token rebuild and request hops do.
+        let response = client
+            .get(url)
+            .timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .send()
+            .await
+            .map_err(|e| {
+                // The probe's client carries a fresh token, so a 407 fails closed
+                // as `send_once` does after its retry.
+                if negotiate && is_proxy_auth_required(&e) {
+                    Error::unauthenticated().message(format!(
+                        "Negotiate proxy authentication failed: the proxy rejected a fresh token \
                      (HTTP 407) on the tenant-discovery probe to {url}"
-                ))
-            } else {
-                Error::network_error()
-                    .message(format!("Redirect-probe request to {url} failed: {e}"))
-            }
-        })?;
+                    ))
+                } else {
+                    Error::network_error()
+                        .message(format!("Redirect-probe request to {url} failed: {e}"))
+                }
+            })?;
         Ok(response
             .headers()
             .get(reqwest::header::LOCATION)

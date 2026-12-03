@@ -1428,6 +1428,10 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.code, ErrorCode::Timeout, "{}", error.message);
+            assert!(
+                !error.retryable,
+                "token timeouts must not start more blocking calls"
+            );
             assert_eq!(error.message,
                 "Negotiate proxy authentication timed out: no token within the 100ms request timeout");
             assert!(

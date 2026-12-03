@@ -102,6 +102,9 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: cargo clippy (proxy-negotiate)
+        run: cargo clippy --all-targets --features proxy-negotiate -- -D warnings
+
   test:
     name: Unit + doc tests
     runs-on:
@@ -130,6 +133,9 @@ jobs:
         # run the v0_*_e2e suites — those are #[ignore]'d and require
         # a live workspace; `rust-e2e.yml` runs them separately.
         run: cargo test --workspace
+
+      - name: cargo test (proxy-negotiate)
+        run: cargo test --lib --features proxy-negotiate
 
   c-abi:
     name: C ABI smoke test
@@ -269,6 +275,10 @@ jobs:
       - name: cargo clippy (tls-rustls, Windows)
         shell: pwsh
         run: cargo clippy -p databricks-sql-kernel --no-default-features --features tls-rustls --all-targets -- -D warnings
+
+      - name: cargo clippy (tls-rustls, proxy-negotiate, Windows)
+        shell: pwsh
+        run: cargo clippy -p databricks-sql-kernel --no-default-features --features tls-rustls,proxy-negotiate --all-targets -- -D warnings
 
       - name: Test client behavior (tls-rustls, Windows)
         shell: pwsh

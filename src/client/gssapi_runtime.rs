@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! MIT Kerberos GSSAPI loaded at run time (Linux and other non-Apple Unix).
+//! MIT Kerberos GSSAPI loaded at run time on Linux only.
 //!
 //! `libgssapi_krb5.so.2` is opened with `dlopen` the first time a Negotiate
 //! token is needed, never at load time. A binary built with the
@@ -25,8 +25,9 @@
 //! name and canonicalized, and the first `gss_init_sec_context` token (raw
 //! krb5, with integrity, mutual authentication and confidentiality
 //! requested). Errors read like libgssapi's: the major status text, then the
-//! minor status in parentheses. macOS (GSS.framework) and Windows (SSPI) ship
-//! their libraries with the OS and keep linking them through `cross-krb5`.
+//! minor status in parentheses. Non-Linux platforms keep linking through
+//! `cross-krb5`: GSS.framework on macOS, SSPI on Windows, and system GSSAPI on
+//! other Unix (including BSDs, illumos and Android).
 
 use std::ffi::{c_int, c_void, CStr};
 use std::ptr;
@@ -497,6 +498,265 @@ mod tests {
             "major status, then the minor in parentheses: {err}"
         );
         assert!(!err.contains("unknown GSSAPI status code"), "{err}");
+    }
+
+    const TEST_REALM: &str = "KERNEL-TEST.INVALID";
+    const CACHE_TEST_CHILD: &str = "DATABRICKS_KERNEL_GSSAPI_CACHE_TEST_CHILD";
+
+    /// DER with lengths sufficient for these small, synthetic tickets.
+    fn der(tag: u8, bytes: &[u8]) -> Vec<u8> {
+        let mut result = vec![tag];
+        if bytes.len() < 128 {
+            result.push(bytes.len() as u8);
+        } else if bytes.len() < 256 {
+            result.extend([0x81, bytes.len() as u8]);
+        } else {
+            let length = u16::try_from(bytes.len()).expect("small test ticket");
+            result.push(0x82);
+            result.extend(length.to_be_bytes());
+        }
+        result.extend(bytes);
+        result
+    }
+
+    fn der_integer(value: u8) -> Vec<u8> {
+        der(0x02, &[value])
+    }
+
+    fn fake_ticket(components: &[&[u8]]) -> Vec<u8> {
+        let names = components
+            .iter()
+            .flat_map(|name| der(0x1b, name))
+            .collect::<Vec<_>>();
+        let principal = der(
+            0x30,
+            &[der(0xa0, &der_integer(2)), der(0xa1, &der(0x30, &names))].concat(),
+        );
+        // AES256 ciphertext is deliberately fake: an initiator copies the
+        // ticket into its AP-REQ without decrypting it. No real credentials.
+        let encrypted = der(
+            0x30,
+            &[
+                der(0xa0, &der_integer(18)),
+                der(0xa1, &der_integer(1)),
+                der(0xa2, &der(0x04, &[0x55; 96])),
+            ]
+            .concat(),
+        );
+        der(
+            0x61,
+            &der(
+                0x30,
+                &[
+                    der(0xa0, &der_integer(5)),
+                    der(0xa1, &der(0x1b, TEST_REALM.as_bytes())),
+                    der(0xa2, &principal),
+                    der(0xa3, &encrypted),
+                ]
+                .concat(),
+            ),
+        )
+    }
+
+    fn counted(bytes: &[u8]) -> Vec<u8> {
+        let mut result = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
+        result.extend(bytes);
+        result
+    }
+
+    fn cache_principal(kind: u32, components: &[&[u8]]) -> Vec<u8> {
+        let mut result = kind.to_be_bytes().to_vec();
+        result.extend(u32::try_from(components.len()).unwrap().to_be_bytes());
+        result.extend(counted(TEST_REALM.as_bytes()));
+        for name in components {
+            result.extend(counted(name));
+        }
+        result
+    }
+
+    fn cached_credential(now: u32, server_kind: u32, server: &[&[u8]]) -> Vec<u8> {
+        let mut result = cache_principal(1, &[b"kernel-test"]);
+        result.extend(cache_principal(server_kind, server));
+        result.extend(18_u16.to_be_bytes()); // AES256 session key type.
+        result.extend(counted(&[0x42; 32])); // Synthetic session key.
+        for time in [now - 60, now - 60, now + 36_000, 0] {
+            result.extend(time.to_be_bytes());
+        }
+        result.push(0); // Not an SKEY ticket.
+        result.extend(0x40e1_0000_u32.to_be_bytes()); // Ticket flags.
+        result.extend(0_u32.to_be_bytes()); // No addresses.
+        result.extend(0_u32.to_be_bytes()); // No authdata.
+        result.extend(counted(&fake_ticket(server)));
+        result.extend(counted(&[])); // No second ticket.
+        result
+    }
+
+    /// FILE v4 cache: a default client, a fake TGT and a cached HTTP ticket.
+    /// MIT can create an AP-REQ locally; the fake ticket needs no KDC or keytab.
+    fn write_test_cache(path: &std::path::Path) {
+        let now = u32::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let mut cache = Vec::new();
+        cache.extend(0x0504_u16.to_be_bytes());
+        cache.extend(12_u16.to_be_bytes()); // Header length.
+        cache.extend(1_u16.to_be_bytes()); // Time-offset header tag.
+        cache.extend(8_u16.to_be_bytes());
+        cache.extend([0; 8]); // No clock offset.
+        cache.extend(cache_principal(1, &[b"kernel-test"]));
+        cache.extend(cached_credential(
+            now,
+            2,
+            &[b"krbtgt", TEST_REALM.as_bytes()],
+        ));
+        cache.extend(cached_credential(now, 1, &[b"HTTP", b"proxy.test"]));
+        std::fs::write(path, cache).unwrap();
+    }
+
+    fn assert_ap_req(token: &[u8]) {
+        // RFC 2743 InitialContextToken: 0x60, DER length, krb5 OID,
+        // RFC 4121 TOK_ID 01 00, then the AP-REQ application tag (0x6e).
+        assert!(token.len() > 2, "missing GSSAPI token framing");
+        assert!(token[0] == 0x60, "expected InitialContextToken");
+        let (length, offset) = if token[1] < 128 {
+            (usize::from(token[1]), 2)
+        } else {
+            let count = usize::from(token[1] & 0x7f);
+            assert!(count > 0 && count <= std::mem::size_of::<usize>());
+            let end = 2 + count;
+            assert!(token.len() >= end, "truncated DER length");
+            let length = token[2..end]
+                .iter()
+                .fold(0_usize, |n, byte| (n << 8) | usize::from(*byte));
+            (length, end)
+        };
+        assert!(
+            token.len() - offset == length,
+            "incorrect GSSAPI token length"
+        );
+        let prefix = [&[0x06, 0x09], KRB5_MECH, &[0x01, 0x00, 0x6e]].concat();
+        assert!(
+            token[offset..].starts_with(&prefix),
+            "expected krb5 OID and AP-REQ TOK_ID"
+        );
+    }
+
+    fn check_cached_token_and_header() {
+        use crate::client::proxy_negotiate::NegotiateSource;
+        use crate::config::ProxyAuth;
+        use crate::kernel_error::ErrorCode;
+        use base64::Engine;
+
+        let token = initial_token(&format!("HTTP/proxy.test@{TEST_REALM}"))
+            .expect("the cached service ticket must create a token without a KDC");
+        assert_ap_req(&token);
+        let auth = ProxyAuth::Negotiate {
+            service: None,
+            host: None,
+            realm: Some(TEST_REALM.to_string()),
+        };
+        let source = NegotiateSource::resolve(Some("http://proxy.test:3128"), None, None, &auth)
+            .unwrap()
+            .unwrap();
+        let header = source
+            .header()
+            .expect("the cached service ticket must create a header");
+        assert!(header.is_sensitive(), "Negotiate header must be sensitive");
+        assert!(
+            format!("{header:?}") == "Sensitive",
+            "header Debug must hide the token"
+        );
+        let encoded = header
+            .to_str()
+            .unwrap()
+            .strip_prefix("Negotiate ")
+            .expect("the header must use the Negotiate scheme");
+        let header_token = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        assert_ap_req(&header_token);
+
+        // A missing service ticket fails against the unreachable local KDC.
+        // Check both the native error and the public wrapper, without ever
+        // printing tokens (even a failing assertion must not dump their bytes).
+        let missing_target = format!("HTTP/missing.test@{TEST_REALM}");
+        let native_error = match initial_token(&missing_target) {
+            Ok(_) => panic!("a service ticket absent from the cache must fail"),
+            Err(error) => error,
+        };
+        let error = NegotiateSource::Kerberos {
+            target: missing_target,
+        }
+        .header()
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unauthenticated);
+        assert!(!error.retryable);
+        for message in [
+            native_error,
+            error.message.clone(),
+            error.to_string(),
+            format!("{error:?}"),
+        ] {
+            for token in [&token, &header_token] {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(token);
+                assert!(
+                    !message.contains(&encoded),
+                    "base64 token leaked in an error"
+                );
+                assert!(
+                    !message.contains(String::from_utf8_lossy(token).as_ref()),
+                    "raw token leaked in an error"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_service_ticket_creates_sensitive_negotiate_header() {
+        if let Err(error) = library() {
+            eprintln!("skipped: {error}");
+            return;
+        }
+        if std::env::var_os(CACHE_TEST_CHILD).is_some() {
+            check_cached_token_and_header();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("ccache");
+        let config = dir.path().join("krb5.conf");
+        write_test_cache(&cache);
+        std::fs::write(
+            &config,
+            format!(
+                "[libdefaults]\n default_realm = {TEST_REALM}\n dns_lookup_kdc = false\n \
+             dns_lookup_realm = false\n rdns = false\n dns_canonicalize_hostname = false\n \
+             udp_preference_limit = 1\n[realms]\n {TEST_REALM} = {{\n kdc = 127.0.0.1:1\n }}\n"
+            ),
+        )
+        .unwrap();
+        // Only the child sees these environment settings. Other tests in the
+        // parent may create GSSAPI contexts concurrently using their own env.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "client::gssapi_runtime::tests::cached_service_ticket_creates_sensitive_negotiate_header", "--nocapture", "--test-threads=1"])
+            .env(CACHE_TEST_CHILD, "1")
+            .env("KRB5CCNAME", format!("FILE:{}", cache.display()))
+            .env("KRB5_CONFIG", &config)
+            .output()
+            .expect("run the GSSAPI cache test in a child process");
+        assert!(
+            output.status.success(),
+            "child GSSAPI test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+            "the child must run exactly one test, not silently match an empty filter"
+        );
     }
 
     #[test]
