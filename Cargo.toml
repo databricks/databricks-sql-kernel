@@ -85,6 +85,10 @@ rustls = { version = "0.23.41", optional = true, default-features = false, featu
 # Enforce TLS dependency minimums for consumers with their own lockfiles.
 rustls-webpki = { version = "0.103.16", optional = true, default-features = false }
 webpki-roots = { version = "1.0.11", optional = true, default-features = false }
+# `tls-rustls`: loads the OS trust store, the same store reqwest's
+# `rustls-tls-native-roots` loads, for the Windows revocation verifier (see
+# `src/client/tls_revocation.rs`) and once per Negotiate client.
+rustls-native-certs = { version = "0.8", optional = true }
 tokio = { version = "1", features = ["full", "sync"] }
 
 # Serialization
@@ -168,13 +172,20 @@ zeroize = "1.9"                                                                 
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] } # JWT signing (RS256/384/512, PS256/384/512, ES256/384); use_pem = PEM key loading (adds pem + simple_asn1, no TLS)
 pkcs8 = { version = "0.10", features = ["encryption", "pem", "std"] }            # PKCS#8 PEM parsing + PBES2 passphrase decryption
 
+# Kerberos/SPNEGO (`Proxy-Authorization: Negotiate`) proxy auth, behind the
+# non-default `proxy-negotiate` feature. Non-Linux platforms use cross-krb5:
+# GSS.framework on macOS (building needs libclang), SSPI on Windows, and
+# system GSSAPI on other Unix, including BSDs, illumos and Android. Only Linux
+# loads MIT GSSAPI (`libgssapi_krb5.so.2`) at run time instead
+# (`src/client/gssapi_runtime.rs`), so Linux links no GSSAPI library and needs
+# no GSSAPI headers to build. MIT.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cross-krb5 = { version = "0.5", optional = true, default-features = false }
+
 # Windows CryptoAPI for TLS certificate revocation (`src/client/tls_revocation.rs`).
 # `windows-sys` is already in the lock file; no new packages.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
-# `tls-rustls` on Windows only. Loads the OS trust store for the revocation verifier (see
-# `src/client/tls_revocation.rs`), the same store reqwest's `rustls-tls-native-roots` loads.
-rustls-native-certs = { version = "0.8", optional = true }
 
 # `pthread_sigmask` for kernel-owned runtime threads (`src/util/runtime.rs`).
 # Already in the graph through tokio, so no new crate is added.
@@ -249,6 +260,11 @@ tls-rustls = [
     "dep:webpki-roots",
     "dep:rustls-native-certs",
 ]
+# Kerberos token generation for `ProxyAuth::Negotiate`; without it `Negotiate`
+# is rejected as unsupported. On Linux the feature adds no link dependency:
+# MIT GSSAPI is loaded only when a token is needed (see `cross-krb5` above).
+# `ProxyAuth::NegotiateCallback` works either way.
+proxy-negotiate = ["dep:cross-krb5"]
 
 [lib]
 name = "databricks_sql_kernel"

@@ -31,7 +31,10 @@
 //! [`transport`]: self::transport
 //! [`sea`]: self::sea
 
+#[cfg(all(feature = "proxy-negotiate", target_os = "linux"))]
+mod gssapi_runtime;
 pub mod http;
+pub(crate) mod proxy_negotiate;
 pub mod retry;
 pub mod sea;
 #[cfg(all(windows, feature = "tls-rustls"))]

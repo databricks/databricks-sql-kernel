@@ -85,6 +85,7 @@ async fn proxy_credentials_stay_out_of_errors_and_logs() {
                 username: explicit.map(|(user, _)| user.to_string()),
                 password: explicit.map(|(_, password)| password.to_string()),
                 bypass_hosts: None,
+                ..ProxyConfig::default()
             },
             ..HttpClientConfig::default()
         };

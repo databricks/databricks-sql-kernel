@@ -27,6 +27,7 @@ changes go in the root `NEXT_CHANGELOG.md`.
   `is_volume_operation`. `KernelError` carries `local_os_error` and `local_path` for local
   file failures. A positive `request_timeout_secs` also sets the transfer idle
   limit.
+- `Session` accepts `proxy_url`, `proxy_bypass_hosts` and `proxy_negotiate_token` (a callable returning a Kerberos token as `bytes`) to authenticate to an HTTP proxy with `Proxy-Authorization: Negotiate`. The wheel links no GSSAPI library.
 
 ### Changed
 - Allow pyarrow 24.x through 26.x on Python 3.10+ (`pyarrow>=23.0.1,<27`),

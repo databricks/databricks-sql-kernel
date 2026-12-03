@@ -383,14 +383,36 @@ impl Session {
         crate::client::http::check_revocation_support(&http_client_config.tls, revocation)?;
         validate_revocation_endpoint_scheme(&config, revocation)?;
         let retry_configs = build_retry_configs_for_session(&config);
+        // Invalid or unsupported Negotiate proxy settings keep their own
+        // error code, as does a failed Negotiate token (fail closed, D4).
+        let proxy = &http_client_config.proxy;
+        crate::client::proxy_negotiate::NegotiateSource::resolve(
+            proxy.url.as_deref(),
+            proxy.username.as_deref(),
+            proxy.password.as_deref(),
+            &proxy.auth,
+        )?;
         // The CloudFetch retry settings disable retries, so Volume transfers
         // use the SQL ones.
         let storage_retry = retry_configs[&RequestCategory::Sea].clone();
         let http_client = Arc::new(
-            DatabricksHttpClient::with_revocation(http_client_config, retry_configs, revocation)
-                .map_err(|e| {
-                    Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
-                })?,
+            DatabricksHttpClient::with_revocation_async(
+                http_client_config,
+                retry_configs,
+                revocation,
+            )
+            .await
+            .map_err(|e| {
+                // A failed or timed-out Negotiate token keeps its own code.
+                if matches!(
+                    e.code,
+                    crate::kernel_error::ErrorCode::Unauthenticated
+                        | crate::kernel_error::ErrorCode::Timeout
+                ) {
+                    return e;
+                }
+                Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
+            })?,
         );
         let storage = Arc::new(crate::volume::Storage::new(
             http_client.config().clone(),
@@ -1156,12 +1178,14 @@ fn build_proxy_config(proxy: Option<&ProxyConfig>) -> HttpProxyConfig {
         username,
         password,
         bypass_hosts,
+        auth,
     } = proxy.clone();
     HttpProxyConfig {
         url,
         username,
         password,
         bypass_hosts,
+        auth,
     }
 }
 

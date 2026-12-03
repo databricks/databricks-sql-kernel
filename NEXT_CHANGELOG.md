@@ -25,6 +25,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - Custom credentials providers: `AuthConfig::External` and the C ABI
   `kernel_session_config_set_auth_external` call the caller's provider for the
   auth headers of every request, so the host can refresh credentials.
+- Kerberos (`Proxy-Authorization: Negotiate`) authentication to HTTP proxies via `ProxyConfig::auth` / `ProxyAuth::Negotiate` and the C ABI setter `kernel_session_config_set_proxy_negotiate`, behind the non-default cargo feature `proxy-negotiate`. On Linux it loads MIT Kerberos (`libgssapi_krb5.so.2`) only when used, so builds with the feature still run without it.
 - Volume `PUT`, `GET` and `REMOVE`: with `StatementSpec::volume` set, executing
   a statement the server marks as a Volume operation also runs its file
   transfer. Local paths, with symlinks resolved, must be inside the caller's
@@ -45,6 +46,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 - Proxy credentials are redacted from proxy URLs in errors, logs and `Debug`
   output.
+- `client::ProxyConfig`, the advanced HTTP-client proxy settings, has a new `auth` field. Code that builds it with a struct literal must add `..Default::default()`.
 - `Error` and `ResultManifest` have new public fields (`local_error`,
   `is_volume_operation`). Code that builds them with struct literals must set them.
 
