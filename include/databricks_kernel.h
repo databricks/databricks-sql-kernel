@@ -1022,9 +1022,16 @@ KernelStatusCode kernel_executed_async_statement_status(
  * state returns KernelStatusCode_InvalidArgument rather than blocking (v0
  * collapses invalid-state into that code). This is single-consumption:
  * a second successful take is rejected. Close the stream with
- * kernel_result_stream_close. */
+ * kernel_result_stream_close. For a statement the server marks as a Volume
+ * PUT, GET or REMOVE, it runs the file transfer before returning. */
 KernelStatusCode kernel_executed_async_statement_get_result_stream(
     kernel_executed_async_statement_t* exec, kernel_result_stream_t** out);
+
+/* Whether the last status poll reported success for a statement the server
+ * marks as a Volume PUT, GET or REMOVE. False before that poll and once the
+ * result stream is taken. */
+KernelStatusCode kernel_executed_async_statement_is_volume_operation(
+    const kernel_executed_async_statement_t* exec, bool* out);
 
 /* Most recently observed DML count, or -1 when unavailable. */
 int64_t kernel_executed_async_statement_num_modified_rows(

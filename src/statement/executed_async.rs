@@ -579,6 +579,17 @@ impl ExecutedAsyncStatement {
         }
     }
 
+    /// Whether the last status poll reported success for a statement the server
+    /// marks as a Volume PUT, GET or REMOVE. False once the result is read.
+    pub(crate) fn is_volume_operation(&self) -> bool {
+        self.pending_result.lock().is_ok_and(|pending| {
+            pending
+                .as_ref()
+                .and_then(|response| response.manifest.as_ref())
+                .is_some_and(|manifest| manifest.is_volume_operation)
+        })
+    }
+
     fn take_pending_result(&self) -> Option<ExecuteResponse> {
         let mut pending = self.pending_result.lock().ok()?;
         if self.owner_released.load(Ordering::Acquire) {
