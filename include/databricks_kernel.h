@@ -405,7 +405,6 @@ KernelStatusCode kernel_session_config_set_sea_response_compression_enabled(
 KernelStatusCode kernel_session_config_set_request_timeout(KernelSessionConfig* config,
                                                            uint64_t request_timeout_ms);
 
-
 /* Configure the maximum number of idle HTTP connections retained per host.
  * `max_connections` must be greater than zero. Omitting this setter keeps the
  * kernel default (100). */

@@ -768,6 +768,113 @@ mod tests {
         connection.close().await.expect("close session");
     }
 
+    /// A finished statement whose result is a Volume GET of `/object` into `local`.
+    fn volume_get_result(server: &MockServer, local: &str) -> serde_json::Value {
+        use arrow_array::{ArrayRef, RecordBatch, StringArray};
+        use base64::Engine;
+        let names = ["operation", "presignedUrl", "headers", "localFile"];
+        let url = format!("{}/object", server.uri());
+        let values = ["GET", url.as_str(), "{}", local];
+        let batch =
+            RecordBatch::try_from_iter(names.iter().zip(values).map(|(name, value)| {
+                (*name, Arc::new(StringArray::from(vec![value])) as ArrayRef)
+            }))
+            .unwrap();
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        let columns: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(position, name)| {
+                json!({"name": name, "type_name": "STRING", "type_text": "STRING", "position": position})
+            })
+            .collect();
+        json!({
+            "statement_id": STATEMENT,
+            "status": { "state": "SUCCEEDED" },
+            "manifest": {
+                "is_volume_operation": true,
+                "format": "ARROW_STREAM",
+                "schema": { "column_count": names.len(), "columns": columns },
+                "total_chunk_count": 1,
+                "total_row_count": 1,
+            },
+            "result": {
+                "chunk_index": 0,
+                "row_offset": 0,
+                "row_count": 1,
+                "attachment": base64::engine::general_purpose::STANDARD
+                    .encode(writer.into_inner().unwrap()),
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn close_cancels_an_await_result_still_running_a_transfer() {
+        let server = lease_server().await;
+        let dir = std::env::temp_dir().join(format!("napi-close-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("download");
+        Mock::given(method("GET"))
+            .and(path(format!("/api/2.0/sql/statements/{STATEMENT}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(volume_get_result(&server, local.to_str().unwrap())),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/object"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("data")
+                    .set_delay(Duration::from_secs(60)),
+            )
+            .mount(&server)
+            .await;
+        let connection = telemetry_connection(&server, 1_000, Duration::from_secs(300)).await;
+        let options = crate::connection::ExecuteOptions {
+            statement_conf: None,
+            query_tags: None,
+            row_limit: None,
+            positional_params: None,
+            named_params: None,
+            raw_params: None,
+            volume: Some(crate::connection::VolumeExecuteOptions {
+                allowed_paths: vec![dir.to_string_lossy().into_owned()],
+                remove_not_found_is_success: None,
+            }),
+        };
+        let statement = connection
+            .submit_statement("GET".into(), Some(options))
+            .await
+            .expect("submit");
+        let closing = async {
+            while !server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|request| request.url.path() == "/object")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            statement.close().await
+        };
+        let (waited, closed) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(statement.await_result(), closing)
+        })
+        .await
+        .expect("close must stop a running transfer instead of waiting for it");
+        closed.expect("close statement");
+        assert!(waited.is_err());
+        connection.close().await.expect("close session");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn close_releases_session_when_the_close_rpc_fails() {
         let server = lease_server().await;
