@@ -61,7 +61,7 @@ struct OpenSetup {
 enum State {
     Pending,
     Succeeded(Option<Session>),
-    Failed(Error),
+    Failed(Box<Error>),
 }
 
 struct Operation(Arc<Mutex<State>>);
@@ -93,11 +93,11 @@ unsafe fn submit(
     rt.spawn(async move {
         let outcome = match AssertUnwindSafe(future).catch_unwind().await {
             Ok(Ok(session)) => State::Succeeded(session),
-            Ok(Err(error)) => State::Failed(error),
-            Err(panic) => State::Failed(Error::internal().message(format!(
+            Ok(Err(error)) => State::Failed(Box::new(error)),
+            Err(panic) => State::Failed(Box::new(Error::internal().message(format!(
                 "Session operation panicked: {}",
                 super::panic_message(&panic)
-            ))),
+            )))),
         };
         *task_state.lock().expect("session operation lock poisoned") = outcome;
     });
@@ -273,7 +273,7 @@ pub unsafe extern "C" fn kernel_session_operation_poll(
         let state = op.0.lock().expect("session operation lock poisoned");
         ptr::write(done, !matches!(*state, State::Pending));
         match &*state {
-            State::Failed(error) => store_and_code(error.clone()),
+            State::Failed(error) => store_and_code((**error).clone()),
             _ => KernelStatusCode::Success,
         }
     })
@@ -306,7 +306,7 @@ pub unsafe extern "C" fn kernel_session_operation_take_session(
                 None => store_invalid_arg("operation has no untaken session"),
             },
             State::Pending => store_invalid_arg("session operation is pending"),
-            State::Failed(error) => store_and_code(error.clone()),
+            State::Failed(error) => store_and_code((**error).clone()),
         }
     })
 }
