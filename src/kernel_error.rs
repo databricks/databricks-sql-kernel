@@ -170,9 +170,9 @@ impl ErrorCode {
 /// chain `with_*` setters. **Pattern-matching is supported** —
 /// wrappers writing a comprehensive logger or host-language exception
 /// adapter can do `let Error { code, message, sql_state, .. } = err;`.
-/// New fields land through additive setters, so the type does not
-/// need `#[non_exhaustive]` (and the marker would block the
-/// pattern-matching wrappers actually want).
+/// A new field does not break code that uses these setters, but a struct
+/// literal must set every field. The type is not `#[non_exhaustive]`
+/// because the marker would block the pattern-matching wrappers want.
 #[derive(Debug, Clone)]
 pub struct Error {
     pub code: ErrorCode,
