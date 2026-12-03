@@ -276,6 +276,42 @@ async fn a_dropped_reader_call_leaves_the_transfer_to_the_owner() {
 }
 
 #[tokio::test]
+async fn a_failed_transfer_closes_the_server_statement() {
+    for direct in [false, true] {
+        let server = MockServer::start().await;
+        let (root, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let destination = elsewhere.path().join("download");
+        mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
+        let session = session(&server, HttpConfig::default()).await;
+        let mut statement = session.statement();
+        statement.spec().sql("GET").volume(options(root.path()));
+        let failed = if direct {
+            statement.execute_direct().await.is_err()
+        } else {
+            statement.execute().await.is_err()
+        };
+        assert!(failed, "a GET outside the allowed root fails");
+        drop(statement);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| {
+                    request.method.as_str() == "DELETE"
+                        && request.url.path() == "/api/2.0/sql/statements/stmt-volume"
+                })
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no CloseStatement (direct={direct})"));
+    }
+}
+
+#[tokio::test]
 async fn an_attached_handle_returns_the_instruction_row_without_transferring() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
