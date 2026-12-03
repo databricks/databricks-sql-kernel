@@ -66,7 +66,10 @@ impl Statement {
         Ok(())
     }
 
-    /// Set LZ4 compression for Arrow results. ``None`` uses the session default.
+    /// Set LZ4 compression for Arrow results.
+    ///
+    /// The setting persists across ``set_sql`` calls until changed or reset with
+    /// ``None``. ``None`` uses the session default.
     #[pyo3(signature = (enabled))]
     fn set_lz4_compression(&mut self, enabled: Option<bool>) -> PyResult<()> {
         let inner = alive_mut!(self, "Statement");
