@@ -139,6 +139,7 @@ pub struct Statement {
     /// (Irrelevant for the `Metadata` variant where cancel is already
     /// a no-op kernel-side; harmless to carry the field regardless.)
     finished: Arc<AtomicBool>,
+    is_volume_operation: bool,
 }
 
 impl Statement {
@@ -153,6 +154,7 @@ impl Statement {
     pub(crate) fn from_executed(parent: KernelStatement, executed: ExecutedStatement) -> Self {
         let schema = executed.schema();
         let statement_id = executed.statement_id().to_owned();
+        let is_volume_operation = executed.result_stream().is_volume_operation();
         Self {
             inner: Arc::new(Mutex::new(Some(AnyInner::Executed(Box::new(
                 StatementInner {
@@ -163,6 +165,7 @@ impl Statement {
             schema,
             statement_id,
             finished: Arc::new(AtomicBool::new(false)),
+            is_volume_operation,
         }
     }
 
@@ -183,6 +186,7 @@ impl Statement {
             schema,
             statement_id: String::new(),
             finished: Arc::new(AtomicBool::new(false)),
+            is_volume_operation: false,
         }
     }
 }
@@ -195,6 +199,12 @@ impl Statement {
     #[napi(getter)]
     pub fn statement_id(&self) -> &str {
         &self.statement_id
+    }
+
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    #[napi(getter)]
+    pub fn is_volume_operation(&self) -> bool {
+        self.is_volume_operation
     }
 
     // ─── SEA extended status accessors (Thrift parity) ─────────────────
@@ -625,6 +635,7 @@ mod tests {
             schema: make_schema(),
             statement_id: "stmt-survives-close".to_owned(),
             finished: Arc::new(AtomicBool::new(false)),
+            is_volume_operation: false,
         };
         assert_eq!(stmt.statement_id(), "stmt-survives-close");
     }
@@ -640,6 +651,7 @@ mod tests {
             schema: schema.clone(),
             statement_id: "x".to_owned(),
             finished: Arc::new(AtomicBool::new(false)),
+            is_volume_operation: false,
         };
         // Two refs alive: the local + the stmt field.
         assert!(Arc::strong_count(&stmt.schema) >= 2);
@@ -659,6 +671,7 @@ mod tests {
             schema: make_schema(),
             statement_id: "x".to_owned(),
             finished: Arc::new(AtomicBool::new(false)),
+            is_volume_operation: false,
         };
         assert!(!stmt.finished.load(Ordering::Acquire));
         stmt.finished.store(true, Ordering::Release);
@@ -675,6 +688,7 @@ mod tests {
             schema: make_schema(),
             statement_id: "x".to_owned(),
             finished: Arc::new(AtomicBool::new(true)),
+            is_volume_operation: false,
         };
         assert!(stmt.cancel().await.is_ok());
     }
