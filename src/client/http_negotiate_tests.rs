@@ -456,6 +456,73 @@ async fn negotiate_first_token_times_out() {
     );
 }
 
+/// `Session::open` keeps the `Timeout` code of a first token slower than the
+/// request timeout, instead of reporting a generic network error.
+#[tokio::test]
+async fn negotiate_session_open_reports_a_token_timeout() {
+    let proxy_config = crate::config::ProxyConfig {
+        url: Some("http://127.0.0.1:9".to_string()),
+        auth: ProxyAuth::NegotiateCallback(NegotiateTokenCallback::new(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(b"tok".to_vec())
+        })),
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    let err = crate::session::Session::builder()
+        .connection(crate::config::ConnectionConfig::new(
+            "https://workspace.invalid",
+            "test_wh",
+        ))
+        .auth(crate::config::AuthConfig::Pat {
+            token: "dapi-test".to_string(),
+            identity_federation_client_id: None,
+        })
+        .proxy(proxy_config)
+        .http(crate::config::HttpConfig {
+            request_timeout: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .open()
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Timeout, "{}", err.message);
+    assert!(err.message.contains("no token within"), "{}", err.message);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// An extreme request timeout (`Duration::MAX`) does not overflow the
+/// Negotiate deadline: the request still goes through.
+#[tokio::test]
+async fn negotiate_extreme_timeout_does_not_overflow() {
+    let proxy = StubProxy::start(false, Duration::ZERO).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback = {
+        let calls = calls.clone();
+        NegotiateTokenCallback::new(move || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(format!("tok-{n}").into_bytes())
+        })
+    };
+    let mut config = HttpClientConfig::default();
+    config.proxy.url = Some(proxy.url.clone());
+    config.proxy.auth = ProxyAuth::NegotiateCallback(callback);
+    config.tls.allow_self_signed = Some(true);
+    config.tls.allow_hostname_mismatch = Some(true);
+    config.read_timeout = Duration::MAX;
+    let client = DatabricksHttpClient::with_default_retry(config).unwrap();
+    client.set_auth_provider(Arc::new(PersonalAccessToken::new("pat".to_string())));
+    assert_eq!(
+        get(&client, "https://origin.test/probe").await.unwrap(),
+        200
+    );
+}
+
 #[tokio::test]
 async fn negotiate_token_failure_fails_before_any_io() {
     let proxy = StubProxy::start(false, Duration::ZERO).await;

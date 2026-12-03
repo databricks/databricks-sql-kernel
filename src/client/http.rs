@@ -1145,7 +1145,11 @@ impl DatabricksHttpClient {
             .timeout()
             .copied()
             .unwrap_or(self.config.read_timeout);
-        let deadline = tokio::time::Instant::now() + budget;
+        // An extreme timeout (e.g. `Duration::MAX`) must not overflow `Instant`.
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            .checked_add(budget)
+            .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600));
         // An exhausted budget fails the hop with reqwest's own timeout error.
         let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut rebuilt = false;

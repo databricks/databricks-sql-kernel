@@ -392,7 +392,12 @@ impl Session {
             )
             .await
             .map_err(|e| {
-                if e.code == crate::kernel_error::ErrorCode::Unauthenticated {
+                // A failed or timed-out Negotiate token keeps its own code.
+                if matches!(
+                    e.code,
+                    crate::kernel_error::ErrorCode::Unauthenticated
+                        | crate::kernel_error::ErrorCode::Timeout
+                ) {
                     return e;
                 }
                 Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
