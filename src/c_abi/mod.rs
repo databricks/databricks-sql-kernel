@@ -102,6 +102,14 @@ fn current_call_context() -> u64 {
     TASK_CALL_CONTEXT.try_with(|id| *id).unwrap_or(0)
 }
 
+/// Run kernel-owned cleanup without attributing it to a caller.
+pub(crate) async fn without_call_context<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    TASK_CALL_CONTEXT.scope(0, future).await
+}
+
 // The kernel-owned worker stack floor lives in `crate::util::runtime` as a
 // single source of truth shared with the telemetry runtime; see that module
 // for the floor-not-cap semantics and the #326 / #328 history.
@@ -461,6 +469,19 @@ impl From<crate::kernel_error::ErrorCode> for KernelStatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_context_is_zero_and_restores_the_caller() {
+        kernel_set_call_context(91);
+        let result = block_on_ffi(|| async {
+            let before = current_call_context();
+            let cleanup = without_call_context(async { current_call_context() }).await;
+            let after = current_call_context();
+            Ok((before, cleanup, after))
+        });
+        kernel_set_call_context(0);
+        assert_eq!(result.unwrap(), (91, 0, 91));
+    }
 
     const SMALL_STACK_CHILD: &str = "DATABRICKS_KERNEL_SMALL_STACK_CHILD";
 

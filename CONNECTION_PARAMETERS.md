@@ -172,8 +172,9 @@ Bindings: pyo3
 `kernel_session_config_set_auth_external` with a `KernelAuthHeadersCallback`.
 For the C ABI, set `kernel_set_call_context` before each blocking call and reset
 it afterwards on the same OS thread. The callback receives that ID, or zero for
-kernel-owned work; it can run after the call returns, so IDs must not be reused
-while callbacks can remain pending and expired IDs must be handled safely.
+kernel-owned work, including inline cleanup; it can run after the call returns,
+so IDs must not be reused while callbacks can remain pending and expired IDs must
+be handled safely.
 The Python and Node bindings reject conflicting token, OAuth, JWT, Azure,
 federation and token-cache options with External authentication.
 

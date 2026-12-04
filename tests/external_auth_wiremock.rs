@@ -877,6 +877,148 @@ mod c_abi {
     }
 
     #[test]
+    fn cancelled_caller_does_not_prevent_inline_orphan_close() {
+        struct ExpiredProbe {
+            expired: AtomicBool,
+            seen: Mutex<Vec<u64>>,
+        }
+
+        unsafe extern "C" fn provide(
+            user_data: *mut c_void,
+            id: u64,
+            out: *mut KernelAuthHeaders,
+        ) -> i32 {
+            let probe = &*(user_data as *const ExpiredProbe);
+            probe.seen.lock().unwrap().push(id);
+            if id == 303 && probe.expired.load(Ordering::SeqCst) {
+                return 1;
+            }
+            let name = CString::new("X-Call-Context").unwrap();
+            let value = CString::new(id.to_string()).unwrap();
+            if kernel_auth_headers_add(out, name.as_ptr(), value.as_ptr())
+                == KernelStatusCode::Success
+            {
+                0
+            } else {
+                1
+            }
+        }
+
+        unsafe extern "C" fn release_probe(user_data: *mut c_void) {
+            drop(Arc::from_raw(user_data as *const ExpiredProbe));
+        }
+
+        let probe = Arc::new(ExpiredProbe {
+            expired: AtomicBool::new(false),
+            seen: Mutex::new(Vec::new()),
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(SESSIONS))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string(r#"{"session_id":"sess-ext","warehouse_id":"test_wh"}"#),
+                )
+                .mount(&server)
+                .await;
+            let probe = Arc::clone(&probe);
+            Mock::given(method("POST"))
+                .and(path(STATEMENTS))
+                .respond_with(move |_: &Request| {
+                    probe.expired.store(true, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_string(
+                        r#"{"statement_id":"stmt-orphan","status":{"state":"PENDING"}}"#,
+                    )
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .mount(&server)
+                .await;
+            server
+        });
+        unsafe {
+            let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_config_new(&mut config),
+                KernelStatusCode::Success
+            );
+            let host = CString::new(server.uri()).unwrap();
+            let path = CString::new("/sql/1.0/warehouses/test_wh").unwrap();
+            assert_eq!(
+                kernel_session_config_set_http_path(config, host.as_ptr(), path.as_ptr()),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_retry_config(config, 1, 1, 0, 10000),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_auth_external(
+                    config,
+                    Some(provide),
+                    Some(release_probe),
+                    Arc::into_raw(Arc::clone(&probe)) as *mut c_void
+                ),
+                KernelStatusCode::Success
+            );
+            let mut session: *mut kernel_session_t = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_open(config, &mut session),
+                KernelStatusCode::Success
+            );
+            let mut stmt: *mut kernel_statement_t = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_new_statement(session, &mut stmt),
+                KernelStatusCode::Success
+            );
+            let sql = CString::new("SELECT 303").unwrap();
+            assert_eq!(
+                kernel_statement_set_sql(stmt, sql.as_ptr()),
+                KernelStatusCode::Success
+            );
+            let mut executed: *mut kernel_executed_statement_t = std::ptr::null_mut();
+            kernel_set_call_context(303);
+            let status = kernel_statement_execute(stmt, &mut executed);
+            kernel_set_call_context(0);
+            assert_eq!(status, KernelStatusCode::Unauthenticated);
+            assert!(executed.is_null());
+            assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
+            kernel_set_call_context(707);
+            let close_status = kernel_session_close(session);
+            kernel_set_call_context(0);
+            assert_eq!(close_status, KernelStatusCode::Success);
+        }
+        let requests = rt.block_on(sql_requests(&server));
+        assert!(
+            requests.iter().any(|r| r.method.as_str() == "POST"
+                && r.url.path() == STATEMENTS
+                && header(r, "x-call-context") == Some("303")),
+            "execute uses the caller ID"
+        );
+        assert!(
+            requests.iter().any(|r| r.method.as_str() == "DELETE"
+                && r.url.path().ends_with("/statements/stmt-orphan")
+                && header(r, "x-call-context") == Some("0")),
+            "inline orphan close must reach the server without the expired caller"
+        );
+        assert!(
+            requests.iter().any(|r| r.method.as_str() == "DELETE"
+                && r.url.path().ends_with("/sessions/sess-ext")
+                && header(r, "x-call-context") == Some("707")),
+            "explicit close keeps its caller ID"
+        );
+        let seen = probe.seen.lock().unwrap();
+        assert!(
+            seen.iter().filter(|id| **id == 303).count() >= 2,
+            "poll must try the expired caller ID"
+        );
+    }
+
+    #[test]
     fn callback_headers_reach_the_wire_and_user_data_is_released() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let server = rt.block_on(mock_warehouse());

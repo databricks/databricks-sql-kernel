@@ -566,7 +566,7 @@ impl Metadata {
             Err(error) => Err(error),
         };
 
-        if let Err(error) = executed.close().await {
+        if let Err(error) = crate::c_abi::without_call_context(executed.close()).await {
             debug!(
                 error = %error,
                 "failed to close CURRENT_CATALOG() statement"
@@ -614,7 +614,7 @@ impl Metadata {
             Err(error) => Err(error),
         };
 
-        if let Err(error) = executed.close().await {
+        if let Err(error) = crate::c_abi::without_call_context(executed.close()).await {
             debug!(error = %error, "failed to close current catalog/schema statement");
         }
         namespace
@@ -1064,9 +1064,7 @@ impl Metadata {
         // Best-effort close on every exit (success or error), unless the
         // statement was already closed server-side.
         if !stmt_id.is_empty() {
-            self.session
-                .transport()
-                .close_statement(&stmt_id)
+            crate::c_abi::without_call_context(self.session.transport().close_statement(&stmt_id))
                 .await
                 .ok();
         }
