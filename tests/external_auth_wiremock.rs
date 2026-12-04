@@ -814,12 +814,28 @@ mod c_abi {
                     let mut executed: *mut kernel_executed_statement_t = std::ptr::null_mut();
                     kernel_set_call_context(id);
                     let status = kernel_statement_execute(stmt, &mut executed);
-                    kernel_set_call_context(0);
                     if status == KernelStatusCode::Success {
+                        let next_sql = CString::new(format!("SELECT {}", id * 10 + 1)).unwrap();
+                        assert_eq!(
+                            kernel_statement_set_sql(stmt, next_sql.as_ptr()),
+                            KernelStatusCode::Success
+                        );
+                        let mut second: *mut kernel_executed_statement_t = std::ptr::null_mut();
+                        assert_eq!(
+                            kernel_statement_execute(stmt, &mut second),
+                            KernelStatusCode::Success
+                        );
+                        kernel_set_call_context(0);
                         assert_eq!(
                             kernel_executed_statement_close(executed),
                             KernelStatusCode::Success
                         );
+                        assert_eq!(
+                            kernel_executed_statement_close(second),
+                            KernelStatusCode::Success
+                        );
+                    } else {
+                        kernel_set_call_context(0);
                     }
                     assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
                     status
@@ -837,7 +853,9 @@ mod c_abi {
         for (sql, id) in [
             ("SELECT 1", "0"),
             ("SELECT 101", "101"),
+            ("SELECT 1011", "101"),
             ("SELECT 202", "202"),
+            ("SELECT 2021", "202"),
         ] {
             assert!(
                 posts.iter().any(|r| {
