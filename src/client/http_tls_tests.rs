@@ -30,6 +30,13 @@ enum CertificateFailure {
 }
 
 fn test_client(config: HttpClientConfig, overall_timeout: Duration) -> DatabricksHttpClient {
+    try_test_client(config, overall_timeout).unwrap()
+}
+
+fn try_test_client(
+    config: HttpClientConfig,
+    overall_timeout: Duration,
+) -> Result<DatabricksHttpClient> {
     let retry = RetryConfig {
         max_retries: 2,
         min_wait: Duration::from_millis(1),
@@ -44,7 +51,6 @@ fn test_client(config: HttpClientConfig, overall_timeout: Duration) -> Databrick
             (RequestCategory::CloudFetch, retry),
         ]),
     )
-    .unwrap()
 }
 
 pub(super) async fn download_cloudfetch_chunk(
@@ -327,6 +333,262 @@ async fn trusted_chain_completes_with_revocation_off() {
         .expect("a trusted chain completes with revocation off");
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     server.await.unwrap();
+}
+
+// ─── mTLS with an encrypted client key ──────────────────────────────
+
+const CLIENT_CN: &str = "ddf-fixture-client";
+const KEY_PASSWORD: &str = "fixture-client-key-password";
+
+struct MtlsPki {
+    ca_pem: String,
+    client_cert_pem: String,
+    client_cert_der: Vec<u8>,
+    client_key_der: Vec<u8>,
+    server: Arc<rustls::ServerConfig>,
+}
+
+/// A CA, a `127.0.0.1` server certificate and a client certificate
+/// (`CN=ddf-fixture-client`), with a server that requires a client
+/// certificate issued by the CA.
+fn mtls_pki() -> MtlsPki {
+    let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "mTLS test CA");
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let server_key = KeyPair::generate().unwrap();
+    let server_cert = CertificateParams::new(vec!["127.0.0.1".to_string()])
+        .unwrap()
+        .signed_by(&server_key, &issuer)
+        .unwrap();
+
+    let mut client_params = CertificateParams::new(Vec::new()).unwrap();
+    client_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, CLIENT_CN);
+    client_params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    let client_key = KeyPair::generate().unwrap();
+    let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone())
+            .build()
+            .unwrap();
+    let server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![server_cert.der().clone()],
+            PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
+        )
+        .unwrap();
+
+    MtlsPki {
+        ca_pem: ca_cert.pem(),
+        client_cert_pem: client_cert.pem(),
+        client_cert_der: client_cert.der().to_vec(),
+        client_key_der: client_key.serialize_der(),
+        server: Arc::new(server),
+    }
+}
+
+/// What the client-auth server saw: connections accepted, and the client
+/// certificate presented on each completed handshake.
+struct MtlsServer {
+    url: String,
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<(usize, Vec<Vec<u8>>)>,
+}
+
+impl MtlsServer {
+    async fn start(config: Arc<rustls::ServerConfig>) -> Self {
+        let acceptor = TlsAcceptor::from(config);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let (shutdown, mut stopped) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut accepted = 0;
+            let mut presented = Vec::new();
+            loop {
+                let socket = tokio::select! {
+                    _ = &mut stopped => return (accepted, presented),
+                    socket = listener.accept() => socket.unwrap().0,
+                };
+                accepted += 1;
+                let Ok(mut stream) = acceptor.accept(socket).await else {
+                    continue;
+                };
+                if let Some(cert) = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|c| c.first())
+                {
+                    presented.push(cert.as_ref().to_vec());
+                }
+                let mut buffer = [0; 1024];
+                let _ = stream.read(&mut buffer).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        Self {
+            url,
+            shutdown,
+            task,
+        }
+    }
+
+    async fn finish(self) -> (usize, Vec<Vec<u8>>) {
+        self.shutdown.send(()).unwrap();
+        self.task.await.unwrap()
+    }
+}
+
+fn mtls_client(
+    pki: &MtlsPki,
+    key_pem: String,
+    password: Option<&str>,
+) -> Result<DatabricksHttpClient> {
+    let mut config = HttpClientConfig::default();
+    config.tls.trusted_certificate_pem = Some(pki.ca_pem.clone().into_bytes());
+    config.tls.client_cert_pem = Some(pki.client_cert_pem.clone().into_bytes());
+    config.tls.client_key_pem = Some(key_pem.into_bytes());
+    config.tls.client_key_password = password.map(str::to_string);
+    try_test_client(config, Duration::from_secs(10))
+}
+
+fn encrypted_client_key(pki: &MtlsPki, password: &str) -> String {
+    crate::util::pkcs8_key::tests::encrypt_pbkdf2(&pki.client_key_der, password)
+}
+
+/// Connects with `key_pem` and asserts the server saw exactly the configured
+/// client certificate (`CN=ddf-fixture-client`).
+async fn assert_client_certificate_presented(
+    pki: &MtlsPki,
+    key_pem: String,
+    password: Option<&str>,
+) {
+    let server = MtlsServer::start(Arc::clone(&pki.server)).await;
+    let client = mtls_client(pki, key_pem, password).expect("client builds");
+    let response = client
+        .inner()
+        .get(&server.url)
+        .send()
+        .await
+        .expect("mTLS handshake completes");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let (accepted, presented) = server.finish().await;
+    assert_eq!(accepted, 1);
+    assert_eq!(presented, vec![pki.client_cert_der.clone()]);
+    assert!(
+        presented[0]
+            .windows(CLIENT_CN.len())
+            .any(|w| w == CLIENT_CN.as_bytes()),
+        "presented certificate lacks CN={CLIENT_CN}"
+    );
+}
+
+/// Builds a client that must fail locally, and asserts the server saw no
+/// connection and the error leaks neither the password nor key material.
+async fn assert_fails_before_connecting(
+    pki: &MtlsPki,
+    key_pem: String,
+    password: Option<&str>,
+) -> String {
+    let server = MtlsServer::start(Arc::clone(&pki.server)).await;
+    let error = match mtls_client(pki, key_pem, password) {
+        Ok(_) => panic!("client construction must fail"),
+        Err(error) => error,
+    };
+    let (accepted, presented) = server.finish().await;
+    assert_eq!(accepted, 0, "no connection may be attempted: {error}");
+    assert!(presented.is_empty());
+    assert_eq!(error.code, crate::kernel_error::ErrorCode::InvalidArgument);
+    let shown = format!("{error} {error:?}");
+    for secret in [KEY_PASSWORD, "wrong-password"] {
+        assert!(!shown.contains(secret), "password leaked: {shown}");
+    }
+    assert!(
+        !shown.contains("PRIVATE KEY-----"),
+        "key material leaked: {shown}"
+    );
+    error.message
+}
+
+#[tokio::test]
+async fn encrypted_client_key_with_password_presents_certificate() {
+    let pki = mtls_pki();
+    let key = encrypted_client_key(&pki, KEY_PASSWORD);
+    assert_client_certificate_presented(&pki, key, Some(KEY_PASSWORD)).await;
+}
+
+#[tokio::test]
+async fn encrypted_client_key_with_wrong_password_fails_before_connecting() {
+    let pki = mtls_pki();
+    let key = encrypted_client_key(&pki, KEY_PASSWORD);
+    let message = assert_fails_before_connecting(&pki, key, Some("wrong-password")).await;
+    assert!(
+        message.contains("could not decrypt the mTLS client private key"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_client_key_without_password_fails_before_connecting() {
+    let pki = mtls_pki();
+    let key = encrypted_client_key(&pki, KEY_PASSWORD);
+    let message = assert_fails_before_connecting(&pki, key, None).await;
+    assert!(message.contains("is encrypted"), "{message}");
+    assert!(message.contains("client key password"), "{message}");
+}
+
+#[tokio::test]
+async fn password_with_unencrypted_client_key_is_ignored() {
+    let pki = mtls_pki();
+    let key = plain_key_pem(&pki.client_key_der);
+    assert_client_certificate_presented(&pki, key, Some(KEY_PASSWORD)).await;
+}
+
+#[tokio::test]
+async fn legacy_encrypted_client_key_fails_before_connecting() {
+    let pki = mtls_pki();
+    let label = format!("RSA {} KEY", "PRIVATE");
+    let key = format!(
+        "-----BEGIN {label}-----\nProc-Type: 4,ENCRYPTED\n\
+         DEK-Info: AES-256-CBC,00112233445566778899AABBCCDDEEFF\n\nAAAA\n-----END {label}-----\n"
+    );
+    let message = assert_fails_before_connecting(&pki, key, Some(KEY_PASSWORD)).await;
+    assert!(message.contains("legacy PEM encryption"), "{message}");
+    assert!(
+        message.contains("openssl pkcs8 -topk8 -v2 aes-256-cbc"),
+        "{message}"
+    );
+}
+
+/// Unencrypted PKCS#8 PEM for a DER key.
+fn plain_key_pem(der: &[u8]) -> String {
+    pkcs8::SecretDocument::try_from(der)
+        .unwrap()
+        .to_pem(
+            crate::util::pkcs8_key::PEM_LABEL_PRIVATE_KEY,
+            pkcs8::LineEnding::LF,
+        )
+        .unwrap()
+        .to_string()
 }
 
 #[tokio::test]

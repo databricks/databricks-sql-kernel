@@ -19,6 +19,8 @@ changes go in the root `NEXT_CHANGELOG.md`.
 - `Session(..., auth_type="external", header_provider=...)`: a callable that
   returns the request headers, called for every request. Conflicting token or
   OAuth options raise `ValueError`.
+- `Session(..., tls_client_key_password=None)`: the password for an encrypted
+  PKCS#8 `tls_client_key`.
 - `Statement.set_lz4_compression` overrides Arrow result LZ4 compression per statement.
 - `Statement.set_volume_options(allowed_paths, remove_not_found_is_success=False,
   input_bytes=None)`: with it, executing a Volume `PUT`, `GET` or `REMOVE` also

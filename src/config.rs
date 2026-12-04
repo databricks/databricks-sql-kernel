@@ -1283,7 +1283,27 @@ pub struct TlsConfig {
     /// For portability across both backends, supply a PKCS#8 key. See
     /// [`Self::client_cert_pem`] for pairing rules and the
     /// backend-specific validation timing.
+    ///
+    /// An encrypted PKCS#8 key (`BEGIN ENCRYPTED PRIVATE KEY`) needs
+    /// [`Self::client_key_password`].
     pub client_key_pem: Option<Vec<u8>>,
+
+    /// Password for an encrypted [`Self::client_key_pem`]. Mirrors the
+    /// Python connector's `_tls_client_cert_key_password`.
+    ///
+    /// The kernel decrypts encrypted PKCS#8 keys (`BEGIN ENCRYPTED PRIVATE
+    /// KEY`, PBES2 with PBKDF2 or scrypt and AES-CBC), as written by
+    /// `openssl pkcs8 -topk8 -v2 aes-256-cbc` and OpenSSL 1.1+ `genpkey
+    /// -aes256`, on both TLS backends. Legacy PEM encryption (`Proc-Type:
+    /// 4,ENCRYPTED` / `DEK-Info`) and PBES1 are rejected; convert them with
+    /// `openssl pkcs8 -topk8 -v2 aes-256-cbc`.
+    ///
+    /// Ignored for an unencrypted key and when no client certificate is set.
+    /// An encrypted key without a password, a wrong password and an
+    /// unsupported format fail [`Session::open`](crate::Session::open) with
+    /// `ErrorCode::InvalidArgument`, before any request. Secret: redacted in
+    /// `Debug` and never included in errors.
+    pub client_key_password: Option<String>,
 
     /// Check the revocation status of the server certificate chain with Windows
     /// CryptoAPI. Default off. Revoked certificates are always rejected.
@@ -1354,6 +1374,10 @@ impl std::fmt::Debug for TlsConfig {
             .field(
                 "client_key_pem",
                 &self.client_key_pem.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "client_key_password",
+                &self.client_key_password.as_ref().map(|_| "<redacted>"),
             )
             .field(
                 "check_certificate_revocation",
@@ -2701,6 +2725,22 @@ mod tests {
             s.contains("bytes>"),
             "expected cert byte-count summary, got: {s}"
         );
+    }
+
+    #[test]
+    fn tls_config_debug_redacts_client_key_password() {
+        let tls = TlsConfig {
+            client_key_password: Some("hunter2-key-password".to_string()),
+            ..TlsConfig::default()
+        };
+        let s = format!("{tls:?}");
+        assert!(
+            s.contains("client_key_password: Some(\"<redacted>\")"),
+            "expected redaction, got: {s}"
+        );
+        assert!(!s.contains("hunter2-key-password"), "password leaked: {s}");
+        let unset = format!("{:?}", TlsConfig::default());
+        assert!(unset.contains("client_key_password: None"), "{unset}");
     }
 
     #[test]

@@ -367,6 +367,8 @@ struct TlsSpec {
     client_cert_pem: Option<Vec<u8>>,
     /// PEM-encoded private key for the mTLS client certificate. Never log it.
     client_key_pem: Option<Vec<u8>>,
+    /// Password for an encrypted `client_key_pem`. Never log it.
+    client_key_password: Option<String>,
     /// Set by `kernel_session_config_set_tls_certificate_revocation`.
     check_certificate_revocation: Option<bool>,
     accept_undetermined_certificate_revocation: Option<bool>,
@@ -1542,6 +1544,38 @@ pub unsafe extern "C" fn kernel_session_config_set_tls_client_certificate(
     })
 }
 
+/// Set the password for an encrypted mTLS client private key (`BEGIN
+/// ENCRYPTED PRIVATE KEY`, PBES2). Maps to `TlsConfig::client_key_password`.
+///
+/// `password` is `len` UTF-8 bytes, copied into Rust-owned memory, so the
+/// caller may wipe its buffer as soon as this returns. A null pointer or zero
+/// length clears the password. Non-UTF-8 input returns `InvalidArgument` and
+/// leaves the current value unchanged. The password is ignored for an
+/// unencrypted key and when no client certificate is set.
+///
+/// # Safety
+/// `config` must be a live config handle. `password`, if non-null, must point
+/// to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_tls_client_key_password(
+    config: *mut KernelSessionConfig,
+    password: *const u8,
+    len: usize,
+) -> KernelStatusCode {
+    set_on_config(config, |c| {
+        if password.is_null() || len == 0 {
+            c.tls.client_key_password = None;
+            return Ok(());
+        }
+        let bytes = std::slice::from_raw_parts(password, len);
+        let password = std::str::from_utf8(bytes).map_err(|_| {
+            Error::invalid_argument().message("mTLS client key password must be valid UTF-8")
+        })?;
+        c.tls.client_key_password = Some(password.to_owned());
+        Ok(())
+    })
+}
+
 /// Enable or disable TLS certificate-revocation checking (default: off).
 ///
 /// `check_revocation` turns checking on. A revoked certificate is always
@@ -2037,6 +2071,7 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                     skip_hostname_verification: tls.skip_hostname_verification,
                     client_cert_pem: tls.client_cert_pem,
                     client_key_pem: tls.client_key_pem,
+                    client_key_password: tls.client_key_password,
                     check_certificate_revocation: tls.check_certificate_revocation,
                     accept_undetermined_certificate_revocation: tls
                         .accept_undetermined_certificate_revocation,
@@ -2378,6 +2413,62 @@ mod tests {
                 assert!(tls.client_cert_pem.is_none());
                 assert!(tls.client_key_pem.is_none());
             }
+
+            kernel_session_config_free(config);
+        }
+    }
+
+    #[test]
+    fn tls_client_key_password_setter_copies_clears_and_validates() {
+        unsafe {
+            let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_config_new(&mut config),
+                KernelStatusCode::Success
+            );
+            let stored = |config: *mut KernelSessionConfig| {
+                config.as_ref().unwrap().tls.client_key_password.clone()
+            };
+
+            // The setter copies: the caller's buffer is wiped and freed right after.
+            let mut buffer = b"key-password".to_vec();
+            assert_eq!(
+                kernel_session_config_set_tls_client_key_password(
+                    config,
+                    buffer.as_ptr(),
+                    buffer.len(),
+                ),
+                KernelStatusCode::Success
+            );
+            buffer.fill(0);
+            drop(buffer);
+            assert_eq!(stored(config).as_deref(), Some("key-password"));
+
+            // Non-UTF-8 is rejected and leaves the value unchanged.
+            let invalid = [0xff_u8, 0xfe];
+            assert_eq!(
+                kernel_session_config_set_tls_client_key_password(
+                    config,
+                    invalid.as_ptr(),
+                    invalid.len(),
+                ),
+                KernelStatusCode::InvalidArgument
+            );
+            assert_eq!(stored(config).as_deref(), Some("key-password"));
+
+            // A zero length or NULL clears it.
+            assert_eq!(
+                kernel_session_config_set_tls_client_key_password(config, invalid.as_ptr(), 0),
+                KernelStatusCode::Success
+            );
+            assert!(stored(config).is_none());
+            let again = b"again";
+            kernel_session_config_set_tls_client_key_password(config, again.as_ptr(), again.len());
+            assert_eq!(
+                kernel_session_config_set_tls_client_key_password(config, std::ptr::null(), 5),
+                KernelStatusCode::Success
+            );
+            assert!(stored(config).is_none());
 
             kernel_session_config_free(config);
         }

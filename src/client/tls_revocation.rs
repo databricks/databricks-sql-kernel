@@ -659,6 +659,13 @@ pub(crate) fn client_config(tls: &TlsConfig, accept_undetermined: bool) -> Resul
             let chain = CertificateDer::pem_slice_iter(cert)
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(tls_error)?;
+            let decrypted = crate::util::pkcs8_key::decrypt_client_key_pem(
+                key,
+                tls.client_key_password.as_deref(),
+            )?;
+            let key = decrypted
+                .as_ref()
+                .map_or(key.as_slice(), |pem| pem.as_bytes());
             let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key).map_err(tls_error)?;
             builder
                 .with_client_auth_cert(chain, key)

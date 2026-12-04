@@ -229,6 +229,10 @@ pub struct TlsConfig {
     /// Populated from [`crate::config::TlsConfig::client_key_pem`].
     /// Secret material — redacted in `Debug`.
     pub client_key_pem: Option<Vec<u8>>,
+    /// Password for an encrypted [`Self::client_key_pem`]. Populated from
+    /// [`crate::config::TlsConfig::client_key_password`]. Secret — redacted
+    /// in `Debug`.
+    pub client_key_password: Option<String>,
 }
 
 /// The revocation mode for a client, from the public options: `None` when checking is
@@ -298,6 +302,10 @@ impl std::fmt::Debug for TlsConfig {
                 "client_key_pem",
                 &self.client_key_pem.as_ref().map(|_| "<redacted>"),
             )
+            .field(
+                "client_key_password",
+                &self.client_key_password.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -326,6 +334,7 @@ impl TlsConfig {
             trusted_certificate_pem: cfg.custom_ca_cert.clone(),
             client_cert_pem: cfg.client_cert_pem.clone(),
             client_key_pem: cfg.client_key_pem.clone(),
+            client_key_password: cfg.client_key_password.clone(),
         }
     }
 }
@@ -408,8 +417,10 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
 
 #[cfg(feature = "tls-rustls")]
 fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Identity> {
-    // rustls's `from_pem` wants key + cert in one PEM buffer.
-    let mut combined = Vec::with_capacity(key_pem.len() + cert_pem.len() + 1);
+    // rustls's `from_pem` wants key + cert in one PEM buffer. It holds the
+    // plaintext key, so wipe it on drop.
+    let mut combined =
+        zeroize::Zeroizing::new(Vec::with_capacity(key_pem.len() + cert_pem.len() + 1));
     combined.extend_from_slice(key_pem);
     // Guard against a missing trailing newline between the two PEM
     // blocks, which would glue `-----END ... KEY----------BEGIN ...`
@@ -716,6 +727,14 @@ impl DatabricksHttpClient {
         // a partial handshake we should attempt.
         match (&config.tls.client_cert_pem, &config.tls.client_key_pem) {
             (Some(cert), Some(key)) => {
+                // An encrypted key is decrypted first; any other key is used as is.
+                let decrypted = crate::util::pkcs8_key::decrypt_client_key_pem(
+                    key,
+                    config.tls.client_key_password.as_deref(),
+                )?;
+                let key = decrypted
+                    .as_ref()
+                    .map_or(key.as_slice(), |pem| pem.as_bytes());
                 let identity = build_mtls_identity(cert, key)?;
                 builder = builder.identity(identity);
                 debug!(
@@ -2055,10 +2074,17 @@ lGrv15pBcePj
             skip_hostname_verification: true,
             client_cert_pem: Some(b"cert-bytes".to_vec()),
             client_key_pem: Some(b"key-bytes".to_vec()),
+            client_key_password: Some("key-password".to_string()),
             check_certificate_revocation: Some(true),
             accept_undetermined_certificate_revocation: Some(true),
         };
         let internal = TlsConfig::from_public(&public);
+        assert_eq!(
+            internal.client_key_password.as_deref(),
+            Some("key-password")
+        );
+        let debug = format!("{internal:?}");
+        assert!(!debug.contains("key-password"), "password leaked: {debug}");
         assert_eq!(internal.allow_self_signed, Some(true));
         assert_eq!(internal.allow_hostname_mismatch, Some(true));
         assert_eq!(

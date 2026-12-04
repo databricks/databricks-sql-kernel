@@ -525,14 +525,31 @@ KernelStatusCode kernel_session_config_set_tls_skip_hostname_verification(Kernel
 /* Configure a client certificate and private key for mutual TLS (mTLS).
  * Both values are required and configured atomically. `cert_pem` contains
  * the PEM leaf certificate followed by any intermediate certificates;
- * `key_pem` contains the matching unencrypted PEM private key. PKCS#8 is
- * recommended for portability across the kernel's TLS backends.
+ * `key_pem` contains the matching PEM private key. PKCS#8 is recommended for
+ * portability across the kernel's TLS backends. An encrypted PKCS#8 key
+ * (`BEGIN ENCRYPTED PRIVATE KEY`) also needs
+ * `kernel_session_config_set_tls_client_key_password`.
  *
  * A null pointer or zero length for either value returns InvalidArgument.
  * The input buffers are copied before this function returns. */
 KernelStatusCode kernel_session_config_set_tls_client_certificate(
     KernelSessionConfig* config, const uint8_t* cert_pem, size_t cert_len,
     const uint8_t* key_pem, size_t key_len);
+
+/* Set the password (`len` UTF-8 bytes) for an encrypted PKCS#8 mTLS client
+ * private key (PBES2: PBKDF2 or scrypt with AES-CBC, as written by
+ * `openssl pkcs8 -topk8 -v2 aes-256-cbc`). Legacy PEM encryption (DEK-Info)
+ * is rejected at session open. Ignored for an unencrypted key and when no
+ * client certificate is set.
+ *
+ * The buffer is copied before this function returns, so the caller may wipe
+ * it at once. A null pointer or zero length clears the password. Non-UTF-8
+ * input returns InvalidArgument and leaves the current value unchanged. A
+ * missing or wrong password for an encrypted key fails kernel_session_open
+ * with InvalidArgument. */
+KernelStatusCode kernel_session_config_set_tls_client_key_password(KernelSessionConfig* config,
+                                                                   const uint8_t* password,
+                                                                   size_t len);
 
 /* Enable or disable TLS certificate-revocation checking (default: off).
  *
