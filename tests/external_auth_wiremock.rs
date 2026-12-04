@@ -592,7 +592,16 @@ mod c_abi {
         kernel_session_config_set_auth_external, kernel_session_config_set_http_path,
         kernel_session_open, kernel_session_t, KernelAuthHeaders, KernelSessionConfig,
     };
-    use databricks_sql_kernel::c_abi::KernelStatusCode;
+    use databricks_sql_kernel::c_abi::session::{
+        kernel_session_config_set_driver_system_configuration,
+        kernel_session_config_set_retry_config, kernel_session_new_statement, kernel_session_test,
+    };
+    use databricks_sql_kernel::c_abi::statement::{
+        kernel_executed_statement_close, kernel_executed_statement_t, kernel_statement_close,
+        kernel_statement_execute, kernel_statement_set_sql, kernel_statement_t,
+    };
+    use databricks_sql_kernel::c_abi::{kernel_set_call_context, KernelStatusCode};
+    use std::sync::{Condvar, Mutex};
 
     #[derive(Default)]
     struct Probe {
@@ -600,7 +609,11 @@ mod c_abi {
         releases: AtomicUsize,
     }
 
-    unsafe extern "C" fn headers(user_data: *mut c_void, out: *mut KernelAuthHeaders) -> i32 {
+    unsafe extern "C" fn headers(
+        user_data: *mut c_void,
+        _call_context: u64,
+        out: *mut KernelAuthHeaders,
+    ) -> i32 {
         let probe = &*(user_data as *const Probe);
         let n = probe.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let value = CString::new(format!("Bearer c-tok-{n}")).unwrap();
@@ -623,6 +636,404 @@ mod c_abi {
         (*(user_data as *const Probe))
             .releases
             .fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[derive(Default)]
+    struct ContextProbe {
+        seen: Mutex<Vec<u64>>,
+        changed: Condvar,
+        active: AtomicUsize,
+        overlapped: AtomicBool,
+    }
+
+    unsafe extern "C" fn context_headers(
+        user_data: *mut c_void,
+        call_context: u64,
+        out: *mut KernelAuthHeaders,
+    ) -> i32 {
+        let probe = &*(user_data as *const ContextProbe);
+        let mut seen = probe.seen.lock().unwrap();
+        seen.push(call_context);
+        probe.changed.notify_all();
+        if call_context == 101 || call_context == 202 {
+            if probe.active.fetch_add(1, Ordering::SeqCst) == 1 {
+                probe.overlapped.store(true, Ordering::SeqCst);
+                probe.changed.notify_all();
+            }
+            let (_seen, _) = probe
+                .changed
+                .wait_timeout_while(seen, Duration::from_secs(10), |_| {
+                    !probe.overlapped.load(Ordering::SeqCst)
+                })
+                .unwrap();
+            probe.active.fetch_sub(1, Ordering::SeqCst);
+        }
+        let name = CString::new("X-Call-Context").unwrap();
+        let value = CString::new(call_context.to_string()).unwrap();
+        if kernel_auth_headers_add(out, name.as_ptr(), value.as_ptr()) != KernelStatusCode::Success
+        {
+            return 1;
+        }
+        0
+    }
+
+    unsafe extern "C" fn release_context_probe(user_data: *mut c_void) {
+        drop(Arc::from_raw(user_data as *const ContextProbe));
+    }
+
+    #[test]
+    fn call_context_is_isolated_for_open_retry_parallel_calls_and_detached_cleanup() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(
+                    "/api/2.0/connector-service/feature-flags/GOLANG/1.2.3",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"flags":[]}"#))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(SESSIONS))
+                .respond_with(FlakySessionCreate(AtomicUsize::new(0)))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(STATEMENTS))
+                .respond_with(|request: &Request| {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let sql = body["statement"].as_str().unwrap();
+                    let id = sql.strip_prefix("SELECT ").unwrap_or("missing");
+                    ResponseTemplate::new(200)
+                        .set_body_string(select_one_body(&format!("stmt-{id}")))
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .mount(&server)
+                .await;
+            server
+        });
+        let probe = Arc::new(ContextProbe::default());
+        let session = unsafe {
+            let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_config_new(&mut config),
+                KernelStatusCode::Success
+            );
+            let host = CString::new(server.uri()).unwrap();
+            let http_path = CString::new("/sql/1.0/warehouses/test_wh").unwrap();
+            assert_eq!(
+                kernel_session_config_set_http_path(config, host.as_ptr(), http_path.as_ptr()),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_retry_config(config, 10, 10, 2, 10000),
+                KernelStatusCode::Success
+            );
+            let driver = CString::new("databricks-sql-go").unwrap();
+            let version = CString::new("1.2.3").unwrap();
+            let null = std::ptr::null();
+            assert_eq!(
+                kernel_session_config_set_driver_system_configuration(
+                    config,
+                    driver.as_ptr(),
+                    version.as_ptr(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                ),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_auth_external(
+                    config,
+                    Some(context_headers),
+                    Some(release_context_probe),
+                    Arc::into_raw(Arc::clone(&probe)) as *mut c_void
+                ),
+                KernelStatusCode::Success
+            );
+            let mut session: *mut kernel_session_t = std::ptr::null_mut();
+            kernel_set_call_context(77);
+            let status = kernel_session_open(config, &mut session);
+            kernel_set_call_context(0);
+            assert_eq!(status, KernelStatusCode::Success);
+            session
+        };
+        assert_eq!(
+            &*probe.seen.lock().unwrap(),
+            &[77, 77, 77],
+            "preflight, CreateSession, and retry belong to open"
+        );
+        let requests = rt.block_on(async { server.received_requests().await.unwrap() });
+        assert!(
+            requests.iter().any(|r| r.method.as_str() == "GET"
+                && r.url.path().contains("feature-flags")
+                && header(r, "x-call-context") == Some("77")),
+            "feature flag GET uses preflight headers"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == SESSIONS && header(r, "x-call-context") == Some("77"))
+                .count(),
+            2
+        );
+        unsafe {
+            assert_eq!(kernel_session_test(session, 0), KernelStatusCode::Success);
+        }
+        assert!(
+            probe.seen.lock().unwrap().contains(&0),
+            "unset context is zero"
+        );
+
+        let address = session as usize;
+        let threads: Vec<_> = [101, 202]
+            .into_iter()
+            .map(|id| {
+                std::thread::spawn(move || unsafe {
+                    let mut stmt: *mut kernel_statement_t = std::ptr::null_mut();
+                    assert_eq!(
+                        kernel_session_new_statement(address as *mut kernel_session_t, &mut stmt),
+                        KernelStatusCode::Success
+                    );
+                    let sql = CString::new(format!("SELECT {id}")).unwrap();
+                    assert_eq!(
+                        kernel_statement_set_sql(stmt, sql.as_ptr()),
+                        KernelStatusCode::Success
+                    );
+                    let mut executed: *mut kernel_executed_statement_t = std::ptr::null_mut();
+                    kernel_set_call_context(id);
+                    let status = kernel_statement_execute(stmt, &mut executed);
+                    if status == KernelStatusCode::Success {
+                        let next_sql = CString::new(format!("SELECT {}", id * 10 + 1)).unwrap();
+                        assert_eq!(
+                            kernel_statement_set_sql(stmt, next_sql.as_ptr()),
+                            KernelStatusCode::Success
+                        );
+                        let mut second: *mut kernel_executed_statement_t = std::ptr::null_mut();
+                        assert_eq!(
+                            kernel_statement_execute(stmt, &mut second),
+                            KernelStatusCode::Success
+                        );
+                        kernel_set_call_context(0);
+                        assert_eq!(
+                            kernel_executed_statement_close(executed),
+                            KernelStatusCode::Success
+                        );
+                        assert_eq!(
+                            kernel_executed_statement_close(second),
+                            KernelStatusCode::Success
+                        );
+                    } else {
+                        kernel_set_call_context(0);
+                    }
+                    assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
+                    status
+                })
+            })
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), KernelStatusCode::Success);
+        }
+        assert!(
+            probe.overlapped.load(Ordering::SeqCst),
+            "provider calls overlapped"
+        );
+        let posts = rt.block_on(sql_requests(&server));
+        for (sql, id) in [
+            ("SELECT 1", "0"),
+            ("SELECT 101", "101"),
+            ("SELECT 1011", "101"),
+            ("SELECT 202", "202"),
+            ("SELECT 2021", "202"),
+        ] {
+            assert!(
+                posts.iter().any(|r| {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&r.body).unwrap_or_default();
+                    r.url.path() == STATEMENTS
+                        && body["statement"].as_str() == Some(sql)
+                        && header(r, "x-call-context") == Some(id)
+                }),
+                "missing {sql} with context {id}"
+            );
+        }
+        let detached = rt.block_on(async {
+            for _ in 0..200 {
+                let requests = sql_requests(&server).await;
+                if ["101", "202"].into_iter().all(|id| {
+                    requests.iter().any(|r| {
+                        r.method.as_str() == "DELETE"
+                            && r.url.path().ends_with(&format!("/statements/stmt-{id}"))
+                            && header(r, "x-call-context") == Some("0")
+                    })
+                }) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        });
+        assert!(detached, "detached statement close must use context zero");
+        unsafe {
+            kernel_set_call_context(404);
+            let status = kernel_session_close(session);
+            kernel_set_call_context(0);
+            assert_eq!(status, KernelStatusCode::Success);
+        }
+        assert!(probe.seen.lock().unwrap().contains(&404));
+    }
+
+    #[test]
+    fn cancelled_caller_does_not_prevent_inline_orphan_close() {
+        struct ExpiredProbe {
+            expired: AtomicBool,
+            seen: Mutex<Vec<u64>>,
+        }
+
+        unsafe extern "C" fn provide(
+            user_data: *mut c_void,
+            id: u64,
+            out: *mut KernelAuthHeaders,
+        ) -> i32 {
+            let probe = &*(user_data as *const ExpiredProbe);
+            probe.seen.lock().unwrap().push(id);
+            if id == 303 && probe.expired.load(Ordering::SeqCst) {
+                return 1;
+            }
+            let name = CString::new("X-Call-Context").unwrap();
+            let value = CString::new(id.to_string()).unwrap();
+            if kernel_auth_headers_add(out, name.as_ptr(), value.as_ptr())
+                == KernelStatusCode::Success
+            {
+                0
+            } else {
+                1
+            }
+        }
+
+        unsafe extern "C" fn release_probe(user_data: *mut c_void) {
+            drop(Arc::from_raw(user_data as *const ExpiredProbe));
+        }
+
+        let probe = Arc::new(ExpiredProbe {
+            expired: AtomicBool::new(false),
+            seen: Mutex::new(Vec::new()),
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(SESSIONS))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string(r#"{"session_id":"sess-ext","warehouse_id":"test_wh"}"#),
+                )
+                .mount(&server)
+                .await;
+            let probe = Arc::clone(&probe);
+            Mock::given(method("POST"))
+                .and(path(STATEMENTS))
+                .respond_with(move |_: &Request| {
+                    probe.expired.store(true, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_string(
+                        r#"{"statement_id":"stmt-orphan","status":{"state":"PENDING"}}"#,
+                    )
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .mount(&server)
+                .await;
+            server
+        });
+        unsafe {
+            let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_config_new(&mut config),
+                KernelStatusCode::Success
+            );
+            let host = CString::new(server.uri()).unwrap();
+            let path = CString::new("/sql/1.0/warehouses/test_wh").unwrap();
+            assert_eq!(
+                kernel_session_config_set_http_path(config, host.as_ptr(), path.as_ptr()),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_retry_config(config, 1, 1, 0, 10000),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_auth_external(
+                    config,
+                    Some(provide),
+                    Some(release_probe),
+                    Arc::into_raw(Arc::clone(&probe)) as *mut c_void
+                ),
+                KernelStatusCode::Success
+            );
+            let mut session: *mut kernel_session_t = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_open(config, &mut session),
+                KernelStatusCode::Success
+            );
+            let mut stmt: *mut kernel_statement_t = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_new_statement(session, &mut stmt),
+                KernelStatusCode::Success
+            );
+            let sql = CString::new("SELECT 303").unwrap();
+            assert_eq!(
+                kernel_statement_set_sql(stmt, sql.as_ptr()),
+                KernelStatusCode::Success
+            );
+            let mut executed: *mut kernel_executed_statement_t = std::ptr::null_mut();
+            kernel_set_call_context(303);
+            let status = kernel_statement_execute(stmt, &mut executed);
+            kernel_set_call_context(0);
+            assert_eq!(status, KernelStatusCode::Unauthenticated);
+            assert!(executed.is_null());
+            assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
+            kernel_set_call_context(707);
+            let close_status = kernel_session_close(session);
+            kernel_set_call_context(0);
+            assert_eq!(close_status, KernelStatusCode::Success);
+        }
+        let requests = rt.block_on(sql_requests(&server));
+        assert!(
+            requests.iter().any(|r| r.method.as_str() == "POST"
+                && r.url.path() == STATEMENTS
+                && header(r, "x-call-context") == Some("303")),
+            "execute uses the caller ID"
+        );
+        assert!(
+            requests.iter().any(|r| r.method.as_str() == "DELETE"
+                && r.url.path().ends_with("/statements/stmt-orphan")
+                && header(r, "x-call-context") == Some("0")),
+            "inline orphan close must reach the server without the expired caller"
+        );
+        assert!(
+            requests.iter().any(|r| r.method.as_str() == "DELETE"
+                && r.url.path().ends_with("/sessions/sess-ext")
+                && header(r, "x-call-context") == Some("707")),
+            "explicit close keeps its caller ID"
+        );
+        let seen = probe.seen.lock().unwrap();
+        assert!(
+            seen.iter().filter(|id| **id == 303).count() >= 2,
+            "poll must try the expired caller ID"
+        );
     }
 
     #[test]

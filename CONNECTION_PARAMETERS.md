@@ -161,13 +161,20 @@ and `User-Agent`, `Content-Type`, `Content-Length`, `Host`, `Transfer-Encoding`,
 `Connection`, `Accept-Encoding`, `x-databricks-org-id` and the per-request
 `x-databricks-metadata-operation-type`, `x-databricks-sea-can-run-fully-sync`,
 and `x-databricks-require-thrift-native-metadata` are ignored. A provider error
-fails the request with `Unauthenticated`, without a retry. External authentication
-is async-only; the kernel's token-federation exchange does not run for this variant.
+fails the request with `Unauthenticated`, without a retry. Calls can overlap, and
+the kernel puts no timeout on a provider call; a provider that needs one should
+enforce it. External authentication is async-only; the kernel's token-federation
+exchange does not run for this variant.
 Bindings: pyo3
 `auth_type="external"` + `header_provider` (a callable returning a
 `dict[str, str]`); napi `authMode: External` + an async `headerProvider`
 (second `openSession` argument) returning `HeaderEntry[]`; C ABI
 `kernel_session_config_set_auth_external` with a `KernelAuthHeadersCallback`.
+For the C ABI, set `kernel_set_call_context` before each blocking call and reset
+it afterwards on the same OS thread. The callback receives that ID, or zero for
+kernel-owned work, including inline cleanup; it can run after the call returns,
+so IDs must not be reused while callbacks can remain pending and expired IDs must
+be handled safely.
 The Python and Node bindings reject conflicting token, OAuth, JWT, Azure,
 federation and token-cache options with External authentication.
 

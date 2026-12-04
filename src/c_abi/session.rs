@@ -142,9 +142,13 @@ pub struct KernelAuthHeaders {
 /// with [`kernel_auth_headers_set_error`]. The kernel copies every string before
 /// the callback returns. The callback runs on kernel threads, possibly
 /// concurrently, and must not call kernel entry points other than
-/// `kernel_auth_headers_*`.
-pub type KernelAuthHeadersCallback =
-    unsafe extern "C" fn(user_data: *mut c_void, headers: *mut KernelAuthHeaders) -> i32;
+/// `kernel_auth_headers_*`. `call_context` is the ID set on the calling
+/// thread, or zero for kernel-owned work and calls without an ID.
+pub type KernelAuthHeadersCallback = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    call_context: u64,
+    headers: *mut KernelAuthHeaders,
+) -> i32;
 
 /// Optional host callback that releases `user_data` once the kernel no longer
 /// needs it: when the session is closed and dropped, when the config is freed
@@ -173,13 +177,13 @@ impl Drop for ExternalAuthCallback {
 }
 
 impl ExternalAuthCallback {
-    fn call(&self) -> Result<Vec<(String, String)>, Error> {
+    fn call(&self, call_context: u64) -> Result<Vec<(String, String)>, Error> {
         let mut out = KernelAuthHeaders {
             headers: Vec::new(),
             error: None,
         };
         // SAFETY: the host's callback contract; `out` outlives the call.
-        let status = unsafe { (self.callback)(self.user_data, &mut out) };
+        let status = unsafe { (self.callback)(self.user_data, call_context, &mut out) };
         if status != 0 {
             let detail = out
                 .error
@@ -1911,7 +1915,9 @@ fn auth_spec_to_config(
                 // a slow callback never holds a runtime worker that other
                 // in-flight requests need.
                 async move {
-                    match tokio::task::spawn_blocking(move || callback.call()).await {
+                    // Task locals do not propagate to the blocking pool.
+                    let call_context = super::current_call_context();
+                    match tokio::task::spawn_blocking(move || callback.call(call_context)).await {
                         Ok(headers) => headers,
                         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
                         Err(e) => Err(Error::io()
@@ -2811,7 +2817,11 @@ mod tests {
             release: Mutex<mpsc::Receiver<()>>,
         }
 
-        unsafe extern "C" fn slow(user_data: *mut c_void, out: *mut KernelAuthHeaders) -> i32 {
+        unsafe extern "C" fn slow(
+            user_data: *mut c_void,
+            _call_context: u64,
+            out: *mut KernelAuthHeaders,
+        ) -> i32 {
             let gate = &*(user_data as *const Gate);
             let _ = gate.entered.lock().unwrap().send(());
             let _ = gate

@@ -82,6 +82,34 @@ pub type KernelLogCallback = unsafe extern "C" fn(
 /// process (matches the migration-plan §5.2 contract).
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
+thread_local! {
+    static CALL_CONTEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+tokio::task_local! {
+    static TASK_CALL_CONTEXT: u64;
+}
+
+/// Set the context ID for subsequent blocking C calls on this OS thread.
+/// Zero means no caller. The host must reset it to zero after the call and
+/// keep all three operations on the same OS thread.
+#[no_mangle]
+pub extern "C" fn kernel_set_call_context(id: u64) {
+    CALL_CONTEXT.set(id);
+}
+
+fn current_call_context() -> u64 {
+    TASK_CALL_CONTEXT.try_with(|id| *id).unwrap_or(0)
+}
+
+/// Run kernel-owned cleanup without attributing it to a caller.
+pub(crate) async fn without_call_context<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    TASK_CALL_CONTEXT.scope(0, future).await
+}
+
 // The kernel-owned worker stack floor lives in `crate::util::runtime` as a
 // single source of truth shared with the telemetry runtime; see that module
 // for the floor-not-cap semantics and the #326 / #328 history.
@@ -228,6 +256,7 @@ where
 {
     use futures::future::FutureExt as _;
 
+    let call_context = CALL_CONTEXT.get();
     error::clear_error();
     // Reject reentrancy explicitly: a consumer that invokes a `kernel_*`
     // entry point from a thread already running inside a Tokio runtime would
@@ -278,7 +307,9 @@ where
         std::sync::mpsc::sync_channel::<Result<crate::kernel_error::Result<T>, PanicPayload>>(1);
     let future = fut_builder();
     let task = async move {
-        let outcome = std::panic::AssertUnwindSafe(future).catch_unwind().await;
+        let outcome = std::panic::AssertUnwindSafe(TASK_CALL_CONTEXT.scope(call_context, future))
+            .catch_unwind()
+            .await;
         // `future` (and any borrows it held) is fully dropped by the time
         // `.catch_unwind().await` resolves, i.e. before we signal completion.
         let _ = tx.send(outcome);
@@ -438,6 +469,19 @@ impl From<crate::kernel_error::ErrorCode> for KernelStatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_context_is_zero_and_restores_the_caller() {
+        kernel_set_call_context(91);
+        let result = block_on_ffi(|| async {
+            let before = current_call_context();
+            let cleanup = without_call_context(async { current_call_context() }).await;
+            let after = current_call_context();
+            Ok((before, cleanup, after))
+        });
+        kernel_set_call_context(0);
+        assert_eq!(result.unwrap(), (91, 0, 91));
+    }
 
     const SMALL_STACK_CHILD: &str = "DATABRICKS_KERNEL_SMALL_STACK_CHILD";
 
