@@ -27,8 +27,14 @@ changes go in the root `NEXT_CHANGELOG.md`.
   `is_volume_operation`. `KernelError` carries `local_os_error` and `local_path` for local
   file failures. A positive `request_timeout_secs` also sets the transfer idle
   limit.
+- `Session(..., retry_dangerous_codes=None, retry_require_retry_after=None,
+  retry_max_redirects=None)` pass the connector's `_retry_dangerous_codes`,
+  `_respect_server_retry_after_header` and `_retry_max_redirects` to the kernel.
 
 ### Changed
+
+- `retry_min_wait_secs`, `retry_max_wait_secs` and `retry_overall_timeout_secs`
+  accept fractional seconds; a negative or non-finite value raises `ValueError`.
 - Allow pyarrow 24.x through 26.x on Python 3.10+ (`pyarrow>=23.0.1,<27`),
   so the wheel installs alongside pyarrow 26, the first release clear of
   CVE-2026-92287. Fresh `[kernel]` installs without their own pyarrow pin now

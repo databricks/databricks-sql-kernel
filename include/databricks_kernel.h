@@ -578,8 +578,10 @@ KernelStatusCode kernel_session_config_set_tls_certificate_revocation(
  * `min_wait_ms` guarantees ZERO retries (the first backoff already exceeds the
  * budget); it is accepted but the kernel logs a warning.
  *
- * `min_wait_ms == 0` or `max_wait_ms < min_wait_ms` returns InvalidArgument.
- * Benefits ODBC too. */
+ * `min_wait_ms == 0` returns InvalidArgument. A `max_wait_ms < min_wait_ms`
+ * pair is corrected (max raised to min) with a warning. A server
+ * `Retry-After` is floored at `min_wait_ms` and bounded by the retry budget,
+ * not by `max_wait_ms`. Benefits ODBC too. */
 KernelStatusCode kernel_session_config_set_retry_config(KernelSessionConfig* config,
                                                         uint64_t min_wait_ms, uint64_t max_wait_ms,
                                                         uint32_t max_retries,

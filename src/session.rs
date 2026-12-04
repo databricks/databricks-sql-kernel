@@ -1137,6 +1137,7 @@ fn build_http_client_config(config: &SessionConfig, org_id: Option<String>) -> H
         tls: HttpTlsConfig::from_public(&config.tls),
         org_id,
         custom_headers: config.http.custom_headers.clone(),
+        max_redirects: config.http.max_redirects,
         ..HttpClientConfig::default()
     }
 }
@@ -1232,6 +1233,8 @@ fn build_retry_configs_for_session(
         max_wait,
         max_retries: config.http.retry_max_retries,
         overall_timeout: config.http.overall_timeout,
+        non_idempotent_retry_codes: config.http.retry_non_idempotent_codes.clone(),
+        require_retry_after: config.http.retry_require_retry_after,
         ..RetryConfig::default()
     };
     let mut overrides: HashMap<RequestCategory, RetryConfigOverrides> = HashMap::new();
@@ -1829,9 +1832,17 @@ mod retry_config_tests {
             retry_max_wait: Duration::from_secs(90),
             retry_max_retries: 7,
             overall_timeout: Duration::from_secs(600),
+            retry_non_idempotent_codes: [502].into_iter().collect(),
+            retry_require_retry_after: true,
+            max_redirects: Some(2),
             ..HttpConfig::default()
         };
-        let configs = build_retry_configs_for_session(&config_with_http(http));
+        let session_config = config_with_http(http);
+        assert_eq!(
+            build_http_client_config(&session_config, None).max_redirects,
+            Some(2)
+        );
+        let configs = build_retry_configs_for_session(&session_config);
 
         // SEA inherits the user-tuned global config. (CloudFetch does NOT —
         // it keeps a fixed no-HTTP-retry override; see
@@ -1845,6 +1856,8 @@ mod retry_config_tests {
             Duration::from_secs(600),
             "Sea overall_timeout"
         );
+        assert!(c.non_idempotent_retry_codes.contains(&502));
+        assert!(c.require_retry_after);
     }
 
     #[test]

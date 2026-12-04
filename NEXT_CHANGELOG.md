@@ -40,9 +40,15 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - ADBC: the `adbc.databricks.statement.staging_allowed_local_paths` statement
   option runs Volume transfers. The driver takes no upload bytes, so a
   `PUT '__input_stream__'` fails with `InvalidArguments`.
+- Retry tuning: `HttpConfig::retry_non_idempotent_codes` adds HTTP codes on which
+  statement execution is retried, `retry_require_retry_after` retries only responses
+  with `Retry-After`, and `max_redirects` caps the redirects followed per request.
 
 ### Changed
 
+- A server `Retry-After` is now honored past `HttpConfig::retry_max_wait`, up to
+  `overall_timeout`, and an HTTP 501 is no longer retried. `RetryConfig` and
+  `HttpClientConfig` have new public fields; code that builds them with struct literals must set them.
 - Proxy credentials are redacted from proxy URLs in errors, logs and `Debug`
   output.
 - `Error` and `ResultManifest` have new public fields (`local_error`,

@@ -186,15 +186,43 @@ fn geospatial_result_representation(enabled: bool) -> GeospatialResultRepresenta
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The `retry_*` kwargs. Seconds are floats so sub-second values keep their
+/// precision.
+#[derive(Default)]
+struct RetryKwargs {
+    min_wait_secs: Option<f64>,
+    max_wait_secs: Option<f64>,
+    max_attempts: Option<u32>,
+    overall_timeout_secs: Option<f64>,
+    dangerous_codes: Option<Vec<u16>>,
+    require_retry_after: Option<bool>,
+    max_redirects: Option<u32>,
+}
+
+impl RetryKwargs {
+    fn is_mentioned(&self) -> bool {
+        self.min_wait_secs.is_some()
+            || self.max_wait_secs.is_some()
+            || self.max_attempts.is_some()
+            || self.overall_timeout_secs.is_some()
+            || self.dangerous_codes.is_some()
+            || self.require_retry_after.is_some()
+            || self.max_redirects.is_some()
+    }
+}
+
+/// A finite, non-negative number of seconds as a `Duration`.
+fn retry_secs(name: &str, secs: f64) -> PyResult<std::time::Duration> {
+    std::time::Duration::try_from_secs_f64(secs).map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err(format!("{name} must be finite and >= 0"))
+    })
+}
+
 fn build_http_config(
     sea_response_compression_enabled: bool,
     request_timeout_secs: Option<f64>,
     max_connections: Option<usize>,
-    retry_min_wait_secs: Option<u64>,
-    retry_max_wait_secs: Option<u64>,
-    retry_max_attempts: Option<u32>,
-    retry_overall_timeout_secs: Option<u64>,
+    retry: RetryKwargs,
     http_headers: Option<Vec<(String, String)>>,
 ) -> PyResult<Option<databricks_sql_kernel::HttpConfig>> {
     // Zero means "keep the kernel default", matching the C ABI setter. Use a
@@ -229,10 +257,7 @@ fn build_http_config(
     if !sea_response_compression_enabled
         && request_timeout.is_none()
         && max_connections.is_none()
-        && retry_min_wait_secs.is_none()
-        && retry_max_wait_secs.is_none()
-        && retry_max_attempts.is_none()
-        && retry_overall_timeout_secs.is_none()
+        && !retry.is_mentioned()
         && !has_http_headers
     {
         return Ok(None);
@@ -246,18 +271,25 @@ fn build_http_config(
     if let Some(max) = max_connections {
         http.pool_max_idle_per_host = max;
     }
-    if let Some(s) = retry_min_wait_secs {
-        http.retry_min_wait = std::time::Duration::from_secs(s);
+    if let Some(s) = retry.min_wait_secs {
+        http.retry_min_wait = retry_secs("retry_min_wait_secs", s)?;
     }
-    if let Some(s) = retry_max_wait_secs {
-        http.retry_max_wait = std::time::Duration::from_secs(s);
+    if let Some(s) = retry.max_wait_secs {
+        http.retry_max_wait = retry_secs("retry_max_wait_secs", s)?;
     }
-    if let Some(attempts) = retry_max_attempts {
+    if let Some(attempts) = retry.max_attempts {
         http.retry_max_retries = attempts.saturating_sub(1);
     }
-    if let Some(s) = retry_overall_timeout_secs {
-        http.overall_timeout = std::time::Duration::from_secs(s);
+    if let Some(s) = retry.overall_timeout_secs {
+        http.overall_timeout = retry_secs("retry_overall_timeout_secs", s)?;
     }
+    if let Some(codes) = retry.dangerous_codes {
+        http.retry_non_idempotent_codes = codes.into_iter().collect();
+    }
+    if let Some(require) = retry.require_retry_after {
+        http.retry_require_retry_after = require;
+    }
+    http.max_redirects = retry.max_redirects;
     if let Some(headers) = http_headers {
         http.custom_headers = headers;
     }
@@ -359,13 +391,19 @@ impl Session {
     /// Retry/backoff: all optional, default to the kernel's built-in
     /// policy (1s/60s backoff, 6 total attempts, 900s budget) when
     /// unset. `retry_min_wait_secs` / `retry_max_wait_secs` bound the
-    /// exponential backoff (and clamp a server `Retry-After`);
+    /// exponential backoff (a server `Retry-After` is floored at the
+    /// minimum and bounded by the overall budget, not the maximum);
     /// `retry_max_attempts` is the **total** number of attempts
     /// (converted to the kernel's retries-after-first internally, so
     /// `0`/`1` both mean a single attempt); `retry_overall_timeout_secs`
-    /// caps cumulative time across retries. These apply to SQL +
-    /// CloudFetch requests; token-endpoint (auth) calls keep a fixed
-    /// fast-fail policy.
+    /// caps cumulative time across retries. The three seconds values may
+    /// be fractional; a negative or non-finite value raises `ValueError`.
+    /// `retry_dangerous_codes` lists extra HTTP codes on which statement
+    /// execution is retried; `retry_require_retry_after=True` retries an
+    /// HTTP error only when it carries `Retry-After`;
+    /// `retry_max_redirects` caps the redirects followed per request.
+    /// These apply to SQL + CloudFetch requests; token-endpoint (auth) calls
+    /// keep a fixed fast-fail policy.
     ///
     /// `request_timeout_secs` sets the total timeout for one HTTP request,
     /// from connection start through response-body completion. A separate
@@ -434,6 +472,9 @@ impl Session {
         retry_max_wait_secs=None,
         retry_max_attempts=None,
         retry_overall_timeout_secs=None,
+        retry_dangerous_codes=None,
+        retry_require_retry_after=None,
+        retry_max_redirects=None,
         http_headers=None,
         catalog=None,
         schema=None,
@@ -499,10 +540,13 @@ impl Session {
         sea_response_compression_enabled: bool,
         request_timeout_secs: Option<f64>,
         max_connections: Option<usize>,
-        retry_min_wait_secs: Option<u64>,
-        retry_max_wait_secs: Option<u64>,
+        retry_min_wait_secs: Option<f64>,
+        retry_max_wait_secs: Option<f64>,
         retry_max_attempts: Option<u32>,
-        retry_overall_timeout_secs: Option<u64>,
+        retry_overall_timeout_secs: Option<f64>,
+        retry_dangerous_codes: Option<Vec<u16>>,
+        retry_require_retry_after: Option<bool>,
+        retry_max_redirects: Option<u32>,
         http_headers: Option<Vec<(String, String)>>,
         catalog: Option<String>,
         schema: Option<String>,
@@ -672,10 +716,15 @@ impl Session {
             sea_response_compression_enabled,
             request_timeout_secs,
             max_connections,
-            retry_min_wait_secs,
-            retry_max_wait_secs,
-            retry_max_attempts,
-            retry_overall_timeout_secs,
+            RetryKwargs {
+                min_wait_secs: retry_min_wait_secs,
+                max_wait_secs: retry_max_wait_secs,
+                max_attempts: retry_max_attempts,
+                overall_timeout_secs: retry_overall_timeout_secs,
+                dangerous_codes: retry_dangerous_codes,
+                require_retry_after: retry_require_retry_after,
+                max_redirects: retry_max_redirects,
+            },
             http_headers,
         )?;
 
@@ -959,21 +1008,31 @@ mod send_sync_tests {
         .is_ok());
     }
 
+    fn http_config(
+        request_timeout_secs: Option<f64>,
+        max_connections: Option<usize>,
+    ) -> PyResult<Option<databricks_sql_kernel::HttpConfig>> {
+        build_http_config(
+            false,
+            request_timeout_secs,
+            max_connections,
+            RetryKwargs::default(),
+            None,
+        )
+    }
+
+    fn retry_config(retry: RetryKwargs) -> PyResult<databricks_sql_kernel::HttpConfig> {
+        build_http_config(false, None, None, retry, None)
+            .map(|http| http.expect("a retry kwarg builds an HTTP config"))
+    }
+
     #[test]
     fn request_timeout_kwarg_maps_to_http_config() {
         let default = databricks_sql_kernel::HttpConfig::default();
-        assert!(
-            build_http_config(false, None, None, None, None, None, None, None)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            build_http_config(false, Some(0.0), None, None, None, None, None, None)
-                .unwrap()
-                .is_none()
-        );
+        assert!(http_config(None, None).unwrap().is_none());
+        assert!(http_config(Some(0.0), None).unwrap().is_none());
 
-        let http = build_http_config(false, Some(0.5), None, None, None, None, None, None)
+        let http = http_config(Some(0.5), None)
             .unwrap()
             .expect("positive request timeout should build an HTTP config");
         assert_eq!(http.request_timeout, std::time::Duration::from_millis(500));
@@ -981,51 +1040,110 @@ mod send_sync_tests {
         assert_eq!(http.overall_timeout, default.overall_timeout);
 
         let one_ns = std::time::Duration::from_nanos(1).as_secs_f64();
-        assert!(build_http_config(
-            false,
-            Some(one_ns / 1_000.0),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None
-        )
-        .is_err());
-        let http = build_http_config(false, Some(one_ns), None, None, None, None, None, None)
+        assert!(http_config(Some(one_ns / 1_000.0), None).is_err());
+        let http = http_config(Some(one_ns), None)
             .unwrap()
             .expect("one-nanosecond request timeout should be accepted");
         assert_eq!(http.request_timeout, std::time::Duration::from_nanos(1));
 
-        assert!(build_http_config(false, Some(-1.0), None, None, None, None, None, None).is_err());
-        assert!(
-            build_http_config(false, Some(f64::NAN), None, None, None, None, None, None).is_err()
-        );
+        assert!(http_config(Some(-1.0), None).is_err());
+        assert!(http_config(Some(f64::NAN), None).is_err());
     }
 
     #[test]
     fn max_connections_kwarg_maps_to_http_config() {
         let default = databricks_sql_kernel::HttpConfig::default();
-        let http = build_http_config(false, None, Some(17), None, None, None, None, None)
+        let http = http_config(None, Some(17))
             .unwrap()
             .expect("max connections should build an HTTP config");
         assert_eq!(http.pool_max_idle_per_host, 17);
         assert_eq!(http.request_timeout, default.request_timeout);
 
-        assert!(build_http_config(false, None, Some(0), None, None, None, None, None).is_err());
+        assert!(http_config(None, Some(0)).is_err());
     }
 
     #[test]
     fn sea_response_compression_kwarg_maps_to_http_config() {
-        assert!(
-            build_http_config(false, None, None, None, None, None, None, None)
-                .unwrap()
-                .is_none()
-        );
-        let http = build_http_config(true, None, None, None, None, None, None, None)
+        assert!(http_config(None, None).unwrap().is_none());
+        let http = build_http_config(true, None, None, RetryKwargs::default(), None)
             .unwrap()
             .expect("enabling SEA response compression should build an HTTP config");
         assert!(http.sea_response_compression_enabled);
+    }
+
+    #[test]
+    fn fractional_retry_seconds_keep_their_precision() {
+        let http = retry_config(RetryKwargs {
+            min_wait_secs: Some(0.5),
+            max_wait_secs: Some(7.25),
+            overall_timeout_secs: Some(1.5),
+            ..RetryKwargs::default()
+        })
+        .unwrap();
+        assert_eq!(http.retry_min_wait, std::time::Duration::from_millis(500));
+        assert_eq!(http.retry_max_wait, std::time::Duration::from_millis(7_250));
+        assert_eq!(
+            http.overall_timeout,
+            std::time::Duration::from_millis(1_500)
+        );
+
+        // Whole seconds behave as before.
+        let http = retry_config(RetryKwargs {
+            min_wait_secs: Some(2.0),
+            max_attempts: Some(4),
+            ..RetryKwargs::default()
+        })
+        .unwrap();
+        assert_eq!(http.retry_min_wait, std::time::Duration::from_secs(2));
+        assert_eq!(http.retry_max_retries, 3);
+
+        for bad in [-0.5, f64::NAN, f64::INFINITY] {
+            for retry in [
+                RetryKwargs {
+                    min_wait_secs: Some(bad),
+                    ..RetryKwargs::default()
+                },
+                RetryKwargs {
+                    max_wait_secs: Some(bad),
+                    ..RetryKwargs::default()
+                },
+                RetryKwargs {
+                    overall_timeout_secs: Some(bad),
+                    ..RetryKwargs::default()
+                },
+            ] {
+                assert!(retry_config(retry).is_err(), "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn retry_policy_kwargs_map_to_http_config() {
+        let http = retry_config(RetryKwargs {
+            dangerous_codes: Some(vec![502, 504, 502]),
+            require_retry_after: Some(true),
+            max_redirects: Some(3),
+            ..RetryKwargs::default()
+        })
+        .unwrap();
+        assert_eq!(
+            http.retry_non_idempotent_codes,
+            [502, 504].into_iter().collect()
+        );
+        assert!(http.retry_require_retry_after);
+        assert_eq!(http.max_redirects, Some(3));
+
+        // Each kwarg alone is enough to build a config; the rest keep defaults.
+        let default = databricks_sql_kernel::HttpConfig::default();
+        let http = retry_config(RetryKwargs {
+            max_redirects: Some(0),
+            ..RetryKwargs::default()
+        })
+        .unwrap();
+        assert_eq!(http.max_redirects, Some(0));
+        assert!(http.retry_non_idempotent_codes.is_empty());
+        assert!(!http.retry_require_retry_after);
+        assert_eq!(http.retry_min_wait, default.retry_min_wait);
     }
 
     #[test]

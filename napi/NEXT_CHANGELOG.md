@@ -31,6 +31,8 @@ layout, or npm publishing. Pure-kernel changes go in the root
 
 - `socketTimeoutMs: 0` keeps the kernel default instead of setting a zero
   request timeout.
+- `retryMinWaitSecs`, `retryMaxWaitSecs` and `retryOverallTimeoutSecs` keep
+  fractional seconds; a negative or non-finite value gives `InvalidArgument`.
 - `AsyncStatement.close()` cancels the statement first when another call on it,
   such as `awaitResult()`, is still running, instead of waiting for it.
 

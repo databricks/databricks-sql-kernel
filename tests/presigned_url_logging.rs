@@ -63,7 +63,7 @@ async fn request_error_and_logs_drop_presigned_query() {
         max_wait: Duration::from_millis(50),
         overall_timeout: Duration::from_secs(10),
         max_retries: 1,
-        override_retryable_codes: None,
+        ..RetryConfig::default()
     };
     let client = DatabricksHttpClient::new(
         HttpClientConfig::default(),
