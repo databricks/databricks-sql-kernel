@@ -100,7 +100,7 @@ jobs:
           cargo package --list --allow-dirty --manifest-path adbc/Cargo.toml | grep -qx NOTICE
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@41049aa56687c35e0afa74eed4f09cec4f9afabf # v2.85.2
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           # Pin the version: an unpinned `tool: cargo-deny` lets
           # install-action grab whatever's newest, and cargo-deny's CLI
