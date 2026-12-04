@@ -155,11 +155,13 @@ typedef struct {
   int calls;
   int releases;
   const char* mode; /* "fail" or "crlf" */
+  uint64_t call_context;
 } ExternalProbe;
 
-static int32_t probe_headers(void* user_data, KernelAuthHeaders* headers) {
+static int32_t probe_headers(void* user_data, uint64_t call_context, KernelAuthHeaders* headers) {
   ExternalProbe* probe = (ExternalProbe*)user_data;
   probe->calls++;
+  probe->call_context = call_context;
   if (strcmp(probe->mode, "fail") == 0) {
     (void)kernel_auth_headers_set_error(headers, "probe provider says no");
     return 1;
@@ -172,7 +174,7 @@ static void probe_release(void* user_data) { ((ExternalProbe*)user_data)->releas
 
 static void test_auth_external_setter(void) {
   KernelSessionConfig* config = NULL;
-  ExternalProbe probe = {0, 0, "fail"};
+  ExternalProbe probe = {0, 0, "fail", 0};
 
   /* Rejected calls never take ownership of user_data. */
   KernelStatusCode rc = kernel_session_config_set_auth_external(NULL, probe_headers,
@@ -199,7 +201,10 @@ static void test_auth_external_setter(void) {
   (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
   (void)kernel_session_config_set_auth_external(config, probe_headers, probe_release, &probe);
   kernel_session_t* session = NULL;
+  kernel_set_call_context(42);
   rc = kernel_session_open(config, &session);
+  kernel_set_call_context(0);
+  CHECK(probe.call_context == 42, "callback receives the call context");
   CHECK(rc == KernelStatusCode_Unauthenticated, "failing callback → Unauthenticated");
   CHECK(session == NULL, "session stays null when the callback fails");
   KernelError err;
@@ -212,12 +217,13 @@ static void test_auth_external_setter(void) {
 
   /* A header value with CR/LF is rejected and never echoed. */
   config = NULL;
-  probe = (ExternalProbe){0, 0, "crlf"};
+  probe = (ExternalProbe){0, 0, "crlf", 999};
   (void)kernel_session_config_new(&config);
   (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
   (void)kernel_session_config_set_auth_external(config, probe_headers, probe_release, &probe);
   rc = kernel_session_open(config, &session);
   CHECK(rc == KernelStatusCode_Unauthenticated, "CR/LF header value → Unauthenticated");
+  CHECK(probe.call_context == 0, "reset call context defaults to zero");
   memset(&err, 0, sizeof(err));
   CHECK(kernel_get_last_error(&err) && err.message != NULL &&
             strstr(err.message, "X-Injected") == NULL,

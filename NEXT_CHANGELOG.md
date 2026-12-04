@@ -24,7 +24,8 @@ changes go in their respective binding's NEXT_CHANGELOG.
   `HTTPS_PROXY` and `ALL_PROXY` accept SOCKS4 and SOCKS5 proxy URLs.
 - Custom credentials providers: `AuthConfig::External` and the C ABI
   `kernel_session_config_set_auth_external` call the caller's provider for the
-  auth headers of every request, so the host can refresh credentials.
+  auth headers of every request, so the host can refresh credentials. The C callback
+  receives a per-call context ID set with `kernel_set_call_context`.
 - Volume `PUT`, `GET` and `REMOVE`: with `StatementSpec::volume` set, executing
   a statement the server marks as a Volume operation also runs its file
   transfer. Local paths, with symlinks resolved, must be inside the caller's
