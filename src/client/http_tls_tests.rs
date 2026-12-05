@@ -29,7 +29,10 @@ enum CertificateFailure {
     Expired,
 }
 
-fn test_client(config: HttpClientConfig, overall_timeout: Duration) -> DatabricksHttpClient {
+pub(super) fn test_client(
+    config: HttpClientConfig,
+    overall_timeout: Duration,
+) -> DatabricksHttpClient {
     let retry = RetryConfig {
         max_retries: 2,
         min_wait: Duration::from_millis(1),

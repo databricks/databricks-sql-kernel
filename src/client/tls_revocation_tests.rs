@@ -838,3 +838,17 @@ async fn unusable_presented_intermediate_does_not_hide_a_revoked_leaf() {
         );
     }
 }
+
+#[test]
+fn revocation_config_uses_the_process_provider() {
+    let config = client_config(&TlsConfig::default(), false).unwrap();
+    let provider = config.crypto_provider();
+    assert!(Arc::ptr_eq(
+        provider,
+        CryptoProvider::get_default().unwrap()
+    ));
+    assert_eq!(
+        provider.kx_groups[0].name(),
+        rustls::NamedGroup::X25519MLKEM768
+    );
+}

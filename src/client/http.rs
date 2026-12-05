@@ -1250,6 +1250,10 @@ impl DatabricksHttpClient {
 #[path = "http_tls_tests.rs"]
 mod tls_tests;
 
+#[cfg(all(test, feature = "tls-rustls"))]
+#[path = "http_pqc_tests.rs"]
+mod pqc_tests;
+
 #[cfg(test)]
 mod revocation_support_tests {
     use super::{revocation_unsupported_message, DatabricksHttpClient, HttpClientConfig};
