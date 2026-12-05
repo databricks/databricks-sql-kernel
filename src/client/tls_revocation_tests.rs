@@ -253,7 +253,7 @@ fn spawn_tls_chain(
     key_der: Vec<u8>,
     mtls_root: Option<CertificateDer<'static>>,
 ) -> SocketAddr {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap();
@@ -299,7 +299,7 @@ fn spawn_tls_chain(
 
 /// A TLS server that keeps session state, and records the kind of each handshake it sees.
 fn spawn_resuming_server(pki: &Pki) -> (SocketAddr, Arc<Mutex<Vec<HandshakeKind>>>) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -310,7 +310,7 @@ fn spawn_resuming_server(pki: &Pki) -> (SocketAddr, Arc<Mutex<Vec<HandshakeKind>
         )
         .unwrap();
     config.session_storage = rustls::server::ServerSessionMemoryCache::new(32);
-    config.ticketer = rustls::crypto::ring::Ticketer::new().unwrap();
+    config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().unwrap();
     let config = Arc::new(config);
     let kinds = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

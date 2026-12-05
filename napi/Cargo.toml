@@ -77,7 +77,8 @@ napi-derive = "3"
 # between `native-tls` (system OpenSSL 1.1 on Linux) and Node.js (statically
 # linked OpenSSL 3.x): loading a napi module that pulls in OpenSSL 1.1
 # symbols into a Node process segfaults before any Rust code runs. The
-# pure-Rust rustls backend has no such conflict.
+# rustls backend compiles aws-lc-rs into the module with version-prefixed
+# symbols, so it has no such conflict.
 #
 # Direct-Rust users + the C-ABI (future ODBC) keep `tls-native` via the
 # kernel's default feature.
