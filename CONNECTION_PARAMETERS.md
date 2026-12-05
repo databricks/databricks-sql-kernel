@@ -247,7 +247,8 @@ Setting only one of `client_cert_pem` / `client_key_pem` is rejected at
 
 `tls-rustls` builds offer the post-quantum key exchange `X25519MLKEM768` first.
 Set `DATABRICKS_KERNEL_DISABLE_PQC=1` to offer only classical groups, for
-networks that drop the larger ClientHello.
+networks that drop the larger ClientHello. A rustls crypto provider that the host
+application installs first takes precedence, and the variable then has no effect.
 
 ## `ResultConfig` — result handling (optional)
 

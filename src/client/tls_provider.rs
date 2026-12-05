@@ -16,7 +16,7 @@ use std::sync::Once;
 
 use rustls::NamedGroup;
 
-use crate::klog::debug;
+use crate::klog::{debug, warn};
 
 const DISABLE_PQC: &str = "DATABRICKS_KERNEL_DISABLE_PQC";
 
@@ -27,8 +27,9 @@ const DISABLE_PQC: &str = "DATABRICKS_KERNEL_DISABLE_PQC";
 pub(crate) fn install() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
+        let disable_pqc = pqc_disabled(std::env::var(DISABLE_PQC).ok().as_deref());
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        if pqc_disabled(std::env::var(DISABLE_PQC).ok().as_deref()) {
+        if disable_pqc {
             provider.kx_groups.retain(|group| {
                 matches!(
                     group.name(),
@@ -38,7 +39,11 @@ pub(crate) fn install() {
             debug!("post-quantum key exchange disabled by DATABRICKS_KERNEL_DISABLE_PQC");
         }
         if provider.install_default().is_err() {
-            debug!("rustls crypto provider already installed by the host application");
+            if disable_pqc {
+                warn!("DATABRICKS_KERNEL_DISABLE_PQC has no effect: the host application installed its own rustls crypto provider");
+            } else {
+                debug!("rustls crypto provider already installed by the host application");
+            }
         }
     });
 }
