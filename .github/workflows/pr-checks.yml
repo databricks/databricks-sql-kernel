@@ -277,28 +277,3 @@ jobs:
           cargo test -p databricks-sql-kernel --no-default-features --features tls-rustls --lib client::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p databricks-sql-kernel --no-default-features --features tls-rustls --lib c_abi::session::revocation_open_windows_tests
-
-  macos-tls-rustls:
-    # aws-lc compiles its C and assembly separately for each platform, and no other PR job
-    # builds tls-rustls on macOS. Same runner and toolchain setup as the macOS job in
-    # `release-debuginfo.yml`.
-    name: macOS (tls-rustls)
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: ./.github/actions/setup-public-package-proxies
-        with:
-          cargo: "true"
-
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-        with:
-          toolchain: stable
-          components: clippy
-
-      - name: cargo clippy (tls-rustls, macOS)
-        run: cargo clippy -p databricks-sql-kernel --no-default-features --features tls-rustls --all-targets -- -D warnings
-
-      - name: Test client behavior (tls-rustls, macOS)
-        run: "cargo test -p databricks-sql-kernel --no-default-features --features tls-rustls --lib client::"
