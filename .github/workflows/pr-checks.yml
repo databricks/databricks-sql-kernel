@@ -235,8 +235,11 @@ jobs:
         # versa.
         run: cargo clippy -p databricks-sql-kernel --no-default-features --features tls-rustls --all-targets -- -D warnings
 
-      - name: Test client behavior (tls-rustls)
-        run: "cargo test -p databricks-sql-kernel --no-default-features --features tls-rustls --lib client::"
+      - name: Tests (tls-rustls)
+        # reqwest's `-no-provider` features make a client built outside the kernel's
+        # builder panic, so the whole suite runs under tls-rustls. The skipped test
+        # expects the invalid mTLS identity error that only tls-native reports.
+        run: "cargo test -p databricks-sql-kernel --no-default-features --features tls-rustls --lib --tests -- --skip c_abi::session::tests::mtls_identity_is_forwarded_when_session_opens"
 
   windows-revocation:
     # The Windows-only revocation module (`client::tls_revocation`) and its tests compile
