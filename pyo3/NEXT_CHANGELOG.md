@@ -39,6 +39,8 @@ changes go in the root `NEXT_CHANGELOG.md`.
 ### Updated
 
 - Bundle the kernel's SOCKS proxy support.
+- Bundle the kernel's post-quantum TLS key exchange (`X25519MLKEM768`).
+  `DATABRICKS_KERNEL_DISABLE_PQC=1` turns it off.
 
 ### Fixed
 
