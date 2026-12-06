@@ -609,6 +609,8 @@ impl DatabricksHttpClient {
         timeout: Option<Duration>,
     ) -> Result<Client> {
         check_revocation_support(&config.tls, revocation)?;
+        #[cfg(feature = "tls-rustls")]
+        super::tls_provider::install();
         let mut builder = Client::builder()
             .connect_timeout(config.connect_timeout)
             .pool_max_idle_per_host(config.max_connections_per_host)
@@ -1247,6 +1249,10 @@ impl DatabricksHttpClient {
 #[cfg(test)]
 #[path = "http_tls_tests.rs"]
 mod tls_tests;
+
+#[cfg(all(test, feature = "tls-rustls"))]
+#[path = "http_pqc_tests.rs"]
+mod pqc_tests;
 
 #[cfg(test)]
 mod revocation_support_tests {

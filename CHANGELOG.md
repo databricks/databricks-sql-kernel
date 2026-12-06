@@ -13,6 +13,9 @@ cadences and may not move in lockstep with the crate.
   atomic batch and report aggregate affected-row counts.
 
 ### Changed
+- `tls-rustls` builds offer the post-quantum key exchange `X25519MLKEM768`
+  first, using aws-lc-rs as the rustls crypto provider.
+  `DATABRICKS_KERNEL_DISABLE_PQC=1` turns it off.
 
 ### Fixed
 
