@@ -408,6 +408,27 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
 
 #[cfg(feature = "tls-rustls")]
 fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Identity> {
+    use rustls::crypto::CryptoProvider;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::sign::CertifiedKey;
+
+    let invalid = |e: &dyn std::fmt::Display| {
+        Error::invalid_argument().message(format!(
+            "Invalid mTLS client certificate/key in TlsConfig.client_cert_pem/client_key_pem: {e}"
+        ))
+    };
+    // reqwest checks only the PEM framing here and loads the key when the client
+    // is built, where a failure is a bare "builder error". Loading it now with the
+    // provider reqwest uses gives the error tls-native reports.
+    let certs = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| invalid(&e))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| invalid(&e))?;
+    let provider = CryptoProvider::get_default()
+        .ok_or_else(|| Error::internal().message("no rustls crypto provider is installed"))?;
+    CertifiedKey::from_der(certs, key, provider).map_err(|e| invalid(&e))?;
+
     // rustls's `from_pem` wants key + cert in one PEM buffer.
     let mut combined = Vec::with_capacity(key_pem.len() + cert_pem.len() + 1);
     combined.extend_from_slice(key_pem);
@@ -418,11 +439,7 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
         combined.push(b'\n');
     }
     combined.extend_from_slice(cert_pem);
-    reqwest::Identity::from_pem(&combined).map_err(|e| {
-        Error::invalid_argument().message(format!(
-            "Invalid mTLS client certificate/key in TlsConfig.client_cert_pem/client_key_pem: {e}"
-        ))
-    })
+    reqwest::Identity::from_pem(&combined).map_err(|e| invalid(&e))
 }
 
 /// HTTP client for communicating with Databricks SQL endpoints.
