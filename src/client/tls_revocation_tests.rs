@@ -847,8 +847,4 @@ fn revocation_config_uses_the_process_provider() {
         provider,
         CryptoProvider::get_default().unwrap()
     ));
-    assert_eq!(
-        provider.kx_groups[0].name(),
-        rustls::NamedGroup::X25519MLKEM768
-    );
 }

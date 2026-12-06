@@ -136,6 +136,15 @@ async fn handshake(
 
 #[tokio::test]
 async fn pq_server_negotiates_x25519mlkem768_without_retry() {
+    run_child("client::http::pqc_tests::pq_server_child", false).await;
+}
+
+#[tokio::test]
+#[ignore = "child process of pq_server_negotiates_x25519mlkem768_without_retry"]
+async fn pq_server_child() {
+    if std::env::var_os("PQC_TEST_CHILD").is_none() {
+        return;
+    }
     let seen = handshake(&[kx_group::X25519MLKEM768], &[&TLS13]).await;
     assert_eq!(
         seen.offered.first(),
@@ -172,10 +181,11 @@ async fn tls12_server_still_connects() {
     assert_eq!(seen.version, Some(ProtocolVersion::TLSv1_2), "{seen:?}");
 }
 
-const DISABLE_PQC_CHILD: &str = "client::http::pqc_tests::disable_pqc_child";
+#[tokio::test]
+async fn disable_pqc_offers_only_classical_groups() {
+    run_child("client::http::pqc_tests::disable_pqc_child", true).await;
+}
 
-/// Run only by `disable_pqc_offers_only_classical_groups` in a child process, because
-/// the kernel reads `DATABRICKS_KERNEL_DISABLE_PQC` once per process.
 #[tokio::test]
 #[ignore = "child process of disable_pqc_offers_only_classical_groups"]
 async fn disable_pqc_child() {
@@ -195,18 +205,18 @@ async fn disable_pqc_child() {
     );
 }
 
-#[tokio::test]
-async fn disable_pqc_offers_only_classical_groups() {
+/// The kernel reads `DATABRICKS_KERNEL_DISABLE_PQC` once per process, so tests that depend
+/// on it run the ignored test `name` in a child with the variable set or removed.
+async fn run_child(name: &str, disable_pqc: bool) {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args([
-            DISABLE_PQC_CHILD,
-            "--exact",
-            "--ignored",
-            "--test-threads=1",
-        ])
-        .env("PQC_TEST_CHILD", "1")
-        .env("DATABRICKS_KERNEL_DISABLE_PQC", "1");
+        .args([name, "--exact", "--ignored", "--test-threads=1"])
+        .env("PQC_TEST_CHILD", "1");
+    if disable_pqc {
+        command.env("DATABRICKS_KERNEL_DISABLE_PQC", "1");
+    } else {
+        command.env_remove("DATABRICKS_KERNEL_DISABLE_PQC");
+    }
     let output = tokio::task::spawn_blocking(move || command.output().unwrap())
         .await
         .unwrap();
