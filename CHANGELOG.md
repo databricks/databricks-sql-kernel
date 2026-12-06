@@ -16,6 +16,8 @@ cadences and may not move in lockstep with the crate.
 - `tls-rustls` builds offer the post-quantum key exchange `X25519MLKEM768`
   first, using aws-lc-rs as the rustls crypto provider.
   `DATABRICKS_KERNEL_DISABLE_PQC=1` turns it off.
+- The Rust ADBC driver uses the `tls-rustls` backend, so it offers
+  `X25519MLKEM768` on every platform and no longer links the system OpenSSL.
 
 ### Fixed
 
