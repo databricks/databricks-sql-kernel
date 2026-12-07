@@ -22,11 +22,9 @@ against, so these tests read the installed distribution's
 
 from __future__ import annotations
 
-import sys
 from importlib.metadata import requires
 
 import pyarrow
-import pytest
 from packaging.requirements import Requirement
 from packaging.version import Version
 
@@ -54,7 +52,6 @@ def test_installed_pyarrow_satisfies_declared_range():
     )
 
 
-@pytest.mark.skipif(sys.version_info < (3, 10), reason="Python 3.9 caps pyarrow at <19")
 def test_declared_range_admits_pyarrow_clear_of_cve_2026_92287():
     req = pyarrow_requirement()
     assert req.specifier.contains(PYARROW_CVE_2026_92287_FIXED), (

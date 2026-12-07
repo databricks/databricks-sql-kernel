@@ -124,7 +124,7 @@ How this shows up in the repo:
 - **Python dep pinning follows the externally-published-library
   rule from [go/pinning-python-deps](https://docs.google.com/document/d/1thJsoOBW3NzvRV6pWpujcD8mn4KOXgAW8t10iw6Z6LA/edit)**:
   major-version upper bounds in `pyo3/pyproject.toml`
-  (`pyarrow>=14,<19`), no exact pins, no transitive constraints,
+  with no exact pins, no transitive constraints,
   no committed lockfile. Exact pins would impede downstream
   `pip install databricks-sql-kernel` for end-users with their
   own pyarrow consumers. Trusted jobs use `db-pypi`, whose 7-day age filter is
