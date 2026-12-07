@@ -488,10 +488,9 @@ mod tests {
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
                 block_on_ffi(|| async {
-                    reqwest::Client::builder().build().map_err(|e| {
-                        crate::kernel_error::Error::internal()
-                            .message(format!("failed to build HTTP client: {e}"))
-                    })?;
+                    crate::client::http::DatabricksHttpClient::with_default_retry(
+                        crate::client::http::HttpClientConfig::default(),
+                    )?;
                     Ok(())
                 })
                 .expect("HTTP client builds on a C-ABI runtime worker");
