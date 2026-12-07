@@ -412,6 +412,27 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
 
 #[cfg(feature = "tls-rustls")]
 fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Identity> {
+    use rustls::crypto::CryptoProvider;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::sign::CertifiedKey;
+
+    let invalid = |e: &dyn std::fmt::Display| {
+        Error::invalid_argument().message(format!(
+            "Invalid mTLS client certificate/key in TlsConfig.client_cert_pem/client_key_pem: {e}"
+        ))
+    };
+    // reqwest checks only the PEM framing here and loads the key when the client
+    // is built, where a failure is a bare "builder error". Loading it now with the
+    // provider reqwest uses gives the error tls-native reports.
+    let certs = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| invalid(&e))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| invalid(&e))?;
+    let provider = CryptoProvider::get_default()
+        .ok_or_else(|| Error::internal().message("no rustls crypto provider is installed"))?;
+    CertifiedKey::from_der(certs, key, provider).map_err(|e| invalid(&e))?;
+
     // rustls's `from_pem` wants key + cert in one PEM buffer.
     let mut combined = Vec::with_capacity(key_pem.len() + cert_pem.len() + 1);
     combined.extend_from_slice(key_pem);
@@ -422,11 +443,7 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
         combined.push(b'\n');
     }
     combined.extend_from_slice(cert_pem);
-    reqwest::Identity::from_pem(&combined).map_err(|e| {
-        Error::invalid_argument().message(format!(
-            "Invalid mTLS client certificate/key in TlsConfig.client_cert_pem/client_key_pem: {e}"
-        ))
-    })
+    reqwest::Identity::from_pem(&combined).map_err(|e| invalid(&e))
 }
 
 /// HTTP client for communicating with Databricks SQL endpoints.
@@ -615,6 +632,8 @@ impl DatabricksHttpClient {
         timeout: Option<Duration>,
     ) -> Result<Client> {
         check_revocation_support(&config.tls, revocation)?;
+        #[cfg(feature = "tls-rustls")]
+        super::tls_provider::install();
         let mut builder = Client::builder()
             .connect_timeout(config.connect_timeout)
             .pool_max_idle_per_host(config.max_connections_per_host)
@@ -1253,6 +1272,10 @@ impl DatabricksHttpClient {
 #[cfg(test)]
 #[path = "http_tls_tests.rs"]
 mod tls_tests;
+
+#[cfg(all(test, feature = "tls-rustls"))]
+#[path = "http_pqc_tests.rs"]
+mod pqc_tests;
 
 #[cfg(test)]
 mod revocation_support_tests {

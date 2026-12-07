@@ -14,7 +14,7 @@
 
 [package]
 name = "databricks-sql-kernel"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 authors = ["Databricks"]
 license = "Apache-2.0"
@@ -72,7 +72,8 @@ arrow-ipc = "59"
 # OpenSSL 3.x, and dynamically linking against the system's OpenSSL 1.1
 # (which `native-tls` pulls in on Linux) collides with Node's symbols at
 # module load time and segfaults the process before any Rust code runs.
-# `rustls` is pure Rust + ring and avoids the conflict entirely.
+# `rustls` uses aws-lc-rs, which compiles AWS-LC into the binary with
+# version-prefixed symbols, so nothing collides with Node's OpenSSL.
 #
 # `socks` adds SOCKS4/4a/5/5h proxies. From 0.12.28 it is implemented by
 # hyper-util (already a dependency) and pulls in no extra crate.
@@ -81,7 +82,9 @@ reqwest = { version = "0.12.28", default-features = false, features = ["json", "
 # 0.1.20 writes a malformed SOCKS4 CONNECT request.
 hyper-util = { version = "0.1.21", default-features = false }
 native-tls = { version = "0.2", optional = true }
-rustls = { version = "0.23.41", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+# aws-lc-rs provides the post-quantum key exchange. `prefer-post-quantum`
+# offers X25519MLKEM768 first.
+rustls = { version = "0.23.41", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 # Enforce TLS dependency minimums for consumers with their own lockfiles.
 rustls-webpki = { version = "0.103.16", optional = true, default-features = false }
 webpki-roots = { version = "1.0.11", optional = true, default-features = false }
@@ -148,23 +151,23 @@ zeroize = "1.9"                                                                 
 # JWT private-key client-credentials auth (service-principal M2M with a
 # signed client assertion instead of a client secret). Mirrors the JDBC
 # driver's JwtPrivateKeyClientCredentials. We sign with `jsonwebtoken`
-# (RS/PS/ES families, backed by `ring` — already in the graph via rustls,
-# so this adds no new heavyweight dependency) and load PEM/PKCS#8 keys
+# (RS/PS/ES families, backed by `ring`) and load PEM/PKCS#8 keys
 # with the RustCrypto `pkcs8`/`sec1` family. This deliberately avoids the
-# `openssl` crate to preserve the pure-Rust/rustls posture the napi
-# binding depends on (see the `reqwest` / `[features]` TLS notes above);
-# the one accepted gap vs. JDBC/BouncyCastle is ES512 (P-521), which
+# `openssl` crate, which would link the system OpenSSL into the napi
+# binding (see the `reqwest` / `[features]` TLS notes above). The one
+# accepted gap vs. JDBC/BouncyCastle is ES512 (P-521), which
 # `ring` does not support. All crates are dual Apache-2.0/MIT.
 #
 # Pinned to 9.x deliberately. jsonwebtoken 10.x dropped the built-in
 # `ring` backend and forces an explicit crypto backend, both of which
 # regress us: `rust_crypto` pulls `rsa` (RUSTSEC-2023-0071, Marvin) into
-# the RUNTIME crate, and `aws_lc_rs` links a C library (AWS-LC) that
-# breaks the pure-Rust posture and adds a recurring C-CVE maintenance
-# tail. 9.x's advisory GHSA-h395-gr6q-cpjc is in the DECODE/validation
-# path, which the kernel never exercises (it only signs), so it is
-# suppressed with justification in `osv-scanner.toml` rather than paying
-# the 10.x cost. Revisit if jsonwebtoken ships a ring-backed 10.x.
+# the RUNTIME crate, and `aws_lc_rs` would link AWS-LC, a C library with
+# its own CVE upkeep, into the `tls-native` builds, which otherwise don't
+# carry it (`tls-rustls` builds already link it for TLS). 9.x's advisory
+# GHSA-h395-gr6q-cpjc is in the DECODE/validation path, which the kernel
+# never exercises (it only signs), so it is suppressed with justification
+# in `osv-scanner.toml` rather than paying the 10.x cost. Revisit if
+# jsonwebtoken ships a ring-backed 10.x.
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] } # JWT signing (RS256/384/512, PS256/384/512, ES256/384); use_pem = PEM key loading (adds pem + simple_asn1, no TLS)
 pkcs8 = { version = "0.10", features = ["encryption", "pem", "std"] }            # PKCS#8 PEM parsing + PBES2 passphrase decryption
 
@@ -193,8 +196,8 @@ ring = "0.17"
 # at runtime, then serve HTTPS with mandatory client-certificate verification.
 # This avoids committed credentials, external processes, and live workspaces.
 rcgen = "0.14.9"
-rustls = { version = "0.23.41", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23.41", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 # TLS backend selection.
 #
@@ -231,19 +234,20 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring
 [features]
 default = ["tls-native"]
 tls-native = ["reqwest/native-tls", "dep:native-tls"]
-# `rustls-tls` alone is `reqwest/rustls-tls-webpki-roots` — the bundled Mozilla
+# `reqwest/rustls-tls-webpki-roots-no-provider` alone is the bundled Mozilla
 # root set only, which does NOT read the OS system trust store. `tls-native`
 # (native-tls → OpenSSL) DOES read `/etc/ssl/...`, so a `tls-rustls` build behind
 # a private/internal CA installed only in the OS store fails a handshake that the
-# `tls-native` build completes. Enabling `rustls-tls-native-roots` alongside makes
-# reqwest load the OS trust store AND the Mozilla bundled roots into one
-# `RootCertStore` (both `tls_built_in_certs_*` default true → additive, no
+# `tls-native` build completes. Enabling `rustls-tls-native-roots-no-provider`
+# alongside makes reqwest load the OS trust store AND the Mozilla bundled roots
+# into one `RootCertStore` (both `tls_built_in_certs_*` default true → additive, no
 # fallback lost). This gives the aarch64 cross-build — the only Linux arch on
 # `tls-rustls` — system-CA parity with the x86_64/i686 OpenSSL builds. See
-# odbc#323.
+# odbc#323. The `-no-provider` features leave the crypto provider to the
+# kernel, which installs aws-lc-rs (`src/client/tls_provider.rs`).
 tls-rustls = [
-    "reqwest/rustls-tls",
-    "reqwest/rustls-tls-native-roots",
+    "reqwest/rustls-tls-webpki-roots-no-provider",
+    "reqwest/rustls-tls-native-roots-no-provider",
     "dep:rustls",
     "dep:rustls-webpki",
     "dep:webpki-roots",

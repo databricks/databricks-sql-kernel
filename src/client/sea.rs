@@ -613,7 +613,7 @@ impl SeaRestTransport {
             match current_response.status.state {
                 StatementState::Pending | StatementState::Running => {
                     if matches!(timeout, ExecutionTimeout::Default)
-                        && started.elapsed() > self.config.poll_timeout
+                        && started.elapsed() >= self.config.poll_timeout
                     {
                         return Err(Error::timeout().message("Statement execution timed out"));
                     }

@@ -94,5 +94,10 @@ missing object succeeds. `PUT` from an input stream is not supported.
 The current implementation targets Rust 1.89+, Rust edition 2021, ADBC 1.1,
 and Arrow 59. Linux x86-64 is the currently validated platform.
 
+TLS uses rustls with aws-lc-rs on every platform and offers the post-quantum
+key exchange `X25519MLKEM768` first. Set `DATABRICKS_KERNEL_DISABLE_PQC=1` to
+offer only classical groups. A Rust application that uses its own rustls crypto
+provider must install it before opening the first connection.
+
 The driver remains experimental. Publishing, platform qualification, and
 support commitments require separate release-readiness review.
