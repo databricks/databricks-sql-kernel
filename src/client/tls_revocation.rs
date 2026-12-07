@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
@@ -593,7 +594,12 @@ impl ServerCertVerifier for RevocationVerifier {
 /// The caller has already validated the PEM bytes and the mTLS identity pair, so they are
 /// parsed here without re-checking.
 pub(crate) fn client_config(tls: &TlsConfig, accept_undetermined: bool) -> Result<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    super::tls_provider::install();
+    // The provider reqwest uses for every other connection.
+    let provider = Arc::clone(
+        CryptoProvider::get_default()
+            .ok_or_else(|| Error::internal().message("no rustls crypto provider is installed"))?,
+    );
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // Same assembly and failure rule as reqwest's rustls-tls-native-roots path

@@ -29,7 +29,10 @@ enum CertificateFailure {
     Expired,
 }
 
-fn test_client(config: HttpClientConfig, overall_timeout: Duration) -> DatabricksHttpClient {
+pub(super) fn test_client(
+    config: HttpClientConfig,
+    overall_timeout: Duration,
+) -> DatabricksHttpClient {
     try_test_client(config, overall_timeout).unwrap()
 }
 
@@ -145,7 +148,7 @@ async fn assert_certificate_failure(failure: CertificateFailure) {
             _ => server_params.signed_by(&server_key, &issuer).unwrap(),
         };
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -297,7 +300,7 @@ async fn trusted_chain_completes_with_revocation_off() {
         .signed_by(&server_key, &issuer)
         .unwrap();
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -379,7 +382,7 @@ fn mtls_pki() -> MtlsPki {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_cert.der().clone()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier =
         rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone())
             .build()

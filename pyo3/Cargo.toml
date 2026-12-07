@@ -32,7 +32,7 @@ members = ["."]
 
 [package]
 name = "databricks-sql-kernel-pyo3"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 authors = ["Databricks"]
 license = "Apache-2.0"
@@ -66,9 +66,9 @@ extension-module = ["pyo3/extension-module"]
 # Disable the kernel's `default` feature (which selects `tls-native`)
 # and opt into `tls-rustls` instead — same as the napi crate. The
 # wheel is built inside a manylinux container that ships no OpenSSL,
-# so `native-tls` (system OpenSSL via `openssl-sys`) fails to compile;
-# the pure-Rust rustls backend needs no system library and keeps the
-# published wheel self-contained / portable.
+# so `native-tls` (system OpenSSL via `openssl-sys`) fails to compile.
+# The rustls backend compiles aws-lc-rs into the wheel, so it needs no
+# system library and keeps the published wheel self-contained / portable.
 #
 # Direct-Rust users + the C-ABI (future ODBC) keep `tls-native` via the
 # kernel's default feature.

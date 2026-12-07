@@ -244,6 +244,14 @@ production.
 Setting only one of `client_cert_pem` / `client_key_pem` is rejected at
 `Session::open` with `InvalidArgument`.
 
+### Key exchange
+
+`tls-rustls` builds offer the post-quantum key exchange `X25519MLKEM768` first.
+Set `DATABRICKS_KERNEL_DISABLE_PQC=1` to offer only classical groups, for
+networks that drop the larger ClientHello. A host application that uses its own
+rustls crypto provider must install it before opening the first session. That
+provider then takes precedence, and the variable has no effect.
+
 ## `ResultConfig` — result handling (optional)
 
 | Field | Description | Default |
