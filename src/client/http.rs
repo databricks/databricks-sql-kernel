@@ -144,6 +144,10 @@ fn is_uri_scheme(s: &str) -> bool {
 /// When `url` is set, the driver uses the specified proxy for all requests,
 /// overriding `HTTP_PROXY`/`HTTPS_PROXY` environment variables. When `url`
 /// is `None`, reqwest's default behavior applies (reads env vars automatically).
+///
+/// `ProxyConfig` is `#[non_exhaustive]`: outside this crate, start from
+/// [`ProxyConfig::default`] and assign the fields you need.
+#[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct ProxyConfig {
     /// Proxy URL (e.g., "http://proxy.corp.example.com:8080" or

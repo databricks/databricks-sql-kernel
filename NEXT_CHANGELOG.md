@@ -46,7 +46,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 - Proxy credentials are redacted from proxy URLs in errors, logs and `Debug`
   output.
-- `client::ProxyConfig`, the advanced HTTP-client proxy settings, has a new `auth` field. Code that builds it with a struct literal must add `..Default::default()`.
+- `client::ProxyConfig`, the advanced HTTP-client proxy settings, has a new `auth` field and is now `#[non_exhaustive]`. Code that builds it with a struct literal must start from `ProxyConfig::default()` and assign fields.
 - `Error` and `ResultManifest` have new public fields (`local_error`,
   `is_volume_operation`). Code that builds them with struct literals must set them.
 - `tls-rustls` builds offer the post-quantum key exchange `X25519MLKEM768`
