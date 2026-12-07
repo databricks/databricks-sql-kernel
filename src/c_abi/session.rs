@@ -142,8 +142,9 @@ pub struct KernelAuthHeaders {
 /// with [`kernel_auth_headers_set_error`]. The kernel copies every string before
 /// the callback returns. The callback runs on kernel threads, possibly
 /// concurrently, and must not call kernel entry points other than
-/// `kernel_auth_headers_*`. `call_context` is the ID set on the calling
-/// thread, or zero for kernel-owned work and calls without an ID.
+/// `kernel_auth_headers_*`. `call_context` is the calling thread's ID, or
+/// zero for calls without an ID and kernel-owned cleanup. Spawned result work
+/// retains the ID active at spawn and may outlive the call or result stream.
 pub type KernelAuthHeadersCallback = unsafe extern "C" fn(
     user_data: *mut c_void,
     call_context: u64,
