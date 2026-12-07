@@ -54,6 +54,8 @@ pub mod statement;
 use std::ffi::{c_char, c_void};
 use std::sync::OnceLock;
 
+use crate::auth::call_context::TASK_CALL_CONTEXT;
+
 /// Host callback invoked for one kernel log record.
 ///
 /// The message contains the rendered event text and fields recorded directly
@@ -86,28 +88,12 @@ thread_local! {
     static CALL_CONTEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-tokio::task_local! {
-    static TASK_CALL_CONTEXT: u64;
-}
-
 /// Set the context ID for subsequent blocking C calls on this OS thread.
 /// Zero means no caller. The host must reset it to zero after the call and
 /// keep all three operations on the same OS thread.
 #[no_mangle]
 pub extern "C" fn kernel_set_call_context(id: u64) {
     CALL_CONTEXT.set(id);
-}
-
-fn current_call_context() -> u64 {
-    TASK_CALL_CONTEXT.try_with(|id| *id).unwrap_or(0)
-}
-
-/// Run kernel-owned cleanup without attributing it to a caller.
-pub(crate) async fn without_call_context<F>(future: F) -> F::Output
-where
-    F: std::future::Future,
-{
-    TASK_CALL_CONTEXT.scope(0, future).await
 }
 
 // The kernel-owned worker stack floor lives in `crate::util::runtime` as a
@@ -469,6 +455,7 @@ impl From<crate::kernel_error::ErrorCode> for KernelStatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::call_context::{current_call_context, without_call_context};
 
     #[test]
     fn cleanup_context_is_zero_and_restores_the_caller() {

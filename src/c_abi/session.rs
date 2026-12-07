@@ -1916,7 +1916,7 @@ fn auth_spec_to_config(
                 // in-flight requests need.
                 async move {
                     // Task locals do not propagate to the blocking pool.
-                    let call_context = super::current_call_context();
+                    let call_context = crate::auth::call_context::current_call_context();
                     match tokio::task::spawn_blocking(move || callback.call(call_context)).await {
                         Ok(headers) => headers,
                         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
