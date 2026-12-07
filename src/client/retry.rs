@@ -206,14 +206,19 @@ impl RetryConfigOverrides {
 
 // --- Retry Strategies ---
 
-/// Non-retryable HTTP status codes for idempotent requests. 501 means the
-/// server will never implement the request, as every driver's Thrift path treats it.
+/// Non-retryable HTTP status codes for idempotent requests.
 const IDEMPOTENT_NON_RETRYABLE: &[u16] = &[
-    400, 401, 403, 404, 405, 409, 410, 411, 412, 413, 414, 415, 416, 501,
+    400, 401, 403, 404, 405, 409, 410, 411, 412, 413, 414, 415, 416,
 ];
 
+/// Codes SQL API (`Sea`) requests also never retry. 501 means the server will
+/// never implement the request, as every driver's Thrift path treats it. Auth,
+/// CloudFetch and Telemetry requests still retry it.
+const SQL_API_NON_RETRYABLE: &[u16] = &[501];
+
 /// Whether `status` is a rejection that idempotent requests never retry,
-/// ignoring any per-session `override_retryable_codes`.
+/// ignoring any per-session `override_retryable_codes`. The token-endpoint
+/// error classifier shares it, so SQL-API-only codes stay out of it.
 pub(crate) fn is_non_retryable_status(status: u16) -> bool {
     IDEMPOTENT_NON_RETRYABLE.contains(&status)
 }
@@ -225,6 +230,8 @@ pub struct RetryStrategy {
     override_codes: Option<HashSet<u16>>,
     non_idempotent_codes: HashSet<u16>,
     require_retry_after: bool,
+    /// SQL API (`Sea`) request, which also never retries `SQL_API_NON_RETRYABLE`.
+    sql_api: bool,
 }
 
 impl RetryStrategy {
@@ -235,7 +242,14 @@ impl RetryStrategy {
             override_codes: config.override_retryable_codes.clone(),
             non_idempotent_codes: config.non_idempotent_retry_codes.clone(),
             require_retry_after: config.require_retry_after,
+            sql_api: request_type.category() == RequestCategory::Sea,
         }
+    }
+
+    /// Whether this request never retries `code` unless
+    /// `override_retryable_codes` lists it.
+    fn never_retries(&self, code: u16) -> bool {
+        is_non_retryable_status(code) || (self.sql_api && SQL_API_NON_RETRYABLE.contains(&code))
     }
 
     /// Whether the given HTTP status code is retryable.
@@ -262,7 +276,7 @@ impl RetryStrategy {
 
         match self.idempotency {
             // Idempotent: retry everything except known non-retryable codes
-            RequestIdempotency::Idempotent => !is_non_retryable_status(code),
+            RequestIdempotency::Idempotent => !self.never_retries(code),
             // Non-idempotent:
             // - 429: always retryable (rate-limited = request was not executed)
             // - 503: only retryable with Retry-After header (ambiguous whether
@@ -271,7 +285,7 @@ impl RetryStrategy {
             RequestIdempotency::NonIdempotent => {
                 code == 429
                     || (code == 503 && has_retry_after)
-                    || (self.non_idempotent_codes.contains(&code) && !is_non_retryable_status(code))
+                    || (self.non_idempotent_codes.contains(&code) && !self.never_retries(code))
             }
         }
     }
@@ -972,6 +986,7 @@ mod tests {
             override_codes: None,
             non_idempotent_codes: HashSet::new(),
             require_retry_after: false,
+            sql_api: true,
         };
         // Idempotent: Retry-After presence doesn't matter
         assert!(strategy.is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR, false));
@@ -987,6 +1002,7 @@ mod tests {
             override_codes: None,
             non_idempotent_codes: HashSet::new(),
             require_retry_after: false,
+            sql_api: true,
         };
         assert!(strategy.is_retryable_status(StatusCode::TOO_MANY_REQUESTS, false));
     }
@@ -998,6 +1014,7 @@ mod tests {
             override_codes: None,
             non_idempotent_codes: HashSet::new(),
             require_retry_after: false,
+            sql_api: true,
         };
         assert!(!strategy.is_retryable_status(StatusCode::BAD_REQUEST, false));
         assert!(!strategy.is_retryable_status(StatusCode::UNAUTHORIZED, false));
@@ -1015,6 +1032,7 @@ mod tests {
             override_codes: None,
             non_idempotent_codes: HashSet::new(),
             require_retry_after: false,
+            sql_api: true,
         };
         // 2xx and 3xx codes are never retryable
         assert!(!strategy.is_retryable_status(StatusCode::OK, false));
@@ -1031,6 +1049,7 @@ mod tests {
             override_codes: Some(override_codes),
             non_idempotent_codes: HashSet::new(),
             require_retry_after: false,
+            sql_api: true,
         };
         // Only 503 is retryable now
         assert!(strategy.is_retryable_status(StatusCode::SERVICE_UNAVAILABLE, false));
@@ -1048,6 +1067,7 @@ mod tests {
             override_codes: None,
             non_idempotent_codes: HashSet::new(),
             require_retry_after: false,
+            sql_api: true,
         };
         // 429 is always retryable — rate-limited means the request was not executed
         assert!(strategy.is_retryable_status(StatusCode::TOO_MANY_REQUESTS, true));
@@ -1061,6 +1081,7 @@ mod tests {
             override_codes: None,
             non_idempotent_codes: HashSet::new(),
             require_retry_after: false,
+            sql_api: true,
         };
         // 503 with Retry-After: retryable (server explicitly signals retry)
         assert!(strategy.is_retryable_status(StatusCode::SERVICE_UNAVAILABLE, true));
@@ -1075,6 +1096,7 @@ mod tests {
             override_codes: None,
             non_idempotent_codes: HashSet::new(),
             require_retry_after: false,
+            sql_api: true,
         };
         // Even with Retry-After, 500/502/504 are not in the retryable set
         assert!(!strategy.is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR, true));
@@ -1089,6 +1111,7 @@ mod tests {
             override_codes: None,
             non_idempotent_codes: HashSet::new(),
             require_retry_after: false,
+            sql_api: true,
         };
         assert!(!strategy.is_retryable_status(StatusCode::BAD_REQUEST, true));
         assert!(!strategy.is_retryable_status(StatusCode::UNAUTHORIZED, true));
@@ -1209,6 +1232,26 @@ mod tests {
     }
 
     #[test]
+    fn test_501_is_retried_outside_the_sql_api() {
+        // Auth, CloudFetch (and Volume storage) and Telemetry retry 501 as on main.
+        let config = RetryConfig::default();
+        for request_type in [
+            RequestType::AuthTokenRequest,
+            RequestType::AuthDiscovery,
+            RequestType::CloudFetchDownload,
+            RequestType::TelemetryExport,
+        ] {
+            let strategy = RetryStrategy::for_request(request_type, &config);
+            assert!(
+                strategy.is_retryable_status(StatusCode::NOT_IMPLEMENTED, false),
+                "{request_type:?}"
+            );
+        }
+        // The token-endpoint error classifier keeps treating 501 as a server error.
+        assert!(!is_non_retryable_status(501));
+    }
+
+    #[test]
     fn test_non_idempotent_retry_codes_extend_execute_statement_only() {
         let config = RetryConfig {
             non_idempotent_retry_codes: [502, 400, 404, 501].into_iter().collect(),
@@ -1216,7 +1259,7 @@ mod tests {
         };
         let execute = RetryStrategy::for_request(RequestType::ExecuteStatement, &config);
         assert!(execute.is_retryable_status(StatusCode::BAD_GATEWAY, false));
-        // Listed codes that no request retries stay non-retryable.
+        // Listed codes that SQL API requests never retry stay non-retryable.
         assert!(!execute.is_retryable_status(StatusCode::BAD_REQUEST, false));
         assert!(!execute.is_retryable_status(StatusCode::NOT_FOUND, false));
         assert!(!execute.is_retryable_status(StatusCode::NOT_IMPLEMENTED, false));

@@ -1115,6 +1115,28 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn m2m_token_exchange_exhausted_501_is_a_server_error() {
+        // Only SQL API requests stop retrying 501; the token endpoint retries
+        // it and reports a server error, not bad credentials.
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oidc/v1/token"))
+            .respond_with(ResponseTemplate::new(501))
+            .expect(3) // 1 attempt + 2 retries
+            .mount(&mock_server)
+            .await;
+
+        let http_client = fast_retry_http_client(2);
+        let provider = provider_at(&mock_server, &http_client).await;
+
+        let err = provider
+            .get_auth_header()
+            .expect_err("unimplemented token endpoint fails");
+        assert_eq!(err.code, ErrorCode::Internal);
+        assert_eq!(err.http_status, Some(501));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn v1_resource_grant_retries_transient_failures() {
         let mock_server = MockServer::start().await;
         let calls = Arc::new(AtomicUsize::new(0));

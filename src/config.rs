@@ -1031,8 +1031,8 @@ pub struct HttpConfig {
     /// Extra HTTP status codes on which ExecuteStatement is retried, on top
     /// of 429 and 503-with-`Retry-After` (the connector's
     /// `_retry_dangerous_codes`). Retrying can run the statement twice.
-    /// Codes no request retries (400, 401, 403, 404, 405, 409-416, 501) are
-    /// ignored. Default empty.
+    /// Codes SQL API requests never retry (400, 401, 403, 404, 405, 409-416,
+    /// 501) are ignored. Default empty.
     pub retry_non_idempotent_codes: HashSet<u16>,
 
     /// Retry an HTTP error response only when it carries `Retry-After`, for

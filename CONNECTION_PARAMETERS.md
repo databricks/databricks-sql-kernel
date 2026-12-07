@@ -193,7 +193,7 @@ until implemented).
 | `retry_min_wait` | Minimum backoff between retries; also the floor for a server `Retry-After` and the base of exponential backoff (`min_wait × 2^attempt`). | `1s` |
 | `retry_max_wait` | Maximum exponential backoff between retries. A server `Retry-After` is honored past it, bounded by `overall_timeout`. | `60s` |
 | `retry_max_retries` | Max retries **after** the first attempt — a request is tried at most `retry_max_retries + 1` times. | `5` (→ 6 total attempts) |
-| `retry_non_idempotent_codes` | Extra HTTP codes on which statement execution is retried, on top of 429 and 503 with `Retry-After`. A retry can run the statement twice. Codes no request retries (400, 401, 403, 404, 405, 409-416, 501) are ignored. | empty |
+| `retry_non_idempotent_codes` | Extra HTTP codes on which statement execution is retried, on top of 429 and 503 with `Retry-After`. A retry can run the statement twice. Codes SQL API requests never retry (400, 401, 403, 404, 405, 409-416, 501) are ignored. | empty |
 | `retry_require_retry_after` | Retry an HTTP error response only when it carries `Retry-After`. Connection errors keep their own rules. | `false` |
 | `max_redirects` | Maximum redirects followed per request; past it the request fails with "too many redirects" and is not retried. `None` keeps reqwest's default (10). | `None` |
 | `custom_headers` | Extra headers on every request; an ordered `Vec<(String, String)>` (duplicates allowed). `Authorization` / `x-databricks-org-id` are silently dropped (reserved); a `User-Agent` is folded into the effective UA. | `[]` |
