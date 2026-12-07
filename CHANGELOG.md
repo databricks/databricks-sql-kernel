@@ -56,9 +56,9 @@ cadences and may not move in lockstep with the crate.
 
 - Proxy credentials are redacted from proxy URLs in errors, logs and `Debug`
   output.
-- `Error` and `ResultManifest` have new public fields (`local_error`,
-  `is_volume_operation`). Code that builds them with struct literals must set
-  them.
+- **Breaking (Rust API):** `Error` and `ResultManifest` have new public fields
+  (`local_error`, `is_volume_operation`). Code that builds them with struct
+  literals must set them.
 - `tls-rustls` builds offer the post-quantum key exchange `X25519MLKEM768`
   first, using aws-lc-rs as the rustls crypto provider.
   `DATABRICKS_KERNEL_DISABLE_PQC=1` turns it off.
