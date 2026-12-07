@@ -9,12 +9,68 @@ cadences and may not move in lockstep with the crate.
 ## [Unreleased]
 
 ### Added
-- Native parameter-set snapshots on `StatementSpec` and the C ABI submit an
-  atomic batch and report aggregate affected-row counts.
 
 ### Changed
 
 ### Fixed
+
+## [v1.6.0] - 2026-12-07
+
+### Added
+- Native parameter-set snapshots on `StatementSpec` and the C ABI submit an
+  atomic batch and report aggregate affected-row counts.
+- Opt-in TLS certificate revocation checking (off by default) on Windows with
+  `tls-rustls`, set with `TlsConfig::check_certificate_revocation` and
+  `accept_undetermined_certificate_revocation` or
+  `kernel_session_config_set_tls_certificate_revocation`. Requesting it anywhere
+  else fails session open with `InvalidArgument`.
+- A connection port option: `ConnectionConfig::with_port` and the C ABI
+  `kernel_session_config_set_port` connect to `host:port`, so bindings no longer
+  build it into the host. A non-default port is rejected with `InvalidArgument`
+  if the host has credentials, a path, query or fragment.
+- `ProxyConfig.url`, the Rust ADBC driver's `adbc.databricks.proxy.url`,
+  `HTTPS_PROXY` and `ALL_PROXY` accept SOCKS4 and SOCKS5 proxy URLs.
+- Custom credentials providers: `AuthConfig::External` and the C ABI
+  `kernel_session_config_set_auth_external` call the caller's provider for the
+  auth headers of every request, so the host can refresh credentials.
+- Volume `PUT`, `GET` and `REMOVE`: with `StatementSpec::volume` set, executing
+  a statement the server marks as a Volume operation also runs its file
+  transfer. Local paths, with symlinks resolved, must be inside the caller's
+  allowed directories. A transfer fails after `HttpConfig::request_timeout`
+  without progress. On Unix a GET can also write into an existing pipe or
+  character device as the download arrives.
+- Configure the Arrow result LZ4 session default with
+  `ResultConfig.lz4_compression_enabled` (client config key
+  `lz4_compression_enabled`) and override it with `StatementSpec::lz4_compression`.
+  ADBC exposes the default through `adbc.databricks.enable_query_result_lz4_compression`.
+- C ABI: `kernel_statement_set_volume_options`, the
+  `kernel_*_is_volume_operation` flags, and `kernel_get_last_error_code` /
+  `_local_os_error` / `_local_path`.
+- ADBC: the `adbc.databricks.statement.staging_allowed_local_paths` statement
+  option runs Volume transfers. The driver takes no upload bytes, so a
+  `PUT '__input_stream__'` fails with `InvalidArguments`.
+- The Rust ADBC driver supports Arrow named timezones such as `Etc/UTC` in
+  timestamps.
+
+### Changed
+
+- Proxy credentials are redacted from proxy URLs in errors, logs and `Debug`
+  output.
+- `Error` and `ResultManifest` have new public fields (`local_error`,
+  `is_volume_operation`). Code that builds them with struct literals must set
+  them.
+- `tls-rustls` builds offer the post-quantum key exchange `X25519MLKEM768`
+  first, using aws-lc-rs as the rustls crypto provider.
+  `DATABRICKS_KERNEL_DISABLE_PQC=1` turns it off.
+- The Rust ADBC driver uses the `tls-rustls` backend, so it offers
+  `X25519MLKEM768` on every platform and no longer links the system OpenSSL.
+
+### Fixed
+- The C ABI and shared telemetry runtime threads now block SIGPIPE. A TLS write after a peer reset no longer kills a host that doesn't ignore SIGPIPE, such as a Go program linking the C ABI; the write fails with `EPIPE` and the request reports the connection error instead.
+- The Rust ADBC driver's own runtime threads now block SIGPIPE too, so a Go program loading the driver through a cgo driver manager isn't killed by a write after a peer reset. Caller-injected runtimes are unchanged.
+- Metadata calls preserve rows whose `tableType` is null or empty instead of defaulting them to `TABLE`, matching Thrift behavior for legacy Hive Metastore responses. An explicitly empty type filter still returns no rows.
+- The Rust ADBC driver's GetSchemas returns the server's schemas as-is instead of appending a synthetic `global_temp` schema row.
+- Telemetry from synchronous statement execution now counts the status polls it issues (`n_operation_status_calls`, `operation_status_latency_millis`); they were previously reported as zero.
 
 ## [v1.5.0] - 2026-11-23
 
