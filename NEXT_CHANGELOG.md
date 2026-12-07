@@ -49,6 +49,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - `client::ProxyConfig`, the advanced HTTP-client proxy settings, has a new `auth` field. Code that builds it with a struct literal must add `..Default::default()`.
 - `Error` and `ResultManifest` have new public fields (`local_error`,
   `is_volume_operation`). Code that builds them with struct literals must set them.
+- `tls-rustls` builds offer the post-quantum key exchange `X25519MLKEM768`
+  first, using aws-lc-rs as the rustls crypto provider.
+  `DATABRICKS_KERNEL_DISABLE_PQC=1` turns it off.
+- The Rust ADBC driver uses the `tls-rustls` backend, so it offers
+  `X25519MLKEM768` on every platform and no longer links the system OpenSSL.
 
 ### Updated
 

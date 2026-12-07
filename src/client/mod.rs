@@ -37,6 +37,8 @@ pub mod http;
 pub(crate) mod proxy_negotiate;
 pub mod retry;
 pub mod sea;
+#[cfg(feature = "tls-rustls")]
+pub(crate) mod tls_provider;
 #[cfg(all(windows, feature = "tls-rustls"))]
 pub(crate) mod tls_revocation;
 pub(crate) mod transport;

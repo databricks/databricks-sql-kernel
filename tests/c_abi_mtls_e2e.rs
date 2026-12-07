@@ -136,7 +136,7 @@ impl MtlsServer {
             .add(CertificateDer::from(pki.ca_der.clone()))
             .unwrap();
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let client_verifier =
             WebPkiClientVerifier::builder_with_provider(client_roots.into(), provider.clone())
                 .build()
