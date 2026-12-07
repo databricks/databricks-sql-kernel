@@ -14,6 +14,36 @@ they ship on independent cadences.
 
 ### Fixed
 
+## [v1.6.0] - 2026-12-07
+
+### Added
+
+- `ConnectionOptions.port`: an optional connection port. A value outside
+  `0..=65535`, or a host the kernel can't combine with the port, gives
+  `InvalidArgument`.
+- `authMode: External` with an async `headerProvider` (the second
+  `openSession` argument) that returns the request headers, called for every
+  request. Conflicting token or OAuth options are rejected.
+- `ExecuteOptions.lz4Compression` overrides Arrow result LZ4 compression per statement.
+- `ExecuteOptions.volume` (`{ allowedPaths, removeNotFoundIsSuccess? }`): with
+  it, executing a Volume `PUT`, `GET` or `REMOVE` also runs its file transfer.
+  `Statement` and `AsyncResultHandle` expose `isVolumeOperation`. Local file
+  errors carry `localOsError`, `localErrorKind` and `localPath`.
+  `socketTimeoutMs` is also the transfer idle limit.
+
+### Changed
+
+- `socketTimeoutMs: 0` keeps the kernel default instead of setting a zero
+  request timeout.
+- `AsyncStatement.close()` cancels the statement first when another call on it,
+  such as `awaitResult()`, is still running, instead of waiting for it.
+
+### Updated
+
+- Bundle the kernel's SOCKS proxy support.
+- Bundle the kernel's post-quantum TLS key exchange (`X25519MLKEM768`).
+  `DATABRICKS_KERNEL_DISABLE_PQC=1` turns it off.
+
 ## [v1.5.0] - 2026-11-23
 
 ### Changed
