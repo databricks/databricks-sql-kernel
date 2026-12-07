@@ -2213,6 +2213,26 @@ lGrv15pBcePj
     }
 
     #[test]
+    fn test_mtls_mismatched_cert_and_key_is_rejected() {
+        let cert_key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["client.invalid".to_string()])
+            .unwrap()
+            .self_signed(&cert_key)
+            .unwrap();
+        let other_key = rcgen::KeyPair::generate().unwrap();
+        let config = HttpClientConfig {
+            tls: TlsConfig {
+                client_cert_pem: Some(cert.pem().into_bytes()),
+                client_key_pem: Some(other_key.serialize_pem().into_bytes()),
+                ..TlsConfig::default()
+            },
+            ..HttpClientConfig::default()
+        };
+        let err = DatabricksHttpClient::new(config, default_retry_configs()).unwrap_err();
+        assert_eq!(err.code, crate::kernel_error::ErrorCode::InvalidArgument);
+    }
+
+    #[test]
     fn test_proxy_config_debug_redacts_password() {
         let config = ProxyConfig {
             url: Some("socks5h://urluser:urlsecret@proxy:1080".to_string()),
