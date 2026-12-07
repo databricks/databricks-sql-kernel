@@ -636,6 +636,11 @@ impl DatabricksHttpClient {
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
+        // reqwest defaults to native-tls when any crate in the build enables it.
+        #[cfg(feature = "tls-rustls")]
+        {
+            builder = builder.use_rustls_tls();
+        }
 
         // Apply TLS configuration
         if config.tls.enabled == Some(false) {
