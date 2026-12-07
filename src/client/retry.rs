@@ -179,6 +179,8 @@ pub struct RetryConfigOverrides {
     pub overall_timeout: Option<Duration>,
     pub max_retries: Option<u32>,
     pub override_retryable_codes: Option<HashSet<u16>>,
+    pub non_idempotent_retry_codes: Option<HashSet<u16>>,
+    pub require_retry_after: Option<bool>,
 }
 
 impl RetryConfigOverrides {
@@ -193,8 +195,11 @@ impl RetryConfigOverrides {
                 .override_retryable_codes
                 .clone()
                 .or_else(|| base.override_retryable_codes.clone()),
-            non_idempotent_retry_codes: base.non_idempotent_retry_codes.clone(),
-            require_retry_after: base.require_retry_after,
+            non_idempotent_retry_codes: self
+                .non_idempotent_retry_codes
+                .clone()
+                .unwrap_or_else(|| base.non_idempotent_retry_codes.clone()),
+            require_retry_after: self.require_retry_after.unwrap_or(base.require_retry_after),
         }
     }
 }
@@ -1264,7 +1269,7 @@ mod tests {
     }
 
     #[test]
-    fn test_category_overrides_inherit_new_retry_rules() {
+    fn test_category_overrides_inherit_or_pin_new_retry_rules() {
         let global = RetryConfig {
             non_idempotent_retry_codes: [502].into_iter().collect(),
             require_retry_after: true,
@@ -1278,11 +1283,24 @@ mod tests {
                 ..Default::default()
             },
         );
+        overrides.insert(
+            RequestCategory::Telemetry,
+            RetryConfigOverrides {
+                non_idempotent_retry_codes: Some(HashSet::new()),
+                require_retry_after: Some(false),
+                ..Default::default()
+            },
+        );
         let configs = build_retry_configs(&global, &overrides);
+        // Unset override fields inherit the base.
         for category in [RequestCategory::Sea, RequestCategory::Auth] {
             assert!(configs[&category].require_retry_after, "{category:?}");
             assert!(configs[&category].non_idempotent_retry_codes.contains(&502));
         }
+        // Set override fields pin the category.
+        let telemetry = &configs[&RequestCategory::Telemetry];
+        assert!(!telemetry.require_retry_after);
+        assert!(telemetry.non_idempotent_retry_codes.is_empty());
     }
 
     #[test]
