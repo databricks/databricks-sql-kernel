@@ -17,10 +17,6 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Fixed
 
-- `tls-rustls` builds use rustls even when another crate in the build enables
-  reqwest's `native-tls` feature. Such a build used to fall back to native-tls,
-  which skipped the post-quantum key exchange and failed every mTLS session open
-  with "builder error".
 
 ---
 *Note: When making changes, please add your change under the appropriate
