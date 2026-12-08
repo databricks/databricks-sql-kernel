@@ -14,6 +14,12 @@ cadences and may not move in lockstep with the crate.
 
 ### Fixed
 
+## [v1.7.0] - 2026-12-08
+
+No changes to the Rust crate since `v1.6.0`. The version bumps in lockstep
+with the Python binding, which re-releases as `v1.7.0` after `v1.6.0` was
+yanked from PyPI; see the [Python changelog](pyo3/CHANGELOG.md).
+
 ## [v1.6.0] - 2026-12-07
 
 ### Added

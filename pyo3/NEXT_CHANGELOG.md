@@ -19,8 +19,6 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Fixed
 
-- Lower the PyArrow minimum to 14.0.1 on Python 3.10+ so installs can retain compatible versions in NumPy 1.x environments.
-
 ---
 *Note: When making changes, please add your change under the appropriate
 section with a brief description. At release time, move the entries here

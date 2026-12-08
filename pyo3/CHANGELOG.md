@@ -14,6 +14,17 @@ they ship on independent cadences.
 
 ### Fixed
 
+## [v1.7.0] - 2026-12-08
+
+### Fixed
+
+- `v1.6.0` was yanked from PyPI: its PyArrow floor (`>=23.0.1`) forced
+  installs on NumPy 1.x environments (such as DBR 15.4/16.4) to replace
+  their PyArrow with 26, which requires NumPy 2 and broke the install.
+  This release lowers the PyArrow minimum on Python 3.10+ to `14.0.1`
+  (`pyarrow>=14.0.1,<27`), so pip keeps a compatible installed PyArrow.
+  The `<27` ceiling and the Python 3.9 range (`>=14,<19`) are unchanged.
+
 ## [v1.6.0] - 2026-12-07
 
 ### Added
