@@ -71,6 +71,7 @@ cadences and may not move in lockstep with the crate.
 - Metadata calls preserve rows whose `tableType` is null or empty instead of defaulting them to `TABLE`, matching Thrift behavior for legacy Hive Metastore responses. An explicitly empty type filter still returns no rows.
 - The Rust ADBC driver's GetSchemas returns the server's schemas as-is instead of appending a synthetic `global_temp` schema row.
 - Telemetry from synchronous statement execution now counts the status polls it issues (`n_operation_status_calls`, `operation_status_latency_millis`); they were previously reported as zero.
+- `tls-rustls` builds use rustls even when another crate in the build enables reqwest's `native-tls` feature. Such a build used to fall back to native-tls, which skipped the post-quantum key exchange and failed every mTLS session open with "builder error".
 
 ## [v1.5.0] - 2026-11-23
 
