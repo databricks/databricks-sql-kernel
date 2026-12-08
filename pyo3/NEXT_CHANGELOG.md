@@ -13,39 +13,14 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Added
 
-- `Session(..., port=None)`: an optional connection port. A value outside
-  `0..=65535` raises `ValueError`; a host the kernel can't combine with the port
-  raises `KernelError` (`InvalidArgument`).
-- `Session(..., auth_type="external", header_provider=...)`: a callable that
-  returns the request headers, called for every request. Conflicting token or
-  OAuth options raise `ValueError`.
-- `Statement.set_lz4_compression` overrides Arrow result LZ4 compression per statement.
-- `Statement.set_volume_options(allowed_paths, remove_not_found_is_success=False,
-  input_bytes=None)`: with it, executing a Volume `PUT`, `GET` or `REMOVE` also
-  runs its file transfer; `input_bytes` is the upload for
-  `PUT '__input_stream__'`. `ExecutedStatement` and `ResultStream` expose
-  `is_volume_operation`. `KernelError` carries `local_os_error` and `local_path` for local
-  file failures. A positive `request_timeout_secs` also sets the transfer idle
-  limit.
 - `Session` accepts `proxy_url`, `proxy_bypass_hosts` and `proxy_negotiate_token` (a callable returning a Kerberos token as `bytes`) to authenticate to an HTTP proxy with `Proxy-Authorization: Negotiate`. The wheel links no GSSAPI library.
 
 ### Changed
-- Allow pyarrow 24.x through 26.x on Python 3.10+ (`pyarrow>=23.0.1,<27`),
-  so the wheel installs alongside pyarrow 26, the first release clear of
-  CVE-2026-92287. Fresh `[kernel]` installs without their own pyarrow pin now
-  resolve pyarrow 26 on Python 3.11+ (25.x on 3.10); pin `pyarrow<24` to stay
-  on 23.x. Python 3.9/3.10 have no fixed pyarrow release available;
-  upgrade to Python 3.11+ to clear the CVE.
 
 ### Updated
 
-- Bundle the kernel's SOCKS proxy support.
-- Bundle the kernel's post-quantum TLS key exchange (`X25519MLKEM768`).
-  `DATABRICKS_KERNEL_DISABLE_PQC=1` turns it off.
-
 ### Fixed
 
-- Session runtime threads now block SIGPIPE. A TLS write after a peer reset no longer kills a Python process that restored the default action (`signal.signal(signal.SIGPIPE, signal.SIG_DFL)`); the write fails with `EPIPE` instead.
 
 ---
 *Note: When making changes, please add your change under the appropriate
