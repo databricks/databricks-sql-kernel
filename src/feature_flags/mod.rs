@@ -358,7 +358,13 @@ impl FeatureFlagResolver {
     }
 
     async fn fetch(&self, request: reqwest::RequestBuilder) -> Result<FetchResult> {
-        let response = request.send().await.map_err(|error| {
+        let request = request.build().map_err(|error| {
+            Error::invalid_argument().message(format!(
+                "failed to build the connector-service feature-flag GET: {error}"
+            ))
+        })?;
+        // One attempt, through the host HTTP sender when the session has one.
+        let response = self.http_client.send_once(request).await.map_err(|error| {
             let kernel_error = if error.is_timeout() {
                 Error::timeout()
             } else {
@@ -619,6 +625,50 @@ mod tests {
 
         resolver.prepare_for_session_open().await;
         assert_eq!(resolver.get_bool("example.flag").await, Some(true));
+    }
+
+    /// The feature-flag GET goes through the session's host HTTP sender, once,
+    /// with the authenticated headers and a finite deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn feature_flags_use_host_sender() {
+        use crate::client::host_http::tests::{header, json as json_response, Recorder};
+        let recorder = Recorder::new(|_| {
+            json_response(
+                200,
+                json!({"flags": [{"name": "example.flag", "value": "true"}], "ttl_seconds": 300}),
+            )
+        });
+        let http_client = Arc::new(
+            DatabricksHttpClient::new(HttpClientConfig::default(), HashMap::new())
+                .unwrap()
+                .with_host_sender(Some(recorder.sender())),
+        );
+        http_client.set_auth_provider(Arc::new(PersonalAccessToken::new("test-token")));
+        let resolver = FeatureFlagResolver::with_cache(
+            "https://flags-host-sender.invalid",
+            http_client,
+            ClientIdentity::new(ClientType::Go, "1.2.3"),
+            Arc::new(FeatureFlagCache::default()),
+        );
+
+        resolver.prepare_for_session_open().await;
+        assert_eq!(resolver.get_bool("example.flag").await, Some(true));
+        let requests = recorder.requests();
+        assert_eq!(requests.len(), 1, "one attempt, no retry");
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].url,
+            "https://flags-host-sender.invalid/api/2.0/connector-service/feature-flags/GOLANG/1.2.3"
+        );
+        assert_eq!(
+            header(&requests[0], "authorization"),
+            Some(&b"Bearer test-token"[..])
+        );
+        assert!(header(&requests[0], "user-agent").is_some());
+        assert_eq!(
+            requests[0].timeout,
+            REQUEST_TIMEOUT.min(Duration::from_secs(60))
+        );
     }
 
     /// Auth headers replace same-named custom headers (case-insensitive) on the

@@ -1067,6 +1067,12 @@ pub struct HttpConfig {
     /// sees every value, not just the last) — pass a name once unless
     /// you specifically intend multiple header lines.
     pub custom_headers: Vec<(String, String)>,
+
+    /// Host-performed HTTP (the C ABI's `kernel_session_config_set_http_callback`).
+    /// When set, every request the session sends goes to the host instead of
+    /// the kernel's own client, so the kernel's TLS and proxy settings do not
+    /// apply to it.
+    pub(crate) host_sender: Option<crate::client::host_http::HostSender>,
 }
 
 impl Default for HttpConfig {
@@ -1083,6 +1089,7 @@ impl Default for HttpConfig {
             retry_max_wait: Duration::from_secs(60),
             retry_max_retries: 5,
             custom_headers: Vec::new(),
+            host_sender: None,
         }
     }
 }

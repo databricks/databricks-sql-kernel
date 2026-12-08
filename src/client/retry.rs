@@ -265,6 +265,24 @@ impl RetryStrategy {
             RequestIdempotency::NonIdempotent => error.is_connect(),
         }
     }
+
+    /// Whether a failure the host HTTP sender reported is retryable. Mirrors
+    /// [`Self::is_retryable_error`]: a connect failure is retried for every
+    /// request, a timeout or other failure for idempotent requests only, and a
+    /// TLS failure never (like a certificate verification failure).
+    pub(crate) fn is_retryable_host_error(
+        &self,
+        kind: crate::client::host_http::HostErrorKind,
+    ) -> bool {
+        use crate::client::host_http::HostErrorKind;
+        match kind {
+            HostErrorKind::Tls => false,
+            HostErrorKind::Connect => true,
+            HostErrorKind::Timeout | HostErrorKind::Other => {
+                self.idempotency == RequestIdempotency::Idempotent
+            }
+        }
+    }
 }
 
 pub(crate) fn is_certificate_verification_failure(

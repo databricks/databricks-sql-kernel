@@ -155,6 +155,9 @@ pub struct AuthorizationCodeProvider {
     /// caller is already inside a runtime (see
     /// `crate::util::runtime::block_on_in_runtime`).
     runtime_handle: RuntimeHandle,
+    /// Test hook standing in for the browser: receives each authorization URL.
+    #[cfg(test)]
+    authorize_url_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 impl AuthorizationCodeProvider {
@@ -319,6 +322,8 @@ impl AuthorizationCodeProvider {
             // so `get_auth_header` can dispatch correctly later via
             // `block_on_in_runtime`.
             runtime_handle: RuntimeHandle::current(),
+            #[cfg(test)]
+            authorize_url_tx: None,
         })
     }
 }
@@ -366,6 +371,8 @@ impl AuthProvider for AuthorizationCodeProvider {
         let open_browser = self.open_browser;
         let http_client = self.http_client.clone();
         let cache_passphrase = self.cache_passphrase.clone();
+        #[cfg(test)]
+        let authorize_url_tx = self.authorize_url_tx.clone();
 
         // Get or refresh token via TokenStore
         let runtime_handle = self.runtime_handle.clone();
@@ -401,13 +408,19 @@ impl AuthProvider for AuthorizationCodeProvider {
                                 )?);
 
                             // Try refresh
-                            match oauth_client
-                                .exchange_refresh_token(&RefreshToken::new(
-                                    refresh_token_str.clone(),
-                                ))
-                                .request_async(http_client.inner())
-                                .await
-                            {
+                            let refresh_token = RefreshToken::new(refresh_token_str.clone());
+                            let refresh = oauth_client.exchange_refresh_token(&refresh_token);
+                            let refreshed = match http_client.host_sender() {
+                                Some(sender) => refresh
+                                    .request_async(&host_oauth_client(&http_client, sender))
+                                    .await
+                                    .map_err(|e| e.to_string()),
+                                None => refresh
+                                    .request_async(http_client.inner())
+                                    .await
+                                    .map_err(|e| e.to_string()),
+                            };
+                            match refreshed {
                                 Ok(token_response) => {
                                     crate::klog::debug!("Token refresh successful");
                                     // Convert to OAuthToken
@@ -525,6 +538,10 @@ impl AuthProvider for AuthorizationCodeProvider {
                     } else {
                         crate::klog::debug!("Browser opening suppressed, authorization URL: {}", auth_url);
                     }
+                    #[cfg(test)]
+                    if let Some(tx) = &authorize_url_tx {
+                        let _ = tx.send(auth_url.to_string());
+                    }
 
                     // Wait for callback
                     let authorization_code = callback_server
@@ -532,11 +549,20 @@ impl AuthProvider for AuthorizationCodeProvider {
                         .await?;
 
                     // Exchange code for token
-                    let token_response = oauth_client
+                    let exchange = oauth_client
                         .exchange_code(AuthorizationCode::new(authorization_code))
-                        .set_pkce_verifier(pkce_verifier)
-                        .request_async(http_client.inner())
-                        .await
+                        .set_pkce_verifier(pkce_verifier);
+                    let exchanged = match http_client.host_sender() {
+                        Some(sender) => exchange
+                            .request_async(&host_oauth_client(&http_client, sender))
+                            .await
+                            .map_err(|e| e.to_string()),
+                        None => exchange
+                            .request_async(http_client.inner())
+                            .await
+                            .map_err(|e| e.to_string()),
+                    };
+                    let token_response = exchanged
                         .map_err(|e| {
                             Error::unauthenticated()
                                 .message(format!("U2M authorization code exchange failed: {}", e))
@@ -583,6 +609,24 @@ impl AuthProvider for AuthorizationCodeProvider {
 
         // Return Bearer token
         Ok(format!("Bearer {}", token.access_token))
+    }
+}
+
+/// An oauth2 HTTP client that sends token requests through the session's host
+/// HTTP sender, with the user agent and deadline the kernel's client uses.
+fn host_oauth_client(
+    http_client: &DatabricksHttpClient,
+    sender: &crate::client::host_http::HostSender,
+) -> impl Fn(
+    oauth2::HttpRequest,
+) -> futures::future::BoxFuture<'static, crate::kernel_error::Result<oauth2::HttpResponse>> {
+    let sender = sender.clone();
+    let user_agent = http_client.config().user_agent.clone();
+    let timeout = http_client.config().read_timeout;
+    move |request| {
+        let sender = sender.clone();
+        let user_agent = user_agent.clone();
+        Box::pin(async move { sender.send_http(request, &user_agent, timeout).await })
     }
 }
 
@@ -679,6 +723,199 @@ mod tests {
             .expect("Failed to get auth header");
 
         assert_eq!(auth_header, "Bearer refreshed-access-token");
+    }
+
+    /// OIDC discovery and the refresh-token exchange go through the host HTTP
+    /// sender (the oauth2 closure client), never the kernel's own client.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn u2m_refresh_uses_host_sender() {
+        use crate::client::host_http::tests::{header, json as json_response, path_of, Recorder};
+
+        let host = "https://u2m-host-sender.invalid".to_string();
+        let endpoints = host.clone();
+        let recorder = Recorder::new(move |request| {
+            match (request.method.as_str(), path_of(&request.url).as_str()) {
+                ("GET", "/oidc/.well-known/oauth-authorization-server") => json_response(
+                    200,
+                    serde_json::json!({
+                        "authorization_endpoint": format!("{endpoints}/oidc/v1/authorize"),
+                        "token_endpoint": format!("{endpoints}/oidc/v1/token"),
+                    }),
+                ),
+                ("POST", "/oidc/v1/token") => json_response(
+                    200,
+                    serde_json::json!({
+                        "access_token": "refreshed-through-host",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": "new-refresh-token",
+                    }),
+                ),
+                _ => json_response(404, serde_json::json!({})),
+            }
+        });
+        let http_client = Arc::new(
+            DatabricksHttpClient::with_default_retry(HttpClientConfig::default())
+                .expect("Failed to create HTTP client")
+                .with_host_sender(Some(recorder.sender())),
+        );
+        let scopes = vec!["all-apis".to_string(), "offline_access".to_string()];
+        TokenCache::save(
+            &host,
+            "host-sender-client",
+            &scopes,
+            &OAuthToken::new(
+                "old-access-token".to_string(),
+                "Bearer".to_string(),
+                1,
+                Some("old-refresh-token".to_string()),
+                scopes.clone(),
+            ),
+            TEST_CACHE_PASSPHRASE,
+        );
+        let provider = AuthorizationCodeProvider::new_with_full_config(
+            &host,
+            "host-sender-client",
+            &http_client,
+            scopes,
+            vec![8020],
+            Duration::from_secs(120),
+            None,
+            Some(TEST_CACHE_PASSPHRASE.to_string()),
+        )
+        .await
+        .expect("Failed to create provider");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let auth_header = provider
+            .get_auth_header()
+            .expect("Failed to get auth header");
+        assert_eq!(auth_header, "Bearer refreshed-through-host");
+        let requests = recorder.requests();
+        let token = requests
+            .iter()
+            .find(|r| path_of(&r.url) == "/oidc/v1/token")
+            .expect("the refresh went through the host sender");
+        let body = String::from_utf8_lossy(&token.body);
+        assert!(body.contains("grant_type=refresh_token"), "{body}");
+        assert!(body.contains("old-refresh-token"), "{body}");
+        assert!(header(token, "user-agent").is_some());
+        assert_eq!(token.timeout, Duration::from_secs(60));
+        assert!(requests
+            .iter()
+            .any(|r| path_of(&r.url) == "/oidc/.well-known/oauth-authorization-server"));
+    }
+
+    /// A first connect completes the loopback callback with a fake code, and
+    /// the authorization-code exchange goes through the host HTTP sender. The
+    /// workspace and token endpoint URLs point at a local server that records
+    /// any direct connection, and it must see none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn u2m_authorization_code_exchange_uses_host_sender() {
+        use crate::client::host_http::tests::{header, json as json_response, path_of, Recorder};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let direct = MockServer::start().await;
+        let host = direct.uri();
+        let endpoints = host.clone();
+        let recorder = Recorder::new(move |request| {
+            match (request.method.as_str(), path_of(&request.url).as_str()) {
+                ("GET", "/oidc/.well-known/oauth-authorization-server") => json_response(
+                    200,
+                    serde_json::json!({
+                        "authorization_endpoint": format!("{endpoints}/oidc/v1/authorize"),
+                        "token_endpoint": format!("{endpoints}/oidc/v1/token"),
+                    }),
+                ),
+                ("POST", "/oidc/v1/token") => json_response(
+                    200,
+                    serde_json::json!({
+                        "access_token": "code-exchange-through-host",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": "fresh-refresh-token",
+                    }),
+                ),
+                _ => json_response(404, serde_json::json!({})),
+            }
+        });
+        let http_client = Arc::new(
+            DatabricksHttpClient::with_default_retry(HttpClientConfig::default())
+                .expect("Failed to create HTTP client")
+                .with_host_sender(Some(recorder.sender())),
+        );
+        let mut provider = AuthorizationCodeProvider::new_with_full_config(
+            &host,
+            "code-client",
+            &http_client,
+            vec!["sql".to_string(), "offline_access".to_string()],
+            vec![0],
+            Duration::from_secs(30),
+            None,
+            None,
+        )
+        .await
+        .expect("Failed to create provider");
+        provider.suppress_browser();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        provider.authorize_url_tx = Some(tx);
+
+        // The "browser": read the authorization URL, then hit the loopback
+        // redirect URI with a fake code and the URL's state.
+        let browser = tokio::spawn(async move {
+            let auth_url = reqwest::Url::parse(&rx.recv().await.expect("authorization URL"))
+                .expect("valid authorization URL");
+            let param = |name: &str| {
+                auth_url
+                    .query_pairs()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_else(|| panic!("authorization URL lacks {name}"))
+            };
+            let state = param("state");
+            let redirect = reqwest::Url::parse(&param("redirect_uri")).unwrap();
+            let port = redirect.port().expect("redirect URI port");
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect to the callback server");
+            let request = format!(
+                "GET /?code=fake-auth-code&state={state} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = vec![0_u8; 4096];
+            let _ = stream.read(&mut reply).await;
+            port
+        });
+
+        let auth_header = provider
+            .get_auth_header()
+            .expect("the code exchange succeeds through the host sender");
+        assert_eq!(auth_header, "Bearer code-exchange-through-host");
+        let callback_port = browser.await.expect("browser task");
+
+        let requests = recorder.requests();
+        let token = requests
+            .iter()
+            .find(|r| path_of(&r.url) == "/oidc/v1/token")
+            .expect("the code exchange went through the host sender");
+        assert_eq!(token.url, format!("{host}/oidc/v1/token"));
+        let body = String::from_utf8_lossy(&token.body);
+        assert!(body.contains("grant_type=authorization_code"), "{body}");
+        assert!(body.contains("code=fake-auth-code"), "{body}");
+        assert!(body.contains("code_verifier="), "{body}");
+        assert!(
+            body.contains(&format!(
+                "redirect_uri=http%3A%2F%2Flocalhost%3A{callback_port}"
+            )),
+            "{body}"
+        );
+        assert!(header(token, "user-agent").is_some());
+        assert_eq!(
+            direct.received_requests().await.unwrap_or_default().len(),
+            0,
+            "no direct connection to the workspace or token endpoint"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

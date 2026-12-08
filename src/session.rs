@@ -316,8 +316,11 @@ impl Session {
         // Reject the contradictory configuration before constructing an
         // auth provider or issuing the CreateSession request; otherwise
         // reqwest silently ignores the identity for `http://` and sends the
-        // bearer credential in cleartext.
-        validate_mtls_endpoint_scheme(&config)?;
+        // bearer credential in cleartext. A host sender owns TLS, so the
+        // kernel's client identity is not applied and not checked.
+        if config.http.host_sender.is_none() {
+            validate_mtls_endpoint_scheme(&config)?;
+        }
 
         // Install the tracing subscriber from the caller's LoggingConfig —
         // but ONLY when they explicitly configured a filter or a
@@ -373,15 +376,27 @@ impl Session {
 
         // 1. HTTP client — built before auth so OAuth providers can use
         //    it for OIDC discovery / token endpoint calls.
-        let http_client_config = build_http_client_config(&config, org_id);
-        // Checked before the client-construction wrapping below, so the
-        // configuration error keeps its InvalidArgument category.
-        let revocation = crate::client::http::revocation_mode(
-            config.tls.check_certificate_revocation,
-            config.tls.accept_undetermined_certificate_revocation,
-        );
-        crate::client::http::check_revocation_support(&http_client_config.tls, revocation)?;
-        validate_revocation_endpoint_scheme(&config, revocation)?;
+        let mut http_client_config = build_http_client_config(&config, org_id);
+        let revocation = if config.http.host_sender.is_some() {
+            // The host sender performs every request and owns TLS and
+            // proxying, so the kernel's TLS, revocation and proxy settings
+            // are neither applied nor validated: the reqwest client below
+            // only builds requests. Volume transfers and the Azure redirect
+            // probe, the paths that would send with it, fail closed.
+            http_client_config.tls = HttpTlsConfig::default();
+            http_client_config.proxy = HttpProxyConfig::default();
+            None
+        } else {
+            // Checked before the client-construction wrapping below, so the
+            // configuration error keeps its InvalidArgument category.
+            let revocation = crate::client::http::revocation_mode(
+                config.tls.check_certificate_revocation,
+                config.tls.accept_undetermined_certificate_revocation,
+            );
+            crate::client::http::check_revocation_support(&http_client_config.tls, revocation)?;
+            validate_revocation_endpoint_scheme(&config, revocation)?;
+            revocation
+        };
         let retry_configs = build_retry_configs_for_session(&config);
         // The CloudFetch retry settings disable retries, so Volume transfers
         // use the SQL ones.
@@ -390,15 +405,19 @@ impl Session {
             DatabricksHttpClient::with_revocation(http_client_config, retry_configs, revocation)
                 .map_err(|e| {
                     Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
-                })?,
+                })?
+                .with_host_sender(config.http.host_sender.clone()),
         );
-        let storage = Arc::new(crate::volume::Storage::new(
-            http_client.config().clone(),
-            http_client.revocation(),
-            storage_retry,
-            Some(config.http.request_timeout),
-            runtime_handle.clone(),
-        ));
+        let storage = Arc::new(
+            crate::volume::Storage::new(
+                http_client.config().clone(),
+                http_client.revocation(),
+                storage_retry,
+                Some(config.http.request_timeout),
+                runtime_handle.clone(),
+            )
+            .with_host_sender(http_client.host_sender().is_some()),
+        );
 
         // 2. Auth provider — async because OAuth flows hit the OIDC
         //    discovery endpoint.

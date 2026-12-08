@@ -38,9 +38,10 @@ impl TelemetryClientManager {
         bypass_cache: bool,
     ) -> Option<TelemetryClientLease> {
         if bypass_cache {
-            // Used only for injected test exporters. A fresh unmanaged client
-            // prevents tests that share a mock host from reusing a global host
-            // client that points at another test's capturing exporter.
+            // Used for injected test exporters and for sessions whose requests
+            // go through a host HTTP sender. A fresh unmanaged client keeps a
+            // session from reusing a global host client that holds another
+            // session's HTTP client (or another test's capturing exporter).
             return Some(TelemetryClientLease::unmanaged(TelemetryClient::new(
                 config, exporter,
             )?));

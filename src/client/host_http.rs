@@ -1,0 +1,291 @@
+// Copyright (c) 2026 Databricks, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! HTTP requests performed by the host instead of the kernel's reqwest client.
+//!
+//! A host that owns the network path (the Go driver's `WithTransport`) registers
+//! a [`HostHttpSender`]. The kernel still builds every request (retries, auth,
+//! custom and routing headers, deadlines) and hands the finished request to the
+//! sender in place of `reqwest::Client::execute`. The host returns the status,
+//! headers and the whole decoded body, which the kernel wraps in a
+//! `reqwest::Response` so callers are unchanged.
+
+use crate::kernel_error::{Error, Result};
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Why a host request failed. Decides the retry, like the matching reqwest error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostErrorKind {
+    /// Anything else. Retried for idempotent requests only, like a reqwest request error.
+    Other,
+    /// The connection was never established. Retried for every request.
+    Connect,
+    /// The deadline passed. Retried for idempotent requests only.
+    Timeout,
+    /// TLS or certificate failure. Never retried.
+    Tls,
+}
+
+impl HostErrorKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Other => "request",
+            Self::Connect => "connect",
+            Self::Timeout => "timeout",
+            Self::Tls => "TLS",
+        }
+    }
+}
+
+/// One request for the host to perform. Everything is owned, so the host can
+/// read it on any thread.
+#[derive(Debug, Clone)]
+pub(crate) struct HostHttpRequest {
+    pub(crate) method: String,
+    pub(crate) url: String,
+    /// Every header the kernel's own client would send, `User-Agent` included.
+    pub(crate) headers: Vec<(String, Vec<u8>)>,
+    pub(crate) body: Vec<u8>,
+    /// Deadline for the whole request, response body included. Always finite.
+    pub(crate) timeout: Duration,
+}
+
+/// The host's answer: a status, headers and the whole decoded body.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HostHttpResponse {
+    /// `0` when the host set no status.
+    pub(crate) status: i32,
+    pub(crate) headers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(crate) body: Vec<u8>,
+}
+
+/// A request the host could not complete.
+#[derive(Debug, Clone)]
+pub(crate) struct HostHttpError {
+    pub(crate) kind: HostErrorKind,
+    pub(crate) message: String,
+}
+
+/// Performs HTTP requests for the kernel. Called on a blocking thread, possibly
+/// from several threads at once.
+pub(crate) trait HostHttpSender: Send + Sync {
+    fn send(
+        &self,
+        request: &HostHttpRequest,
+    ) -> std::result::Result<HostHttpResponse, HostHttpError>;
+}
+
+/// A shared [`HostHttpSender`] carried in the session's HTTP configuration.
+#[derive(Clone)]
+pub(crate) struct HostSender(Arc<dyn HostHttpSender>);
+
+impl fmt::Debug for HostSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HostSender(<host HTTP callback>)")
+    }
+}
+
+/// Why one send failed: the kernel's own client, the host, or a host response
+/// the kernel cannot accept.
+#[derive(Debug)]
+pub(crate) enum SendError {
+    Reqwest(reqwest::Error),
+    Host(HostHttpError),
+    InvalidResponse(String),
+}
+
+impl SendError {
+    pub(crate) fn is_timeout(&self) -> bool {
+        match self {
+            Self::Reqwest(e) => e.is_timeout(),
+            Self::Host(e) => e.kind == HostErrorKind::Timeout,
+            Self::InvalidResponse(_) => false,
+        }
+    }
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reqwest(e) => e.fmt(f),
+            Self::Host(e) => write!(
+                f,
+                "custom HTTP transport {} error: {}",
+                e.kind.as_str(),
+                e.message
+            ),
+            Self::InvalidResponse(message) => {
+                write!(
+                    f,
+                    "custom HTTP transport returned an invalid response: {message}"
+                )
+            }
+        }
+    }
+}
+
+/// The error for a request path that the host sender cannot carry. Returned
+/// before anything is sent, so the request never bypasses the host's transport.
+pub(crate) fn unsupported_with_host_sender(message: &str) -> Error {
+    Error::invalid_argument().message(message)
+}
+
+impl HostSender {
+    pub(crate) fn new(sender: Arc<dyn HostHttpSender>) -> Self {
+        Self(sender)
+    }
+
+    /// Run the host call on the blocking pool, so a slow transport never holds an
+    /// async worker that other requests need.
+    async fn call(
+        &self,
+        request: HostHttpRequest,
+    ) -> std::result::Result<HostHttpResponse, SendError> {
+        let sender = Arc::clone(&self.0);
+        match tokio::task::spawn_blocking(move || sender.send(&request)).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => Err(SendError::Host(error)),
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(SendError::Host(HostHttpError {
+                kind: HostErrorKind::Other,
+                message: format!("the callback did not finish: {e}"),
+            })),
+        }
+    }
+
+    /// Send a built reqwest request through the host. `user_agent` is the
+    /// client-level header reqwest would add; `default_timeout` applies when the
+    /// request has no per-request timeout.
+    pub(crate) async fn send_reqwest(
+        &self,
+        request: reqwest::Request,
+        user_agent: &str,
+        default_timeout: Duration,
+    ) -> std::result::Result<reqwest::Response, SendError> {
+        let timeout = request.timeout().copied().unwrap_or(default_timeout);
+        let headers = request
+            .headers()
+            .iter()
+            .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()));
+        let host_request = HostHttpRequest {
+            method: request.method().as_str().to_string(),
+            url: request.url().as_str().to_string(),
+            headers: with_client_headers(headers, user_agent),
+            body: request
+                .body()
+                .and_then(|b| b.as_bytes())
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default(),
+            timeout,
+        };
+        let response = self.call(host_request).await?;
+        into_http_response(response)
+            .map(reqwest::Response::from)
+            .map_err(SendError::InvalidResponse)
+    }
+
+    /// Send an `http` request (the oauth2 crate's client interface) through the host.
+    pub(crate) async fn send_http(
+        &self,
+        request: http::Request<Vec<u8>>,
+        user_agent: &str,
+        timeout: Duration,
+    ) -> Result<http::Response<Vec<u8>>> {
+        let (parts, body) = request.into_parts();
+        let headers = parts
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()));
+        let host_request = HostHttpRequest {
+            method: parts.method.as_str().to_string(),
+            url: parts.uri.to_string(),
+            headers: with_client_headers(headers, user_agent),
+            body,
+            timeout,
+        };
+        let result = match self.call(host_request).await {
+            Ok(response) => into_http_response(response).map_err(SendError::InvalidResponse),
+            Err(e) => Err(e),
+        };
+        result.map_err(|e| {
+            let error = if e.is_timeout() {
+                Error::timeout()
+            } else {
+                Error::network_error()
+            };
+            error.message(e.to_string())
+        })
+    }
+}
+
+/// The request headers plus the client-level defaults reqwest adds when the
+/// request has none (`User-Agent` and `Accept: */*`). No `Accept-Encoding` is
+/// added: the host negotiates compression and returns a decoded body.
+fn with_client_headers(
+    headers: impl Iterator<Item = (String, Vec<u8>)>,
+    user_agent: &str,
+) -> Vec<(String, Vec<u8>)> {
+    let mut headers: Vec<_> = headers.collect();
+    for (name, value) in [("user-agent", user_agent), ("accept", "*/*")] {
+        if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            headers.push((name.to_string(), value.as_bytes().to_vec()));
+        }
+    }
+    headers
+}
+
+/// Validate the host's answer and turn it into an `http::Response`. Rejects a
+/// status outside 100-599, a header name or value that is not valid HTTP (CR,
+/// LF and NUL included), and an encoded body.
+fn into_http_response(
+    response: HostHttpResponse,
+) -> std::result::Result<http::Response<Vec<u8>>, String> {
+    let status = match u16::try_from(response.status) {
+        Ok(status @ 100..=599) => status,
+        _ if response.status == 0 => return Err("no status was set".to_string()),
+        _ => return Err(format!("status {} is outside 100-599", response.status)),
+    };
+    let mut builder = http::Response::builder().status(status);
+    let headers = builder
+        .headers_mut()
+        .ok_or_else(|| "the response could not be built".to_string())?;
+    for (name, value) in response.headers {
+        let name = http::HeaderName::from_bytes(&name)
+            .map_err(|_| format!("invalid header name {:?}", String::from_utf8_lossy(&name)))?;
+        let value = http::HeaderValue::from_bytes(&value)
+            .map_err(|_| format!("invalid value for header {name}"))?;
+        headers.append(name, value);
+    }
+    for value in headers.get_all(http::header::CONTENT_ENCODING) {
+        let encoded = String::from_utf8_lossy(value.as_bytes())
+            .split(',')
+            .map(str::trim)
+            .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"));
+        if encoded {
+            return Err(format!(
+                "Content-Encoding {:?}; the transport must return the decoded body",
+                String::from_utf8_lossy(value.as_bytes())
+            ));
+        }
+    }
+    builder
+        .body(response.body)
+        .map_err(|e| format!("the response could not be built: {e}"))
+}
+
+#[cfg(test)]
+#[path = "host_http_tests.rs"]
+pub(crate) mod tests;
