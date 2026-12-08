@@ -402,8 +402,13 @@ impl Session {
     /// execution is retried; `retry_require_retry_after=True` retries an
     /// HTTP error only when it carries `Retry-After`;
     /// `retry_max_redirects` caps the redirects followed per request.
-    /// These apply to SQL + CloudFetch requests; token-endpoint (auth) calls
-    /// keep a fixed fast-fail policy.
+    /// Scope: the wait, attempt and timeout values apply to SQL +
+    /// CloudFetch requests; `retry_dangerous_codes` and
+    /// `retry_require_retry_after` apply to SQL API requests only
+    /// (CloudFetch, auth and telemetry keep their own rules);
+    /// `retry_max_redirects` applies to every request on the session's
+    /// HTTP client. Token-endpoint (auth) calls keep a fixed fast-fail
+    /// policy.
     ///
     /// `request_timeout_secs` sets the total timeout for one HTTP request,
     /// from connection start through response-body completion. A separate
