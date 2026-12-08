@@ -70,7 +70,18 @@ pub(crate) struct HostHttpResponse {
     pub(crate) status: i32,
     pub(crate) headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) body: Vec<u8>,
+    /// Why the host's answer cannot be used (for example a body write with no
+    /// data). Fails the request without a retry even if the host reports success.
+    pub(crate) invalid: Option<String>,
 }
+
+/// How long past a request's deadline the kernel waits for the host to return
+/// before it fails the attempt as a timeout.
+const HOST_CALL_GRACE: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(5)
+};
 
 /// A request the host could not complete.
 #[derive(Debug, Clone)]
@@ -150,12 +161,29 @@ impl HostSender {
 
     /// Run the host call on the blocking pool, so a slow transport never holds an
     /// async worker that other requests need.
+    ///
+    /// The host is expected to honor the request's deadline. If it has not
+    /// returned `HOST_CALL_GRACE` after it, the kernel stops waiting and fails the
+    /// attempt as a timeout, so a hung host cannot hold a session open or a
+    /// statement forever. The call itself cannot be interrupted: it keeps its
+    /// blocking thread, and its share of the sender, until the host returns.
     async fn call(
         &self,
         request: HostHttpRequest,
     ) -> std::result::Result<HostHttpResponse, SendError> {
         let sender = Arc::clone(&self.0);
-        match tokio::task::spawn_blocking(move || sender.send(&request)).await {
+        let limit = request.timeout.saturating_add(HOST_CALL_GRACE);
+        let task = tokio::task::spawn_blocking(move || sender.send(&request));
+        let joined = match tokio::time::timeout(limit, task).await {
+            Ok(joined) => joined,
+            Err(_) => {
+                return Err(SendError::Host(HostHttpError {
+                    kind: HostErrorKind::Timeout,
+                    message: "the callback did not return by the request deadline".to_string(),
+                }))
+            }
+        };
+        match joined {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(error)) => Err(SendError::Host(error)),
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
@@ -176,6 +204,22 @@ impl HostSender {
         default_timeout: Duration,
     ) -> std::result::Result<reqwest::Response, SendError> {
         let timeout = request.timeout().copied().unwrap_or(default_timeout);
+        // The host gets the whole body at once. A streamed body has no bytes to
+        // hand over, and sending it as empty would silently drop the payload.
+        let body = match request.body() {
+            None => Vec::new(),
+            Some(body) => match body.as_bytes() {
+                Some(bytes) => bytes.to_vec(),
+                None => {
+                    return Err(SendError::Host(HostHttpError {
+                        kind: HostErrorKind::Other,
+                        message: "the request body is streamed; a custom HTTP transport needs \
+                                  a buffered body"
+                            .to_string(),
+                    }))
+                }
+            },
+        };
         let headers = request
             .headers()
             .iter()
@@ -184,11 +228,7 @@ impl HostSender {
             method: request.method().as_str().to_string(),
             url: request.url().as_str().to_string(),
             headers: with_client_headers(headers, user_agent),
-            body: request
-                .body()
-                .and_then(|b| b.as_bytes())
-                .map(<[u8]>::to_vec)
-                .unwrap_or_default(),
+            body,
             timeout,
         };
         let response = self.call(host_request).await?;
@@ -253,6 +293,9 @@ fn with_client_headers(
 fn into_http_response(
     response: HostHttpResponse,
 ) -> std::result::Result<http::Response<Vec<u8>>, String> {
+    if let Some(reason) = response.invalid {
+        return Err(reason);
+    }
     let status = match u16::try_from(response.status) {
         Ok(status @ 100..=599) => status,
         _ if response.status == 0 => return Err("no status was set".to_string()),

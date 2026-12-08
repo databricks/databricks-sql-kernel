@@ -369,7 +369,9 @@ KernelStatusCode kernel_auth_headers_set_error(KernelAuthHeaders* headers, const
  * transfers (PUT/GET/REMOVE) and Azure tenant discovery fail with
  * KernelStatusCode_InvalidArgument while a callback is set. Cancelling a
  * statement does not abort a request already inside the callback; it ends at
- * its deadline.
+ * its deadline. The callback must return by that deadline: a few seconds
+ * after it the kernel stops waiting and fails the attempt as a timeout, while
+ * the callback itself keeps running until it returns.
  *
  * The callback reads the request with kernel_http_request_* (method, full URL,
  * headers, body, and a deadline in milliseconds that covers the whole request),
@@ -420,8 +422,8 @@ const char* kernel_http_request_header_value(const KernelHttpRequest* request, s
 const uint8_t* kernel_http_request_body(const KernelHttpRequest* request, size_t* len);
 uint64_t kernel_http_request_timeout_ms(const KernelHttpRequest* request);
 /* Response setters. Each copies its input. An invalid status or header returns
- * KernelStatusCode_InvalidArgument and also fails the request. `data` may be
- * NULL when `len` is 0. `kind` is a KernelHttpErrorKind; `message` (may be
+ * KernelStatusCode_InvalidArgument and also fails the request, as does NULL
+ * `data` with a non-zero `len`. `data` may be NULL when `len` is 0. `kind` is a KernelHttpErrorKind; `message` (may be
  * NULL) must not contain credentials or presigned URLs. */
 KernelStatusCode kernel_http_response_set_status(KernelHttpResponse* response, int32_t status);
 KernelStatusCode kernel_http_response_add_header(KernelHttpResponse* response, const char* name,

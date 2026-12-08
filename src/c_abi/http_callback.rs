@@ -297,7 +297,8 @@ pub unsafe extern "C" fn kernel_http_response_add_header(
 
 /// Append `len` bytes to the response body. May be called many times; the
 /// bytes are copied. The body must be decoded: a response with a
-/// `Content-Encoding` other than `identity` fails the request.
+/// `Content-Encoding` other than `identity` fails the request. NULL `data`
+/// with a non-zero `len` returns `InvalidArgument` and fails the request.
 ///
 /// # Safety
 /// `response` must be the pointer passed to the running callback; `data` must
@@ -313,6 +314,11 @@ pub unsafe extern "C" fn kernel_http_response_write_body(
             return Ok(());
         }
         if data.is_null() {
+            // Latched, so the request fails (instead of returning a truncated
+            // body) if the callback ignores this return code.
+            if r.response.invalid.is_none() {
+                r.response.invalid = Some("a body write had NULL data".to_string());
+            }
             return Err(Error::invalid_argument().message("data must not be null"));
         }
         r.response

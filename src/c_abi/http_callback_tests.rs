@@ -570,6 +570,7 @@ async fn http_callback_copies_request_and_response() {
                 status: 201,
                 headers: vec![(b"content-type".to_vec(), b"application/json".to_vec())],
                 body: br#"{"answer":"copied across several writes"}"#.to_vec(),
+                ..Default::default()
             },
         );
         0
@@ -622,7 +623,7 @@ async fn http_callback_copies_request_and_response() {
 async fn http_callback_error_kinds_and_invalid_input() {
     // (case, what the callback does, expected outcome)
     type Act = fn(*mut KernelHttpResponse) -> i32;
-    let cases: [(&str, Act, &str); 6] = [
+    let cases: [(&str, Act, &str); 7] = [
         (
             "no set_error",
             |_| 7,
@@ -683,16 +684,33 @@ async fn http_callback_error_kinds_and_invalid_input() {
             "no status",
             |r| unsafe {
                 assert_eq!(
-                    kernel_http_response_write_body(r, std::ptr::null(), 3),
-                    KernelStatusCode::InvalidArgument
-                );
-                assert_eq!(
                     kernel_http_response_write_body(r, std::ptr::null(), 0),
                     KernelStatusCode::Success
                 );
                 0
             },
             "no status was set",
+        ),
+        (
+            // A callback that ignores the failed write and reports success must
+            // not produce a truncated 200.
+            "NULL body data",
+            |r| unsafe {
+                assert_eq!(
+                    kernel_http_response_set_status(r, 200),
+                    KernelStatusCode::Success
+                );
+                assert_eq!(
+                    kernel_http_response_write_body(r, b"ab".as_ptr(), 2),
+                    KernelStatusCode::Success
+                );
+                assert_eq!(
+                    kernel_http_response_write_body(r, std::ptr::null(), 3),
+                    KernelStatusCode::InvalidArgument
+                );
+                0
+            },
+            "invalid response: a body write had NULL data",
         ),
     ];
     for (name, act, expected) in cases {
