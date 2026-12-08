@@ -127,6 +127,10 @@ struct Inner {
     host: Box<dyn ResolveProxy>,
     /// The route of each destination, decided once (see the module docs).
     routes: Mutex<HashMap<String, Arc<OnceLock<Option<Url>>>>>,
+    /// Random label in every sentinel name this resolver produces. A name
+    /// under [`SENTINEL_DOMAIN`] without it (for example a redirect target a
+    /// server made up) is never decoded, so it cannot put text in an error.
+    nonce: String,
     /// Test-only name resolution, so `.test` hosts reach loopback listeners.
     #[cfg(test)]
     dns: Option<Arc<tests::TestDns>>,
@@ -144,6 +148,7 @@ impl ProxyResolver {
             inner: Arc::new(Inner {
                 host: Box::new(host),
                 routes: Mutex::default(),
+                nonce: new_nonce(),
                 #[cfg(test)]
                 dns: None,
             }),
@@ -159,6 +164,7 @@ impl ProxyResolver {
             inner: Arc::new(Inner {
                 host: Box::new(host),
                 routes: Mutex::default(),
+                nonce: new_nonce(),
                 dns: Some(dns),
             }),
         }
@@ -169,13 +175,20 @@ impl ProxyResolver {
     pub(crate) fn install(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         let resolver = self.clone();
         builder
-            .dns_resolver(Arc::new(RouteDns {
-                #[cfg(test)]
-                dns: self.inner.dns.clone(),
-            }))
+            .dns_resolver(Arc::new(self.route_dns()))
             .proxy(reqwest::Proxy::custom(move |destination: &Url| {
                 resolver.route(destination)
             }))
+    }
+
+    /// Name resolution that fails this resolver's sentinel names with their
+    /// refusal.
+    fn route_dns(&self) -> RouteDns {
+        RouteDns {
+            nonce: self.inner.nonce.clone(),
+            #[cfg(test)]
+            dns: self.inner.dns.clone(),
+        }
     }
 
     /// The proxy for `destination`; `None` connects directly. The host is
@@ -210,7 +223,7 @@ impl ProxyResolver {
             Err(reason) => {
                 let origin = origin(destination);
                 warn!(%origin, %reason, "proxy resolver refused a destination");
-                Some(sentinel(&Refused { origin, reason }))
+                Some(sentinel(&Refused { origin, reason }, &self.inner.nonce))
             }
         }
     }
@@ -218,7 +231,7 @@ impl ProxyResolver {
 
 /// The proxy URL standing for `refused`: its name encodes the decision, which
 /// [`refused`] decodes when [`RouteDns`] is asked for it.
-fn sentinel(refused: &Refused) -> Url {
+fn sentinel(refused: &Refused, nonce: &str) -> Url {
     let mut reason = refused.reason.as_str();
     let mut cut = "";
     if reason.len() > MAX_REASON {
@@ -245,23 +258,34 @@ fn sentinel(refused: &Refused) -> Url {
         .collect();
     // url parses host names without DNS length limits; should it ever reject
     // one, the refusal still fails closed, with the generic reason.
-    Url::parse(&format!("http://{}.{SENTINEL_DOMAIN}:9", labels.join(".")))
-        .or_else(|_| Url::parse(&format!("http://refused.{SENTINEL_DOMAIN}:9")))
-        .expect("the fallback sentinel URL is valid")
+    Url::parse(&format!(
+        "http://{}.{nonce}.{SENTINEL_DOMAIN}:9",
+        labels.join(".")
+    ))
+    .or_else(|_| Url::parse(&format!("http://refused.{SENTINEL_DOMAIN}:9")))
+    .expect("the fallback sentinel URL is valid")
 }
 
-/// The refusal a sentinel name stands for. A name that does not decode (never
-/// produced by [`sentinel`]) still fails as a refusal.
-fn refused(name: &str) -> Refused {
-    decode(name).unwrap_or_else(|| Refused {
+/// A fresh sentinel label: 16 hex digits.
+fn new_nonce() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
+/// The refusal a sentinel name stands for. A name that does not decode, or
+/// does not carry this resolver's `nonce` (never produced by [`sentinel`]),
+/// still fails as a refusal, with a fixed text.
+fn refused(name: &str, nonce: &str) -> Refused {
+    decode(name, nonce).unwrap_or_else(|| Refused {
         origin: "a destination".to_string(),
         reason: "the proxy resolver refused the connection".to_string(),
     })
 }
 
-fn decode(name: &str) -> Option<Refused> {
+fn decode(name: &str, nonce: &str) -> Option<Refused> {
     let hex: String = name
         .strip_suffix(SENTINEL_DOMAIN)?
+        .strip_suffix('.')?
+        .strip_suffix(nonce)?
         .strip_suffix('.')?
         .split('.')
         .collect();
@@ -283,6 +307,8 @@ fn decode(name: &str) -> Option<Refused> {
 /// its [`Refused`] decision and never reaches DNS. Other names resolve as with
 /// reqwest's default resolver: `getaddrinfo` on a blocking thread.
 struct RouteDns {
+    /// The sentinel label of the resolver this belongs to (see [`Inner`]).
+    nonce: String,
     /// Test-only name resolution (see [`Inner`]).
     #[cfg(test)]
     dns: Option<Arc<tests::TestDns>>,
@@ -292,7 +318,7 @@ impl Resolve for RouteDns {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str();
         if host.ends_with(SENTINEL_DOMAIN) {
-            let refused = refused(host);
+            let refused = refused(host, &self.nonce);
             #[cfg(test)]
             let gate = self.dns.as_ref().and_then(|d| d.sentinel_gate());
             return Box::pin(async move {

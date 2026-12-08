@@ -1003,7 +1003,7 @@ async fn each_sentinel_carries_its_own_decision() {
     ]);
     answers.extend((0..4096).map(|i| ProxyDecision::Refuse(format!("filler {i}"))));
     let resolver = ProxyResolver::new(Scripted(Mutex::new(answers)));
-    let dns = RouteDns { dns: None };
+    let dns = resolver.route_dns();
     let lookup = |name: &str| {
         let failed = dns.resolve(name.parse().unwrap());
         async move {
@@ -1049,6 +1049,10 @@ async fn each_sentinel_carries_its_own_decision() {
         format!("616263.{SENTINEL_DOMAIN}"),
         format!("6.{SENTINEL_DOMAIN}"),
         format!("x{SENTINEL_DOMAIN}"),
+        // Well-formed (origin, NUL, reason in hex) but without this resolver's
+        // label, as a server could put in a redirect: never decoded.
+        format!("6576696c00696e6a6563746564.{SENTINEL_DOMAIN}"),
+        format!("6576696c00696e6a6563746564.0000000000000000.{SENTINEL_DOMAIN}"),
     ] {
         let error = lookup(&forged).await;
         assert!(!error.retryable, "{forged}");
