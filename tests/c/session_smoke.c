@@ -728,10 +728,11 @@ static void test_http_callback(void) {
 /* Host proxy resolver. Loopback listeners that never accept: a connection the
  * kernel makes completes in the backlog and waits there, so the test sees which
  * listener the resolver routed it to. The requests then time out (1 s, no
- * retry). */
+ * retry). The counters are written on kernel threads and read on the test
+ * thread, so they are atomic. */
 typedef struct {
-  int calls;
-  int releases;
+  atomic_int calls;
+  atomic_int releases;
   char warehouse[80]; /* destination answered with `answer`; others refused */
   const char* answer; /* "direct" or a proxy URL */
 } ResolverProbe;
