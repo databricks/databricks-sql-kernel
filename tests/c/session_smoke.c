@@ -27,6 +27,7 @@
  */
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -576,11 +577,13 @@ static void test_executed_null_handle_rejected(void) {
 
 /* Host HTTP callback. The callback serves CreateSession and DELETE itself, so a
  * session opens against an unroutable host with no network I/O. */
+/* The counters are written on kernel threads (the callback and its release)
+ * and read on the test thread, so they are atomic. */
 typedef struct {
-  int calls;
-  int releases;
-  const char* mode; /* "serve", "fail" or "crlf" */
-  int saw_create;   /* CreateSession arrived with method, URL, auth, body and deadline */
+  atomic_int calls;
+  atomic_int releases;
+  const char* mode;     /* "serve", "fail" or "crlf" */
+  atomic_int saw_create; /* CreateSession arrived with method, URL, auth, body and deadline */
 } HttpProbe;
 
 static int32_t probe_http(void* user_data, const KernelHttpRequest* request,

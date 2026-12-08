@@ -253,12 +253,15 @@ pub unsafe extern "C" fn kernel_http_response_set_status(
     status: i32,
 ) -> KernelStatusCode {
     on_response(response, |r| {
-        // Kept even when invalid, so the request fails if the callback ignores
-        // this return code.
         r.response.status = status;
         if (100..=599).contains(&status) {
             Ok(())
         } else {
+            // Latched, so the request fails if the callback ignores this return
+            // code, even if it sets a valid status afterwards.
+            if r.response.invalid.is_none() {
+                r.response.invalid = Some(format!("status {status} is outside 100-599"));
+            }
             Err(Error::invalid_argument()
                 .message(format!("HTTP status {status} is outside 100-599")))
         }
@@ -280,6 +283,10 @@ pub unsafe extern "C" fn kernel_http_response_add_header(
 ) -> KernelStatusCode {
     on_response(response, |r| {
         let (Some(name), Some(value)) = (c_bytes(name), c_bytes(value)) else {
+            // Latched, so the request fails if the callback ignores this return code.
+            if r.response.invalid.is_none() {
+                r.response.invalid = Some("a header had a NULL name or value".to_string());
+            }
             return Err(Error::invalid_argument().message("name and value must not be null"));
         };
         let valid = http::HeaderName::from_bytes(name).is_ok()
@@ -297,7 +304,8 @@ pub unsafe extern "C" fn kernel_http_response_add_header(
 
 /// Append `len` bytes to the response body. May be called many times; the
 /// bytes are copied. The body must be decoded: a response with a
-/// `Content-Encoding` other than `identity` fails the request.
+/// `Content-Encoding` other than `identity` fails the request. NULL `data`
+/// with a non-zero `len` returns `InvalidArgument` and fails the request.
 ///
 /// # Safety
 /// `response` must be the pointer passed to the running callback; `data` must
@@ -313,6 +321,11 @@ pub unsafe extern "C" fn kernel_http_response_write_body(
             return Ok(());
         }
         if data.is_null() {
+            // Latched, so the request fails (instead of returning a truncated
+            // body) if the callback ignores this return code.
+            if r.response.invalid.is_none() {
+                r.response.invalid = Some("a body write had NULL data".to_string());
+            }
             return Err(Error::invalid_argument().message("data must not be null"));
         }
         r.response

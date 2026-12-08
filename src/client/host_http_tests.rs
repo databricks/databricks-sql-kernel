@@ -101,6 +101,7 @@ pub(crate) fn respond(
             .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
             .collect(),
         body: body.into(),
+        ..Default::default()
     })
 }
 
@@ -530,7 +531,7 @@ async fn host_response_rejects_invalid_status_headers_and_encoding() {
             HostHttpResponse {
                 status: 200,
                 headers: vec![(b"bad name".to_vec(), b"x".to_vec())],
-                body: vec![],
+                ..Default::default()
             },
             "invalid header name",
         ),
@@ -539,7 +540,7 @@ async fn host_response_rejects_invalid_status_headers_and_encoding() {
             HostHttpResponse {
                 status: 200,
                 headers: vec![(b"x-a".to_vec(), b"a\r\nX-Injected: 1".to_vec())],
-                body: vec![],
+                ..Default::default()
             },
             "invalid value for header x-a",
         ),
@@ -548,7 +549,7 @@ async fn host_response_rejects_invalid_status_headers_and_encoding() {
             HostHttpResponse {
                 status: 200,
                 headers: vec![(b"x-a".to_vec(), b"a\0b".to_vec())],
-                body: vec![],
+                ..Default::default()
             },
             "invalid value for header x-a",
         ),
@@ -558,8 +559,19 @@ async fn host_response_rejects_invalid_status_headers_and_encoding() {
                 status: 200,
                 headers: vec![(b"Content-Encoding".to_vec(), b"gzip".to_vec())],
                 body: vec![1, 2],
+                ..Default::default()
             },
             "Content-Encoding \"gzip\"",
+        ),
+        (
+            "latched invalid",
+            HostHttpResponse {
+                status: 200,
+                body: b"partial".to_vec(),
+                invalid: Some("a body write had NULL data".to_string()),
+                ..Default::default()
+            },
+            "a body write had NULL data",
         ),
     ];
     for (name, response, expected) in cases {
@@ -783,8 +795,77 @@ fn forward_to_server(
             status,
             headers,
             body,
+            ..Default::default()
         })
     })
+}
+
+/// A host that does not return by the request's deadline fails the attempt as a
+/// timeout shortly after it, so a hung transport cannot block a session forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_call_past_its_deadline_times_out() {
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let inside = Arc::clone(&gate);
+    let recorder = Recorder::new(move |_| {
+        let (released, ready) = &*inside;
+        let guard = released.lock().unwrap();
+        // Stands in for a hung transport; released at the end of the test.
+        drop(
+            ready
+                .wait_timeout_while(guard, Duration::from_secs(30), |released| !*released)
+                .unwrap(),
+        );
+        respond(200, &[], "too late")
+    });
+    let request = reqwest::Client::new()
+        .get("https://hung.invalid/")
+        .timeout(Duration::from_millis(20))
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let error = recorder
+        .sender()
+        .send_reqwest(request, "Agent/1", Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    let waited = started.elapsed();
+    let (released, ready) = &*gate;
+    *released.lock().unwrap() = true;
+    ready.notify_all();
+    assert!(error.is_timeout(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("did not return by the request deadline"),
+        "{error}"
+    );
+    assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+    assert_eq!(recorder.requests().len(), 1);
+}
+
+/// A streamed request body cannot be handed to the host in one piece. The
+/// request fails instead of being sent with an empty body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamed_request_body_is_not_sent_empty() {
+    let recorder = Recorder::new(|_| respond(200, &[], "ok"));
+    let body = reqwest::Body::wrap_stream(futures::stream::once(async {
+        Ok::<_, std::io::Error>("streamed payload")
+    }));
+    let request = reqwest::Client::new()
+        .put("https://stream.invalid/")
+        .body(body)
+        .build()
+        .unwrap();
+    let error = recorder
+        .sender()
+        .send_reqwest(request, "Agent/1", Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("the request body is streamed"),
+        "{error}"
+    );
+    assert!(recorder.requests().is_empty(), "nothing reaches the host");
 }
 
 /// AC-6: a session with a host sender never shares the per-host telemetry
