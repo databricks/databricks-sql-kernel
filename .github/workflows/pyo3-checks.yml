@@ -84,14 +84,14 @@ jobs:
         # in pyproject.toml, exercising that path in CI.)
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
         # `uv sync` resolves the newest pyarrow inside the declared bound,
-        # so the default legs only ever see the top of `>=23.0.1,<27`.
+        # so the default legs only ever see the top of `>=14.0.1,<27`.
         # The include below adds one leg pinned to the floor, so a kernel
         # change that breaks on the oldest supported pyarrow fails CI
         # instead of a user's install.
         pyarrow: ["latest"]
         include:
           - python-version: "3.12"
-            pyarrow: "23.0.1"
+            pyarrow: "14.0.1"
     steps:
       - name: Verify live test configuration
         if: github.actor != 'dependabot[bot]'
@@ -185,7 +185,7 @@ jobs:
         working-directory: pyo3
         # Pin after maturin installs dependencies so a stale floor fails the
         # installed-dependency check instead of being silently upgraded.
-        run: uv pip install "pyarrow==${{ matrix.pyarrow }}"
+        run: uv pip install "numpy<2" "pyarrow==${{ matrix.pyarrow }}"
 
       - name: pytest (no-network + live tiers)
         working-directory: pyo3
@@ -222,7 +222,7 @@ jobs:
         pyarrow: ["latest"]
         include:
           - python-version: "3.12"
-            pyarrow: "23.0.1"
+            pyarrow: "14.0.1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -262,7 +262,7 @@ jobs:
       - name: Pin pyarrow to the declared floor
         if: matrix.pyarrow != 'latest'
         working-directory: pyo3
-        run: uv pip install "pyarrow==${{ matrix.pyarrow }}"
+        run: uv pip install "numpy<2" "pyarrow==${{ matrix.pyarrow }}"
 
       - name: Run no-network tests
         working-directory: pyo3

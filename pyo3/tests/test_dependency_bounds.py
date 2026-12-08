@@ -54,6 +54,12 @@ def test_installed_pyarrow_satisfies_declared_range():
     )
 
 
+@pytest.mark.skipif(sys.version_info < (3, 10), reason="Python 3.9 uses a separate pyarrow range")
+@pytest.mark.parametrize("version", ["14.0.1", "15.0.2"])
+def test_declared_range_admits_numpy_1_compatible_pyarrow(version):
+    assert pyarrow_requirement().specifier.contains(version)
+
+
 @pytest.mark.skipif(sys.version_info < (3, 10), reason="Python 3.9 caps pyarrow at <19")
 def test_declared_range_admits_pyarrow_clear_of_cve_2026_92287():
     req = pyarrow_requirement()
