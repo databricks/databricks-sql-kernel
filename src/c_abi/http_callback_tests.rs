@@ -623,7 +623,23 @@ async fn http_callback_copies_request_and_response() {
 async fn http_callback_error_kinds_and_invalid_input() {
     // (case, what the callback does, expected outcome)
     type Act = fn(*mut KernelHttpResponse) -> i32;
-    let cases: [(&str, Act, &str); 8] = [
+    let cases: [(&str, Act, &str); 9] = [
+        (
+            // An invalid status is not forgiven by a valid one set afterwards.
+            "bad status then good",
+            |r| unsafe {
+                assert_eq!(
+                    kernel_http_response_set_status(r, 700),
+                    KernelStatusCode::InvalidArgument
+                );
+                assert_eq!(
+                    kernel_http_response_set_status(r, 200),
+                    KernelStatusCode::Success
+                );
+                0
+            },
+            "invalid response: status 700 is outside 100-599",
+        ),
         (
             "NULL header value",
             |r| unsafe {

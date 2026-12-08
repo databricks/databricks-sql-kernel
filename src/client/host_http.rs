@@ -173,14 +173,18 @@ impl HostSender {
     ) -> std::result::Result<HostHttpResponse, SendError> {
         let sender = Arc::clone(&self.0);
         let limit = request.timeout.saturating_add(HOST_CALL_GRACE);
-        let task = tokio::task::spawn_blocking(move || sender.send(&request));
-        let joined = match tokio::time::timeout(limit, task).await {
+        let mut task = tokio::task::spawn_blocking(move || sender.send(&request));
+        let joined = match tokio::time::timeout(limit, &mut task).await {
             Ok(joined) => joined,
             Err(_) => {
+                // A call still queued behind a busy blocking pool never starts,
+                // so the host cannot send a request already reported as failed.
+                // A call that is already running is not affected.
+                task.abort();
                 return Err(SendError::Host(HostHttpError {
                     kind: HostErrorKind::Timeout,
                     message: "the callback did not return by the request deadline".to_string(),
-                }))
+                }));
             }
         };
         match joined {

@@ -253,12 +253,15 @@ pub unsafe extern "C" fn kernel_http_response_set_status(
     status: i32,
 ) -> KernelStatusCode {
     on_response(response, |r| {
-        // Kept even when invalid, so the request fails if the callback ignores
-        // this return code.
         r.response.status = status;
         if (100..=599).contains(&status) {
             Ok(())
         } else {
+            // Latched, so the request fails if the callback ignores this return
+            // code, even if it sets a valid status afterwards.
+            if r.response.invalid.is_none() {
+                r.response.invalid = Some(format!("status {status} is outside 100-599"));
+            }
             Err(Error::invalid_argument()
                 .message(format!("HTTP status {status} is outside 100-599")))
         }

@@ -394,7 +394,8 @@ KernelStatusCode kernel_auth_headers_set_error(KernelAuthHeaders* headers, const
  * kernel no longer needs it: after the session is closed and dropped (which can
  * be after kernel_session_close returns, once background clean-up requests
  * finish), when the config is freed without opening, or when a later
- * set_http_callback call replaces this one. A rejected call (NULL config or
+ * set_http_callback call replaces this one. `release` may run on any thread,
+ * including a kernel worker, so it must not block. A rejected call (NULL config or
  * callback) returns KernelStatusCode_InvalidArgument and does not release. */
 typedef struct KernelHttpRequest KernelHttpRequest;
 typedef struct KernelHttpResponse KernelHttpResponse;
