@@ -13,6 +13,9 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Added
 
+- `Session(..., tls_client_key_password=None)`: the password for an encrypted
+  PKCS#8 `tls_client_key`.
+
 ### Changed
 
 ### Updated

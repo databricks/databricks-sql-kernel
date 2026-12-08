@@ -328,6 +328,17 @@ static void test_proxy_and_tls_setters(void) {
   CHECK(rc == KernelStatusCode_InvalidArgument,
         "set_tls_client_certificate(NULL key) → InvalidArgument");
 
+  const unsigned char key_password[] = "client-key-password";
+  rc = kernel_session_config_set_tls_client_key_password(config, key_password,
+                                                         sizeof(key_password) - 1);
+  CHECK(rc == KernelStatusCode_Success, "set_tls_client_key_password succeeds");
+  const unsigned char not_utf8[] = {0xff, 0xfe};
+  rc = kernel_session_config_set_tls_client_key_password(config, not_utf8, sizeof(not_utf8));
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "set_tls_client_key_password(non-UTF-8) → InvalidArgument");
+  rc = kernel_session_config_set_tls_client_key_password(config, NULL, 0);
+  CHECK(rc == KernelStatusCode_Success, "set_tls_client_key_password(NULL) clears");
+
   rc = kernel_session_config_set_request_timeout(config, 45000);
   CHECK(rc == KernelStatusCode_Success, "set_request_timeout (45s) succeeds");
   rc = kernel_session_config_set_request_timeout(config, 0);

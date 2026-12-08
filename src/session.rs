@@ -318,6 +318,7 @@ impl Session {
         // reqwest silently ignores the identity for `http://` and sends the
         // bearer credential in cleartext.
         validate_mtls_endpoint_scheme(&config)?;
+        validate_mtls_client_key(&config)?;
 
         // Install the tracing subscriber from the caller's LoggingConfig —
         // but ONLY when they explicitly configured a filter or a
@@ -1084,6 +1085,22 @@ fn validate_mtls_endpoint_scheme(config: &SessionConfig) -> Result<()> {
     require_https_endpoint(config, "mTLS client identity")
 }
 
+/// Check that an encrypted mTLS client key decrypts with the configured
+/// password, so a missing or wrong password or an unsupported key format fails
+/// here with `InvalidArgument`, before any request. The HTTP client decrypts
+/// the key again when it builds the identity; this plaintext copy is zeroized
+/// on drop.
+fn validate_mtls_client_key(config: &SessionConfig) -> Result<()> {
+    let (Some(_), Some(key)) = (&config.tls.client_cert_pem, &config.tls.client_key_pem) else {
+        return Ok(());
+    };
+    crate::util::pkcs8_key::decrypt_client_key_pem(
+        key,
+        config.tls.client_key_password.as_ref().map(|p| p.as_str()),
+    )
+    .map(drop)
+}
+
 /// Reject revocation checking on anything except HTTPS. A plaintext endpoint has no
 /// certificate to check, so the session would otherwise run unchecked without saying so.
 /// `revocation` is the requested mode; `accept_self_signed` turns checking off.
@@ -1728,6 +1745,38 @@ mod mtls_endpoint_tests {
             assert!(
                 !error.message.contains("Failed to construct HTTP client"),
                 "scheme validation must run before HTTP client construction: {}",
+                error.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_open_rejects_undecryptable_client_key_as_invalid_argument() {
+        let key_der = rcgen::KeyPair::generate().unwrap().serialize_der();
+        let encrypted = crate::util::pkcs8_key::tests::encrypt_pbkdf2(&key_der, "right-password");
+        for (password, needle) in [
+            (Some("wrong-password"), "could not decrypt"),
+            (None, "is encrypted"),
+        ] {
+            let mut config = config("https://127.0.0.1:1", true, true);
+            config.tls.client_key_pem = Some(encrypted.clone().into_bytes());
+            config.tls.client_key_password = password.map(|p| p.to_string().into());
+            let error = Session::open(config)
+                .await
+                .expect_err("an undecryptable client key must fail session open");
+            assert_eq!(error.code, crate::kernel_error::ErrorCode::InvalidArgument);
+            assert!(error.message.contains(needle), "{}", error.message);
+            if password.is_none() {
+                // The same Session::open path is used by bindings without a password option.
+                assert!(error.message.contains("if supported by your client"));
+                assert!(error
+                    .message
+                    .contains("use an unencrypted PKCS#8 private key"));
+                assert!(!error.message.contains("TlsConfig.client_key_password"));
+            }
+            assert!(
+                !error.message.contains("Failed to construct HTTP client"),
+                "key validation must run before HTTP client construction: {}",
                 error.message
             );
         }

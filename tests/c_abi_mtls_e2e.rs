@@ -26,7 +26,8 @@ use databricks_sql_kernel::c_abi::session::{
     kernel_session_close, kernel_session_config_new, kernel_session_config_set_auth_pat,
     kernel_session_config_set_http_path, kernel_session_config_set_retry_config,
     kernel_session_config_set_tls_allow_self_signed,
-    kernel_session_config_set_tls_client_certificate, kernel_session_open, kernel_session_t,
+    kernel_session_config_set_tls_client_certificate,
+    kernel_session_config_set_tls_client_key_password, kernel_session_open, kernel_session_t,
     KernelSessionConfig,
 };
 use databricks_sql_kernel::c_abi::KernelStatusCode;
@@ -230,6 +231,33 @@ unsafe fn open_session(
     host: &str,
     identity: Option<&Identity>,
 ) -> (KernelStatusCode, *mut kernel_session_t, Option<String>) {
+    unsafe { open_session_with_key_password(host, identity, None) }
+}
+
+/// `identity` with its key encrypted as PBES2 PKCS#8 (PBKDF2-SHA256,
+/// AES-256-CBC) under `password`.
+fn with_encrypted_key(identity: &Identity, password: &str) -> Identity {
+    let params =
+        pkcs8::pkcs5::pbes2::Parameters::pbkdf2_sha256_aes256cbc(2048, &[3; 16], &[5; 16]).unwrap();
+    let key_pem = pkcs8::PrivateKeyInfo::try_from(identity.key_der.as_slice())
+        .unwrap()
+        .encrypt_with_params(params, password)
+        .unwrap()
+        .to_pem("ENCRYPTED PRIVATE KEY", pkcs8::LineEnding::LF)
+        .unwrap();
+    Identity {
+        cert_der: identity.cert_der.clone(),
+        cert_pem: identity.cert_pem.clone(),
+        key_der: identity.key_der.clone(),
+        key_pem: key_pem.as_bytes().to_vec(),
+    }
+}
+
+unsafe fn open_session_with_key_password(
+    host: &str,
+    identity: Option<&Identity>,
+    key_password: Option<&str>,
+) -> (KernelStatusCode, *mut kernel_session_t, Option<String>) {
     let mut config: *mut KernelSessionConfig = ptr::null_mut();
     assert_eq!(
         unsafe { kernel_session_config_new(&mut config) },
@@ -269,6 +297,18 @@ unsafe fn open_session(
                     identity.cert_pem.len(),
                     identity.key_pem.as_ptr(),
                     identity.key_pem.len(),
+                )
+            },
+            KernelStatusCode::Success
+        );
+    }
+    if let Some(password) = key_password {
+        assert_eq!(
+            unsafe {
+                kernel_session_config_set_tls_client_key_password(
+                    config,
+                    password.as_ptr(),
+                    password.len(),
                 )
             },
             KernelStatusCode::Success
@@ -333,6 +373,51 @@ fn valid_client_certificate_completes_c_abi_mtls_handshake() {
         unsafe { kernel_session_close(session) },
         KernelStatusCode::Success
     );
+}
+
+#[test]
+fn encrypted_client_key_with_password_completes_c_abi_mtls_handshake() {
+    let pki = test_pki();
+    let client = with_encrypted_key(&pki.client, "c-abi-key-password");
+    let server = MtlsServer::start(&pki);
+
+    let (status, session, error) = unsafe {
+        open_session_with_key_password(&server.host, Some(&client), Some("c-abi-key-password"))
+    };
+    let outcome = server.finish();
+    assert_eq!(
+        status,
+        KernelStatusCode::Success,
+        "kernel error: {error:?}; server outcome: {outcome:?}"
+    );
+    match outcome {
+        ServerOutcome::PresentedCertificate(cert) => assert_eq!(cert, pki.client.cert_der),
+        ServerOutcome::HandshakeRejected(error) => {
+            panic!("decrypted client key was rejected: {error}")
+        }
+    }
+    assert_eq!(
+        unsafe { kernel_session_close(session) },
+        KernelStatusCode::Success
+    );
+}
+
+#[test]
+fn encrypted_client_key_with_wrong_password_fails_c_abi_session_open() {
+    let pki = test_pki();
+    let client = with_encrypted_key(&pki.client, "c-abi-key-password");
+    // Nothing listens here: the decrypt error must come before any connection.
+    let (status, session, error) = unsafe {
+        open_session_with_key_password("https://127.0.0.1:9", Some(&client), Some("wrong-pass"))
+    };
+    assert_eq!(status, KernelStatusCode::InvalidArgument, "{error:?}");
+    assert!(session.is_null());
+    let error = error.expect("failed open records an error");
+    assert!(
+        error.contains("could not decrypt the mTLS client private key"),
+        "{error}"
+    );
+    assert!(!error.contains("wrong-pass"), "password leaked: {error}");
 }
 
 #[test]

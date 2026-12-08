@@ -11,6 +11,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- Encrypted mTLS client keys: `TlsConfig::client_key_password` and the C ABI
+  `kernel_session_config_set_tls_client_key_password` decrypt an encrypted PKCS#8
+  (PBES2) client key on both TLS backends. Legacy `DEK-Info` PEM encryption is
+  rejected with `InvalidArgument`.
+
 ### Changed
 
 ### Updated

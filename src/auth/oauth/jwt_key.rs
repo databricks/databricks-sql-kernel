@@ -54,11 +54,7 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::kernel_error::{Error, Result};
-
-/// PEM label for an unencrypted PKCS#8 private key.
-const PEM_LABEL_PRIVATE_KEY: &str = "PRIVATE KEY";
-/// PEM label for a passphrase-encrypted PKCS#8 private key.
-const PEM_LABEL_ENCRYPTED_PRIVATE_KEY: &str = "ENCRYPTED PRIVATE KEY";
+use crate::util::pkcs8_key::{self, Pkcs8DecryptError, PEM_LABEL_ENCRYPTED_PRIVATE_KEY};
 
 /// Whether a signing key is RSA- or EC-based. Determines which
 /// `jsonwebtoken::EncodingKey` constructor and which algorithm family
@@ -187,45 +183,26 @@ fn read_key_pem(key_path: &str, passphrase: Option<&str>) -> Result<Zeroizing<St
 /// PKCS#8 PEM, wrapped in [`Zeroizing`] so the decrypted private key is
 /// wiped from the heap on drop.
 fn decrypt_pkcs8_pem(encrypted_pem: &str, passphrase: &str) -> Result<Zeroizing<String>> {
-    use pkcs8::der::pem::LineEnding;
-    use pkcs8::{EncryptedPrivateKeyInfo, SecretDocument};
-
-    // Parse the PEM wrapper. The label must be ENCRYPTED PRIVATE KEY;
-    // anything else means the caller passed a passphrase for a key that
-    // is not an encrypted PKCS#8 (a common misconfiguration).
-    // All failures below surface under a single "Cannot decrypt private JWT
-    // key …" message.
-    let (label, doc) = SecretDocument::from_pem(encrypted_pem).map_err(|e| {
-        Error::invalid_argument().message(format!("Cannot decrypt private JWT key {e}"))
-    })?;
-    if label != PEM_LABEL_ENCRYPTED_PRIVATE_KEY {
-        return Err(Error::invalid_argument().message(format!(
-            "Cannot decrypt private JWT key: a passphrase was supplied but the key \
-             PEM is labelled '{label}', not '{PEM_LABEL_ENCRYPTED_PRIVATE_KEY}'; only \
-             encrypted PKCS#8 keys use a passphrase"
-        )));
-    }
-
-    let encrypted = EncryptedPrivateKeyInfo::try_from(doc.as_bytes()).map_err(|e| {
-        Error::invalid_argument().message(format!("Cannot decrypt private JWT key {e}"))
-    })?;
-
-    let decrypted: SecretDocument = encrypted.decrypt(passphrase).map_err(|e| {
-        Error::invalid_argument().message(format!(
-            "Cannot decrypt private JWT key (wrong passphrase, or an unsupported \
-             encryption scheme — only modern PBES2 with PBKDF2/scrypt + AES is \
-             supported): {e}"
-        ))
-    })?;
-
-    // `to_pem` already returns a `Zeroizing<String>`; keep it wrapped
-    // (rather than `.to_string()`-ing into a bare String) so the decrypted
-    // plaintext PEM is zeroized on drop.
-    decrypted
-        .to_pem(PEM_LABEL_PRIVATE_KEY, LineEnding::LF)
-        .map_err(|e| {
-            Error::invalid_argument().message(format!("Cannot decrypt private JWT key {e}"))
-        })
+    // A label other than ENCRYPTED PRIVATE KEY means the caller passed a
+    // passphrase for a key that is not an encrypted PKCS#8 (a common
+    // misconfiguration). Other failures surface under a single "Cannot
+    // decrypt private JWT key …" message.
+    pkcs8_key::decrypt_pkcs8_pem(encrypted_pem, passphrase).map_err(|e| {
+        let message = match e {
+            Pkcs8DecryptError::Label(label) => format!(
+                "Cannot decrypt private JWT key: a passphrase was supplied but the key \
+                 PEM is labelled '{label}', not '{PEM_LABEL_ENCRYPTED_PRIVATE_KEY}'; only \
+                 encrypted PKCS#8 keys use a passphrase"
+            ),
+            Pkcs8DecryptError::Decrypt(e) => format!(
+                "Cannot decrypt private JWT key (wrong passphrase, or an unsupported \
+                 encryption scheme — only modern PBES2 with PBKDF2/scrypt + AES is \
+                 supported): {e}"
+            ),
+            other => format!("Cannot decrypt private JWT key {other}"),
+        };
+        Error::invalid_argument().message(message)
+    })
 }
 
 /// Build a `jsonwebtoken::EncodingKey` from an unencrypted PEM, choosing
