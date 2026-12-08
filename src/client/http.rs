@@ -232,7 +232,7 @@ pub struct TlsConfig {
     /// Password for an encrypted [`Self::client_key_pem`]. Populated from
     /// [`crate::config::TlsConfig::client_key_password`]. Secret — redacted
     /// in `Debug`.
-    pub client_key_password: Option<String>,
+    pub client_key_password: Option<zeroize::Zeroizing<String>>,
 }
 
 /// The revocation mode for a client, from the public options: `None` when checking is
@@ -749,7 +749,7 @@ impl DatabricksHttpClient {
                 // An encrypted key is decrypted first; any other key is used as is.
                 let decrypted = crate::util::pkcs8_key::decrypt_client_key_pem(
                     key,
-                    config.tls.client_key_password.as_deref(),
+                    config.tls.client_key_password.as_ref().map(|p| p.as_str()),
                 )?;
                 let key = decrypted
                     .as_ref()
@@ -2097,13 +2097,13 @@ lGrv15pBcePj
             skip_hostname_verification: true,
             client_cert_pem: Some(b"cert-bytes".to_vec()),
             client_key_pem: Some(b"key-bytes".to_vec()),
-            client_key_password: Some("key-password".to_string()),
+            client_key_password: Some("key-password".to_string().into()),
             check_certificate_revocation: Some(true),
             accept_undetermined_certificate_revocation: Some(true),
         };
         let internal = TlsConfig::from_public(&public);
         assert_eq!(
-            internal.client_key_password.as_deref(),
+            internal.client_key_password.as_ref().map(|p| p.as_str()),
             Some("key-password")
         );
         let debug = format!("{internal:?}");

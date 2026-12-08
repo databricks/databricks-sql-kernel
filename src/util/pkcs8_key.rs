@@ -111,8 +111,8 @@ pub(crate) fn decrypt_client_key_pem(
     };
     let Some(password) = password else {
         return Err(Error::invalid_argument().message(
-            "the mTLS client private key is encrypted; set the client key password \
-             (TlsConfig.client_key_password)",
+            "the mTLS client private key is encrypted; set the client key password if \
+             supported by your client, or use an unencrypted PKCS#8 private key",
         ));
     };
     let block = std::str::from_utf8(block).map_err(|_| {
@@ -249,11 +249,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn missing_password_names_the_option() {
+    fn missing_password_suggests_an_alternative_for_bindings_without_the_option() {
         let pem = encrypt_pbkdf2(&key_der(), PASSWORD);
         let message = err_message(decrypt_client_key_pem(pem.as_bytes(), None));
         assert!(message.contains("is encrypted"), "{message}");
-        assert!(message.contains("client key password"), "{message}");
+        assert!(
+            message.contains("client key password if supported"),
+            "{message}"
+        );
+        assert!(
+            message.contains("use an unencrypted PKCS#8 private key"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("TlsConfig.client_key_password"),
+            "{message}"
+        );
     }
 
     #[test]

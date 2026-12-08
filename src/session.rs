@@ -1094,8 +1094,11 @@ fn validate_mtls_client_key(config: &SessionConfig) -> Result<()> {
     let (Some(_), Some(key)) = (&config.tls.client_cert_pem, &config.tls.client_key_pem) else {
         return Ok(());
     };
-    crate::util::pkcs8_key::decrypt_client_key_pem(key, config.tls.client_key_password.as_deref())
-        .map(drop)
+    crate::util::pkcs8_key::decrypt_client_key_pem(
+        key,
+        config.tls.client_key_password.as_ref().map(|p| p.as_str()),
+    )
+    .map(drop)
 }
 
 /// Reject revocation checking on anything except HTTPS. A plaintext endpoint has no
@@ -1757,12 +1760,20 @@ mod mtls_endpoint_tests {
         ] {
             let mut config = config("https://127.0.0.1:1", true, true);
             config.tls.client_key_pem = Some(encrypted.clone().into_bytes());
-            config.tls.client_key_password = password.map(str::to_string);
+            config.tls.client_key_password = password.map(|p| p.to_string().into());
             let error = Session::open(config)
                 .await
                 .expect_err("an undecryptable client key must fail session open");
             assert_eq!(error.code, crate::kernel_error::ErrorCode::InvalidArgument);
             assert!(error.message.contains(needle), "{}", error.message);
+            if password.is_none() {
+                // The same Session::open path is used by bindings without a password option.
+                assert!(error.message.contains("if supported by your client"));
+                assert!(error
+                    .message
+                    .contains("use an unencrypted PKCS#8 private key"));
+                assert!(!error.message.contains("TlsConfig.client_key_password"));
+            }
             assert!(
                 !error.message.contains("Failed to construct HTTP client"),
                 "key validation must run before HTTP client construction: {}",

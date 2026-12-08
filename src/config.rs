@@ -1302,8 +1302,9 @@ pub struct TlsConfig {
     /// An encrypted key without a password, a wrong password and an
     /// unsupported format fail [`Session::open`](crate::Session::open) with
     /// `ErrorCode::InvalidArgument`, before any request. Secret: redacted in
-    /// `Debug` and never included in errors.
-    pub client_key_password: Option<String>,
+    /// `Debug` and never included in errors. Copies held in TLS configs are
+    /// wiped on drop. Wrap an owned string with `.into()` when setting this field.
+    pub client_key_password: Option<zeroize::Zeroizing<String>>,
 
     /// Check the revocation status of the server certificate chain with Windows
     /// CryptoAPI. Default off. Revoked certificates are always rejected.
@@ -2730,7 +2731,7 @@ mod tests {
     #[test]
     fn tls_config_debug_redacts_client_key_password() {
         let tls = TlsConfig {
-            client_key_password: Some("hunter2-key-password".to_string()),
+            client_key_password: Some("hunter2-key-password".to_string().into()),
             ..TlsConfig::default()
         };
         let s = format!("{tls:?}");
@@ -2739,6 +2740,16 @@ mod tests {
             "expected redaction, got: {s}"
         );
         assert!(!s.contains("hunter2-key-password"), "password leaked: {s}");
+        // Clones own independent zeroizing buffers, and both remain redacted.
+        let mut clone = tls.clone();
+        let password: &mut zeroize::Zeroizing<String> = clone.client_key_password.as_mut().unwrap();
+        zeroize::Zeroize::zeroize(password);
+        assert!(password.is_empty());
+        assert_eq!(
+            tls.client_key_password.as_ref().unwrap().as_str(),
+            "hunter2-key-password"
+        );
+        assert!(!format!("{clone:?}").contains("hunter2-key-password"));
         let unset = format!("{:?}", TlsConfig::default());
         assert!(unset.contains("client_key_password: None"), "{unset}");
     }

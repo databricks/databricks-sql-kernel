@@ -767,7 +767,7 @@ async fn encrypted_client_identity_works_with_revocation() {
     let mut config = revocation_config(&fx.pki.root_pem);
     config.tls.client_cert_pem = Some(fx.pki.client_cert_pem.clone().into_bytes());
     config.tls.client_key_pem = Some(encrypted.into_bytes());
-    config.tls.client_key_password = Some(PASSWORD.to_owned());
+    config.tls.client_key_password = Some(PASSWORD.to_owned().into());
     get(config.clone(), Some(false), mtls_addr)
         .await
         .expect("an encrypted mTLS identity passes with revocation");
@@ -781,7 +781,7 @@ async fn encrypted_client_identity_works_with_revocation() {
         (None, "client key password"),
     ] {
         let mut tls = config.tls.clone();
-        tls.client_key_password = password.map(str::to_owned);
+        tls.client_key_password = password.map(|p| p.to_owned().into());
         let err = client_config(&tls, false).expect_err("an undecryptable key is rejected");
         assert_eq!(
             err.code,

@@ -368,7 +368,7 @@ struct TlsSpec {
     /// PEM-encoded private key for the mTLS client certificate. Never log it.
     client_key_pem: Option<Vec<u8>>,
     /// Password for an encrypted `client_key_pem`. Never log it.
-    client_key_password: Option<String>,
+    client_key_password: Option<zeroize::Zeroizing<String>>,
     /// Set by `kernel_session_config_set_tls_certificate_revocation`.
     check_certificate_revocation: Option<bool>,
     accept_undetermined_certificate_revocation: Option<bool>,
@@ -1571,7 +1571,7 @@ pub unsafe extern "C" fn kernel_session_config_set_tls_client_key_password(
         let password = std::str::from_utf8(bytes).map_err(|_| {
             Error::invalid_argument().message("mTLS client key password must be valid UTF-8")
         })?;
-        c.tls.client_key_password = Some(password.to_owned());
+        c.tls.client_key_password = Some(password.to_owned().into());
         Ok(())
     })
 }
@@ -2442,7 +2442,10 @@ mod tests {
             );
             buffer.fill(0);
             drop(buffer);
-            assert_eq!(stored(config).as_deref(), Some("key-password"));
+            assert_eq!(
+                stored(config).as_ref().map(|p| p.as_str()),
+                Some("key-password")
+            );
 
             // Non-UTF-8 is rejected and leaves the value unchanged.
             let invalid = [0xff_u8, 0xfe];
@@ -2454,7 +2457,10 @@ mod tests {
                 ),
                 KernelStatusCode::InvalidArgument
             );
-            assert_eq!(stored(config).as_deref(), Some("key-password"));
+            assert_eq!(
+                stored(config).as_ref().map(|p| p.as_str()),
+                Some("key-password")
+            );
 
             // A zero length or NULL clears it.
             assert_eq!(

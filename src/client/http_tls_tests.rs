@@ -470,7 +470,7 @@ fn mtls_client(
     config.tls.trusted_certificate_pem = Some(pki.ca_pem.clone().into_bytes());
     config.tls.client_cert_pem = Some(pki.client_cert_pem.clone().into_bytes());
     config.tls.client_key_pem = Some(key_pem.into_bytes());
-    config.tls.client_key_password = password.map(str::to_string);
+    config.tls.client_key_password = password.map(|p| p.to_string().into());
     try_test_client(config, Duration::from_secs(10))
 }
 

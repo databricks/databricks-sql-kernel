@@ -242,7 +242,10 @@ production.
 | `client_key_password` | Password for an encrypted PKCS#8 `client_key_pem` (`BEGIN ENCRYPTED PRIVATE KEY`, PBES2). Legacy `DEK-Info` PEM encryption is rejected; convert with `openssl pkcs8 -topk8 -v2 aes-256-cbc`. Ignored for an unencrypted key. Redacted in `Debug`. | `None` |
 
 Setting only one of `client_cert_pem` / `client_key_pem` is rejected at
-`Session::open` with `InvalidArgument`.
+`Session::open` with `InvalidArgument`. Rust callers wrap a password string with
+`.into()` when setting `client_key_password` so the stored copy is wiped on drop.
+The Node.js and ADBC bindings do not expose a client-key password; use an
+unencrypted client key with those bindings and protect its storage accordingly.
 
 ### Key exchange
 

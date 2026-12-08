@@ -667,7 +667,7 @@ pub(crate) fn client_config(tls: &TlsConfig, accept_undetermined: bool) -> Resul
                 .map_err(tls_error)?;
             let decrypted = crate::util::pkcs8_key::decrypt_client_key_pem(
                 key,
-                tls.client_key_password.as_deref(),
+                tls.client_key_password.as_ref().map(|p| p.as_str()),
             )?;
             let key = decrypted
                 .as_ref()

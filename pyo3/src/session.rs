@@ -536,6 +536,8 @@ impl Session {
         telemetry_circuit_breaker_threshold: Option<u32>,
         telemetry_circuit_breaker_timeout_ms: Option<u64>,
     ) -> PyResult<Self> {
+        // Wipe the extracted Rust copy even if validation returns early.
+        let tls_client_key_password = tls_client_key_password.map(Into::into);
         // Range/type check first: a bad port is a plain argument error and
         // never reaches the kernel.
         let port = parse_port(port)?;

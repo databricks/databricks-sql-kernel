@@ -543,8 +543,9 @@ KernelStatusCode kernel_session_config_set_tls_client_certificate(
  * client certificate is set.
  *
  * The buffer is copied before this function returns, so the caller may wipe
- * it at once. A null pointer or zero length clears the password. Non-UTF-8
- * input returns InvalidArgument and leaves the current value unchanged. A
+ * it at once. A null pointer or zero length clears the password, so an empty
+ * password cannot be supplied through this API. Non-UTF-8 input returns
+ * InvalidArgument and leaves the current value unchanged. A
  * missing or wrong password for an encrypted key fails kernel_session_open
  * with InvalidArgument. */
 KernelStatusCode kernel_session_config_set_tls_client_key_password(KernelSessionConfig* config,
