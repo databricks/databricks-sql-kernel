@@ -642,6 +642,11 @@ impl DatabricksHttpClient {
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
+        // reqwest defaults to native-tls when any crate in the build enables it.
+        #[cfg(feature = "tls-rustls")]
+        {
+            builder = builder.use_rustls_tls();
+        }
 
         // Apply TLS configuration
         if config.tls.enabled == Some(false) {
@@ -2205,6 +2210,26 @@ lGrv15pBcePj
             tls: TlsConfig {
                 client_cert_pem: Some(pem("CERTIFICATE").into_bytes()),
                 client_key_pem: Some(pem(&format!("{} KEY", "PRIVATE")).into_bytes()),
+                ..TlsConfig::default()
+            },
+            ..HttpClientConfig::default()
+        };
+        let err = DatabricksHttpClient::new(config, default_retry_configs()).unwrap_err();
+        assert_eq!(err.code, crate::kernel_error::ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn test_mtls_mismatched_cert_and_key_is_rejected() {
+        let cert_key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["client.invalid".to_string()])
+            .unwrap()
+            .self_signed(&cert_key)
+            .unwrap();
+        let other_key = rcgen::KeyPair::generate().unwrap();
+        let config = HttpClientConfig {
+            tls: TlsConfig {
+                client_cert_pem: Some(cert.pem().into_bytes()),
+                client_key_pem: Some(other_key.serialize_pem().into_bytes()),
                 ..TlsConfig::default()
             },
             ..HttpClientConfig::default()

@@ -240,6 +240,10 @@ jobs:
         # builder panic, so the whole suite runs under tls-rustls.
         run: cargo test -p databricks-sql-kernel --no-default-features --features tls-rustls --lib --tests
 
+      - name: mTLS tests (tls-rustls with reqwest native-tls)
+        # reqwest defaults to native-tls when any crate in the build enables it.
+        run: cargo test -p databricks-sql-kernel --no-default-features --features tls-rustls,reqwest/native-tls --test c_abi_mtls_e2e
+
   windows-revocation:
     # The Windows-only revocation module (`client::tls_revocation`) and its tests compile
     # only on Windows, so the Linux jobs above never build or run them. Same runner label
