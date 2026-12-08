@@ -33,6 +33,7 @@
 
 pub(crate) mod host_http;
 pub mod http;
+pub(crate) mod proxy_resolver;
 pub mod retry;
 pub mod sea;
 #[cfg(feature = "tls-rustls")]

@@ -334,8 +334,10 @@ fn exporter_for_config(
     // of the session that created it, so sharing it would send one session's
     // telemetry through another session's transport. For the same reason it gets
     // a breaker of its own: a failing host transport must not stop telemetry for
-    // any other session, with or without a host transport.
-    let host_sender = http_client.host_sender().is_some();
+    // any other session, with or without a host transport. A session with a
+    // host proxy resolver is isolated the same way, so its telemetry follows its
+    // own routing and the resolver is released when the session is dropped.
+    let host_sender = http_client.host_sender().is_some() || http_client.proxy_resolver().is_some();
     let breaker_key = telemetry_cache_key(&connection.host, http_client.revocation());
     let wrap = |exporter: Arc<dyn TelemetryExporter>| {
         if host_sender {

@@ -48,6 +48,7 @@
 pub mod error;
 pub mod http_callback;
 pub mod metadata;
+pub mod proxy_resolver;
 pub mod result;
 pub mod session;
 pub mod statement;

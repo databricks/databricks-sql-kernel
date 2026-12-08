@@ -1073,6 +1073,11 @@ pub struct HttpConfig {
     /// the kernel's own client, so the kernel's TLS and proxy settings do not
     /// apply to it.
     pub(crate) host_sender: Option<crate::client::host_http::HostSender>,
+
+    /// Host proxy resolver (the C ABI's `kernel_session_config_set_proxy_resolver`).
+    /// When set, the host decides the proxy for every connection the session
+    /// makes and the proxy environment variables are not read.
+    pub(crate) proxy_resolver: Option<crate::client::proxy_resolver::ProxyResolver>,
 }
 
 impl Default for HttpConfig {
@@ -1090,6 +1095,7 @@ impl Default for HttpConfig {
             retry_max_retries: 5,
             custom_headers: Vec::new(),
             host_sender: None,
+            proxy_resolver: None,
         }
     }
 }

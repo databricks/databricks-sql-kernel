@@ -19,6 +19,7 @@
 //! module makes the storage request that row describes.
 
 use crate::client::http::{DatabricksHttpClient, HttpClientConfig};
+use crate::client::proxy_resolver::{self, ProxyResolver};
 use crate::client::retry::{calculate_backoff, RequestType, RetryConfig, RetryStrategy};
 use crate::kernel_error::{Error, LocalFileError, Result};
 use arrow_array::cast::AsArray;
@@ -128,6 +129,8 @@ pub(crate) struct Storage {
     /// The session's requests go through a host HTTP sender, which cannot
     /// carry Volume transfers: they fail before anything is sent.
     host_sender: bool,
+    /// The session's host proxy resolver, which routes storage connections too.
+    proxy_resolver: Option<ProxyResolver>,
 }
 
 impl Storage {
@@ -147,12 +150,19 @@ impl Storage {
             cancellation: CancellationToken::new(),
             runtime,
             host_sender: false,
+            proxy_resolver: None,
         }
     }
 
     /// Mark the session as using a host HTTP sender, so transfers are rejected.
     pub(crate) fn with_host_sender(mut self, host_sender: bool) -> Self {
         self.host_sender = host_sender;
+        self
+    }
+
+    /// Route storage connections through the session's host proxy resolver.
+    pub(crate) fn with_proxy_resolver(mut self, proxy_resolver: Option<ProxyResolver>) -> Self {
+        self.proxy_resolver = proxy_resolver;
         self
     }
 
@@ -179,7 +189,11 @@ impl Storage {
     async fn client(&self) -> Result<&Client> {
         self.client
             .get_or_try_init(|| async {
-                DatabricksHttpClient::storage_client(&self.config, self.revocation)
+                DatabricksHttpClient::storage_client(
+                    &self.config,
+                    self.revocation,
+                    self.proxy_resolver.as_ref(),
+                )
             })
             .await
     }
@@ -355,7 +369,11 @@ impl VolumeState {
         }
         let response = self
             .idle_bounded(&mut progressed, async {
-                request.send().await.map_err(|e| storage_error(e, strategy))
+                // A connection the host proxy resolver refused fails without
+                // a retry.
+                request.send().await.map_err(|e| {
+                    proxy_resolver::refusal(&e).unwrap_or_else(|| storage_error(e, strategy))
+                })
             })
             .await
             .map_err(|e| (e, None))?;
@@ -1478,7 +1496,7 @@ mod tests {
             Err::<Bytes, _>(local_error(std::io::ErrorKind::Other.into(), "source"))
         }));
         let client =
-            DatabricksHttpClient::storage_client(&HttpClientConfig::default(), None).unwrap();
+            DatabricksHttpClient::storage_client(&HttpClientConfig::default(), None, None).unwrap();
         let error = client
             .put(server.uri())
             .body(body)

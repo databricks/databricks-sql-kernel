@@ -401,12 +401,23 @@ impl Session {
         // The CloudFetch retry settings disable retries, so Volume transfers
         // use the SQL ones.
         let storage_retry = retry_configs[&RequestCategory::Sea].clone();
+        // A host sender owns proxying, so a resolver is used only without one.
+        let proxy_resolver = config
+            .http
+            .proxy_resolver
+            .clone()
+            .filter(|_| config.http.host_sender.is_none());
         let http_client = Arc::new(
-            DatabricksHttpClient::with_revocation(http_client_config, retry_configs, revocation)
-                .map_err(|e| {
-                    Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
-                })?
-                .with_host_sender(config.http.host_sender.clone()),
+            DatabricksHttpClient::with_proxy_resolver(
+                http_client_config,
+                retry_configs,
+                revocation,
+                proxy_resolver,
+            )
+            .map_err(|e| {
+                Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
+            })?
+            .with_host_sender(config.http.host_sender.clone()),
         );
         let storage = Arc::new(
             crate::volume::Storage::new(
@@ -416,7 +427,8 @@ impl Session {
                 Some(config.http.request_timeout),
                 runtime_handle.clone(),
             )
-            .with_host_sender(http_client.host_sender().is_some()),
+            .with_host_sender(http_client.host_sender().is_some())
+            .with_proxy_resolver(http_client.proxy_resolver().cloned()),
         );
 
         // 2. Auth provider — async because OAuth flows hit the OIDC
@@ -3875,6 +3887,118 @@ mod is_open_tests {
             sql_log.get("sql_statement_id").is_none(),
             "static metadata has no server statement id"
         );
+    }
+
+    /// Codex R8 (AC-1): through the production session wiring, Volume PUT, GET
+    /// and REMOVE (`Storage::client`) and the telemetry exporter follow the
+    /// session's own resolver. Two sessions to one host are open together with
+    /// different answers, so a per-host telemetry client shared between them,
+    /// or a storage client built without the resolver, sends a request to the
+    /// wrong listener.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolver_routes_session_volume_and_telemetry() {
+        use crate::client::proxy_resolver::tests::{tls, Fixture, TestDns};
+        use crate::client::proxy_resolver::{ProxyDecision, ProxyResolver, ResolveProxy};
+        use crate::volume::VolumeOptions;
+
+        struct Route(Option<String>);
+        impl ResolveProxy for Route {
+            fn resolve(&self, _: &str) -> ProxyDecision {
+                match &self.0 {
+                    Some(proxy) => ProxyDecision::Proxy(proxy.clone()),
+                    None => ProxyDecision::Direct,
+                }
+            }
+        }
+        let tls = tls();
+        let (direct, proxy) = (
+            Fixture::start(tls.clone()).await,
+            Fixture::start(tls.clone()).await,
+        );
+        let port = direct.port;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("source"), b"volume bytes").unwrap();
+        let open = |route: Option<String>| {
+            let http = HttpConfig {
+                proxy_resolver: Some(ProxyResolver::with_test_dns(
+                    Route(route),
+                    Arc::new(TestDns::default()),
+                )),
+                ..Default::default()
+            };
+            Session::builder()
+                .connection(
+                    ConnectionConfig::from_http_path(
+                        format!("https://w.dbx.test:{port}"),
+                        "/sql/1.0/warehouses/wh",
+                    )
+                    .unwrap(),
+                )
+                .auth(AuthConfig::Pat {
+                    token: "dapi-not-a-real-token".into(),
+                    identity_federation_client_id: None,
+                })
+                .http(http)
+                .tls(TlsConfig {
+                    custom_ca_cert: Some(tls.ca_pem.clone().into_bytes()),
+                    ..Default::default()
+                })
+                // Only the close flushes, so each session sends one batch.
+                .telemetry(TelemetryConfig {
+                    enabled: Some(true),
+                    flush_interval: std::time::Duration::from_secs(3600),
+                    ..Default::default()
+                })
+                .open()
+        };
+        let proxied = open(Some(format!("http://127.0.0.1:{}", proxy.port)))
+            .await
+            .expect("the proxied session opens");
+        let unproxied = open(None).await.expect("the direct session opens");
+
+        for (session, name) in [(&proxied, "a"), (&unproxied, "b")] {
+            for (operation, local) in [
+                ("PUT", Some("source")),
+                ("GET", Some(name)),
+                ("REMOVE", None),
+            ] {
+                let url = format!("https://storage.test:{port}/{operation}-{name}");
+                let mut columns = vec![
+                    (
+                        "operation",
+                        Arc::new(StringArray::from(vec![operation])) as arrow_array::ArrayRef,
+                    ),
+                    ("presignedUrl", Arc::new(StringArray::from(vec![url])) as _),
+                    ("headers", Arc::new(StringArray::from(vec![""])) as _),
+                ];
+                if let Some(local) = local {
+                    let local = dir.path().join(local).to_str().unwrap().to_string();
+                    columns.push(("localFile", Arc::new(StringArray::from(vec![local])) as _));
+                }
+                let batch = RecordBatch::try_from_iter(columns).unwrap();
+                session
+                    .inner
+                    .new_volume_state(Some(VolumeOptions::new(vec![dir.path().to_owned()], false)))
+                    .complete(Ok(Some(batch)), true)
+                    .await
+                    .unwrap_or_else(|e| panic!("{operation} {name}: {e}"));
+            }
+        }
+        // Each close flushes that session's telemetry through its own client.
+        proxied.close().await.unwrap();
+        unproxied.close().await.unwrap();
+
+        for (seen, name, other) in [(&proxy, "a", &direct), (&direct, "b", &proxy)] {
+            for operation in ["PUT", "GET", "REMOVE"] {
+                let event = format!("https storage.test:{port}/{operation}-{name} ");
+                assert_eq!(seen.count(&event), 1, "{event}: {:?}", seen.events());
+                assert_eq!(other.count(&event), 0, "{event}: {:?}", other.events());
+            }
+        }
+        let telemetry = format!("https w.dbx.test:{port}/telemetry-ext ");
+        assert_eq!(proxy.count(&telemetry), 1, "{:?}", proxy.events());
+        assert_eq!(direct.count(&telemetry), 1, "{:?}", direct.events());
+        assert!(proxy.count(&format!("connect storage.test:{port} ")) >= 1);
     }
 
     async fn telemetry_test_session(
