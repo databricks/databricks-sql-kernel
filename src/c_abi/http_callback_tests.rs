@@ -623,7 +623,23 @@ async fn http_callback_copies_request_and_response() {
 async fn http_callback_error_kinds_and_invalid_input() {
     // (case, what the callback does, expected outcome)
     type Act = fn(*mut KernelHttpResponse) -> i32;
-    let cases: [(&str, Act, &str); 7] = [
+    let cases: [(&str, Act, &str); 8] = [
+        (
+            "NULL header value",
+            |r| unsafe {
+                assert_eq!(
+                    kernel_http_response_set_status(r, 200),
+                    KernelStatusCode::Success
+                );
+                let n = CString::new("x-a").unwrap();
+                assert_eq!(
+                    kernel_http_response_add_header(r, n.as_ptr(), std::ptr::null()),
+                    KernelStatusCode::InvalidArgument
+                );
+                0
+            },
+            "invalid response: a header had a NULL name or value",
+        ),
         (
             "no set_error",
             |_| 7,

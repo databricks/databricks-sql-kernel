@@ -280,6 +280,10 @@ pub unsafe extern "C" fn kernel_http_response_add_header(
 ) -> KernelStatusCode {
     on_response(response, |r| {
         let (Some(name), Some(value)) = (c_bytes(name), c_bytes(value)) else {
+            // Latched, so the request fails if the callback ignores this return code.
+            if r.response.invalid.is_none() {
+                r.response.invalid = Some("a header had a NULL name or value".to_string());
+            }
             return Err(Error::invalid_argument().message("name and value must not be null"));
         };
         let valid = http::HeaderName::from_bytes(name).is_ok()

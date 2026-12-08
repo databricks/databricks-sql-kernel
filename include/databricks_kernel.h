@@ -422,8 +422,9 @@ const char* kernel_http_request_header_value(const KernelHttpRequest* request, s
 const uint8_t* kernel_http_request_body(const KernelHttpRequest* request, size_t* len);
 uint64_t kernel_http_request_timeout_ms(const KernelHttpRequest* request);
 /* Response setters. Each copies its input. An invalid status or header returns
- * KernelStatusCode_InvalidArgument and also fails the request, as does NULL
- * `data` with a non-zero `len`. `data` may be NULL when `len` is 0. `kind` is a KernelHttpErrorKind; `message` (may be
+ * KernelStatusCode_InvalidArgument and also fails the request, as do a NULL
+ * header name or value and NULL `data` with a non-zero `len`. `data` may be
+ * NULL when `len` is 0. `kind` is a KernelHttpErrorKind; `message` (may be
  * NULL) must not contain credentials or presigned URLs. */
 KernelStatusCode kernel_http_response_set_status(KernelHttpResponse* response, int32_t status);
 KernelStatusCode kernel_http_response_add_header(KernelHttpResponse* response, const char* name,
