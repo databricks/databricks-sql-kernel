@@ -1263,13 +1263,9 @@ pub struct TlsConfig {
     /// an explicitly non-HTTPS scheme is rejected before any request
     /// is sent.
     ///
-    /// **Validation timing differs by backend.** Under `tls-native`,
-    /// `from_pkcs8_pem` validates the cert/key pair at `Session::open`,
-    /// so a malformed or mismatched pair surfaces synchronously as
-    /// `ErrorCode::InvalidArgument`. Under `tls-rustls`, the cert and
-    /// key are stored and only exercised during the TLS handshake, so
-    /// the same problem surfaces later as a connection error on the
-    /// first request rather than at `Session::open`.
+    /// Both backends validate the cert/key pair at `Session::open`, so a
+    /// malformed or mismatched pair is rejected with
+    /// `ErrorCode::InvalidArgument`.
     pub client_cert_pem: Option<Vec<u8>>,
 
     /// PEM-encoded private key for the mTLS client certificate.
@@ -1281,8 +1277,7 @@ pub struct TlsConfig {
     ///   KEY`) — `reqwest::Identity::from_pkcs8_pem` is PKCS#8-only.
     ///
     /// For portability across both backends, supply a PKCS#8 key. See
-    /// [`Self::client_cert_pem`] for pairing rules and the
-    /// backend-specific validation timing.
+    /// [`Self::client_cert_pem`] for pairing rules.
     ///
     /// An encrypted PKCS#8 key (`BEGIN ENCRYPTED PRIVATE KEY`) needs
     /// [`Self::client_key_password`].
