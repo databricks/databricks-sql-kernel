@@ -173,14 +173,21 @@ impl HostSender {
     ) -> std::result::Result<HostHttpResponse, SendError> {
         let sender = Arc::clone(&self.0);
         let limit = request.timeout.saturating_add(HOST_CALL_GRACE);
-        let mut task = tokio::task::spawn_blocking(move || sender.send(&request));
-        let joined = match tokio::time::timeout(limit, &mut task).await {
+        // Aborted when this future stops waiting, on the timeout below or when
+        // the caller drops it (a cancelled or timed-out statement). A call still
+        // queued behind a busy blocking pool then never starts, so the host
+        // cannot send a request the kernel already gave up on. A call that is
+        // already running, or has finished, is not affected.
+        struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let mut task = AbortOnDrop(tokio::task::spawn_blocking(move || sender.send(&request)));
+        let joined = match tokio::time::timeout(limit, &mut task.0).await {
             Ok(joined) => joined,
             Err(_) => {
-                // A call still queued behind a busy blocking pool never starts,
-                // so the host cannot send a request already reported as failed.
-                // A call that is already running is not affected.
-                task.abort();
                 return Err(SendError::Host(HostHttpError {
                     kind: HostErrorKind::Timeout,
                     message: "the callback did not return by the request deadline".to_string(),
