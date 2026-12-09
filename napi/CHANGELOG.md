@@ -14,7 +14,7 @@ they ship on independent cadences.
 
 ### Fixed
 
-## [v1.7.0] - 2026-12-08
+## [v1.7.0] - 2026-12-09
 
 No changes to the Node.js binding since `v1.6.0`. This release only bumps the
 version to match the Python binding. The npm `v1.6.0` packages were not

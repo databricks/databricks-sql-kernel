@@ -14,7 +14,7 @@ they ship on independent cadences.
 
 ### Fixed
 
-## [v1.7.0] - 2026-12-08
+## [v1.7.0] - 2026-12-09
 
 ### Fixed
 
@@ -24,7 +24,8 @@ they ship on independent cadences.
   This release lowers the PyArrow minimum on Python 3.10+ to `14.0.1`
   (`pyarrow>=14.0.1,<27`), so pip keeps a compatible installed PyArrow.
   The `<27` ceiling and the Python 3.9 range (`>=14,<19`) are unchanged.
-  With NumPy 2, `pip install "pyarrow>=26"` picks up the CVE-2026-92287 fix.
+  On Python 3.11+ with NumPy 2, `pip install "pyarrow>=26"` picks up the
+  CVE-2026-92287 fix.
 
 ## [v1.6.0] - 2026-12-07
 

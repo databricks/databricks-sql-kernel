@@ -14,7 +14,7 @@ cadences and may not move in lockstep with the crate.
 
 ### Fixed
 
-## [v1.7.0] - 2026-12-08
+## [v1.7.0] - 2026-12-09
 
 No changes to the Rust crate or the C ABI since `v1.6.0`. This release only
 bumps the version to match the Python binding, which re-released as `v1.7.0`
