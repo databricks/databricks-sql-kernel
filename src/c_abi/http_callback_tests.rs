@@ -25,7 +25,7 @@ use crate::c_abi::session::{
     kernel_session_config_set_warehouse, kernel_session_open, kernel_session_t,
     KernelSessionConfig,
 };
-use crate::client::host_http::tests::{canned_workspace, Recorder};
+use crate::client::host_http::tests::{bare_request, canned_workspace, Recorder};
 use crate::client::host_http::HostSender;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -576,14 +576,11 @@ async fn http_callback_copies_request_and_response() {
         0
     });
     let sender = HostSender::new(Arc::new(probe.callback()));
-    let request = reqwest::Client::new()
-        .put("https://copy.invalid/a/b?c=d")
-        .header("x-one", "1")
-        .header("x-two", "2")
-        .timeout(Duration::from_millis(2500))
-        .body("request body")
-        .build()
-        .unwrap();
+    let mut request = bare_request(reqwest::Method::PUT, "https://copy.invalid/a/b?c=d");
+    request.headers_mut().insert("x-one", "1".parse().unwrap());
+    request.headers_mut().insert("x-two", "2".parse().unwrap());
+    *request.timeout_mut() = Some(Duration::from_millis(2500));
+    *request.body_mut() = Some("request body".into());
     let response = sender
         .send_reqwest(request, "Agent/1", Duration::from_secs(60))
         .await
@@ -623,7 +620,19 @@ async fn http_callback_copies_request_and_response() {
 async fn http_callback_error_kinds_and_invalid_input() {
     // (case, what the callback does, expected outcome)
     type Act = fn(*mut KernelHttpResponse) -> i32;
-    let cases: [(&str, Act, &str); 9] = [
+    let cases: [(&str, Act, &str); 10] = [
+        (
+            "permanent kind",
+            |r| unsafe {
+                let m = CString::new("no such host").unwrap();
+                assert_eq!(
+                    kernel_http_response_set_error(r, 4, m.as_ptr()),
+                    KernelStatusCode::Success
+                );
+                1
+            },
+            "custom HTTP transport permanent error: no such host",
+        ),
         (
             // An invalid status is not forgiven by a valid one set afterwards.
             "bad status then good",
@@ -748,10 +757,7 @@ async fn http_callback_error_kinds_and_invalid_input() {
     for (name, act, expected) in cases {
         let probe = Probe::new(move |_, response| act(response));
         let sender = HostSender::new(Arc::new(probe.callback()));
-        let request = reqwest::Client::new()
-            .get("https://kinds.invalid/")
-            .build()
-            .unwrap();
+        let request = bare_request(reqwest::Method::GET, "https://kinds.invalid/");
         let error = sender
             .send_reqwest(request, "Agent/1", Duration::from_secs(5))
             .await
@@ -803,10 +809,7 @@ fn http_callback_concurrent_calls() {
         let calls = (0..2).map(|_| {
             let sender = sender.clone();
             tokio::spawn(async move {
-                let request = reqwest::Client::new()
-                    .get("https://concurrent.invalid/")
-                    .build()
-                    .unwrap();
+                let request = bare_request(reqwest::Method::GET, "https://concurrent.invalid/");
                 sender
                     .send_reqwest(request, "Agent/1", Duration::from_secs(30))
                     .await

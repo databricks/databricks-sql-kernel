@@ -75,6 +75,12 @@ impl HostHttpSender for Recorder {
     }
 }
 
+/// A request built without a `reqwest::Client`, which on `tls-rustls` needs a
+/// process-wide crypto provider that only some other tests install.
+pub(crate) fn bare_request(method: reqwest::Method, url: &str) -> reqwest::Request {
+    reqwest::Request::new(method, url.parse().expect("test URL"))
+}
+
 pub(crate) fn path_of(url: &str) -> String {
     reqwest::Url::parse(url)
         .map(|u| u.path().to_string())
@@ -633,6 +639,8 @@ async fn host_sender_retry_matrix() {
         (Other, RequestType::ExecuteStatement, 1),
         (Tls, RequestType::GetStatementStatus, 1),
         (Tls, RequestType::ExecuteStatement, 1),
+        (Permanent, RequestType::GetStatementStatus, 1),
+        (Permanent, RequestType::ExecuteStatement, 1),
     ];
     for (kind, request_type, attempts) in cases {
         let recorder = Recorder::new(move |_| {
@@ -654,7 +662,11 @@ async fn host_sender_retry_matrix() {
             "{kind:?} {request_type:?}"
         );
         assert_eq!(error.code, crate::ErrorCode::NetworkError, "{kind:?}");
-        assert_eq!(error.retryable, kind != Tls, "{kind:?} {request_type:?}");
+        assert_eq!(
+            error.retryable,
+            !matches!(kind, Tls | Permanent),
+            "{kind:?} {request_type:?}"
+        );
         assert!(
             error.message.contains("custom HTTP transport")
                 && error.message.contains("probe failure")
@@ -817,11 +829,8 @@ async fn host_call_past_its_deadline_times_out() {
         );
         respond(200, &[], "too late")
     });
-    let request = reqwest::Client::new()
-        .get("https://hung.invalid/")
-        .timeout(Duration::from_millis(20))
-        .build()
-        .unwrap();
+    let mut request = bare_request(reqwest::Method::GET, "https://hung.invalid/");
+    *request.timeout_mut() = Some(Duration::from_millis(20));
     let started = std::time::Instant::now();
     let error = recorder
         .sender()
@@ -851,11 +860,8 @@ async fn streamed_request_body_is_not_sent_empty() {
     let body = reqwest::Body::wrap_stream(futures::stream::once(async {
         Ok::<_, std::io::Error>("streamed payload")
     }));
-    let request = reqwest::Client::new()
-        .put("https://stream.invalid/")
-        .body(body)
-        .build()
-        .unwrap();
+    let mut request = bare_request(reqwest::Method::PUT, "https://stream.invalid/");
+    *request.body_mut() = Some(body);
     let error = recorder
         .sender()
         .send_reqwest(request, "Agent/1", Duration::from_secs(5))

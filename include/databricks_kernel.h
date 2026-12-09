@@ -383,8 +383,10 @@ KernelStatusCode kernel_auth_headers_set_error(KernelAuthHeaders* headers, const
  * attempt; call kernel_http_response_set_error first with a kind:
  * KernelHttpErrorKind_Connect is retried for every request,
  * KernelHttpErrorKind_Timeout and KernelHttpErrorKind_Other only for idempotent
- * ones, and KernelHttpErrorKind_Tls never. A non-zero return without
- * set_error is KernelHttpErrorKind_Other.
+ * ones, and KernelHttpErrorKind_Tls and KernelHttpErrorKind_Permanent never.
+ * Use Permanent for a failure another attempt cannot fix, such as a host name
+ * that does not exist. A non-zero return without set_error is
+ * KernelHttpErrorKind_Other.
  *
  * Request and response pointers are valid only while the callback runs; the
  * kernel copies everything the callback sets before it returns. The callback
@@ -404,6 +406,7 @@ typedef enum KernelHttpErrorKind {
   KernelHttpErrorKind_Connect = 1,
   KernelHttpErrorKind_Timeout = 2,
   KernelHttpErrorKind_Tls = 3,
+  KernelHttpErrorKind_Permanent = 4,
 } KernelHttpErrorKind;
 typedef int32_t (*KernelHttpCallback)(void* user_data, const KernelHttpRequest* request,
                                       KernelHttpResponse* response);
