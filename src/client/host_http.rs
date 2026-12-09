@@ -24,7 +24,7 @@
 use crate::kernel_error::{Error, Result};
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Why a host request failed. Decides the retry, like the matching reqwest error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +158,62 @@ pub(crate) fn unsupported_with_host_sender(message: &str) -> Error {
     Error::invalid_argument().message(message)
 }
 
+/// `request` as the host gets it when its call starts at `now`: with the time
+/// left until `deadline` as its timeout, or a timeout error (and no call) when
+/// the deadline has already passed.
+fn starting_at(
+    mut request: HostHttpRequest,
+    deadline: Instant,
+    now: Instant,
+) -> std::result::Result<HostHttpRequest, HostHttpError> {
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return Err(HostHttpError {
+            kind: HostErrorKind::Timeout,
+            message: "the request deadline passed before the callback could start".to_string(),
+        });
+    }
+    request.timeout = remaining;
+    Ok(request)
+}
+
+/// Test helper: the host was given `limit` less the time its call waited to
+/// start, which is a moment on an idle test runtime.
+#[cfg(test)]
+pub(crate) fn assert_host_deadline(given: Duration, limit: Duration) {
+    assert!(
+        given <= limit && given > limit / 2,
+        "the host got {given:?} of a {limit:?} deadline"
+    );
+}
+
+/// `text` with the user info, query and fragment removed from every absolute
+/// URL in it. A host's error text often repeats the request URL, and a
+/// presigned URL's query is a credential.
+pub(crate) fn redact_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(tail.len());
+        let url = &tail[..end];
+        let kept = &url[..url.find(['?', '#']).unwrap_or(url.len())];
+        let (authority, path) = kept.split_at(kept.find('/').unwrap_or(kept.len()));
+        out.push_str(
+            authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host),
+        );
+        out.push_str(path);
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 impl HostSender {
     pub(crate) fn new(sender: Arc<dyn HostHttpSender>) -> Self {
         Self(sender)
@@ -177,6 +233,10 @@ impl HostSender {
     ) -> std::result::Result<HostHttpResponse, SendError> {
         let sender = Arc::clone(&self.0);
         let limit = request.timeout.saturating_add(HOST_CALL_GRACE);
+        // The deadline runs from here, not from when a blocking thread picks the
+        // call up: time spent queued behind a busy pool comes out of what the
+        // host is given.
+        let deadline = Instant::now() + request.timeout;
         // Aborted when this future stops waiting, on the timeout below or when
         // the caller drops it (a cancelled or timed-out statement). A call still
         // queued behind a busy blocking pool then never starts, so the host
@@ -188,7 +248,9 @@ impl HostSender {
                 self.0.abort();
             }
         }
-        let mut task = AbortOnDrop(tokio::task::spawn_blocking(move || sender.send(&request)));
+        let mut task = AbortOnDrop(tokio::task::spawn_blocking(move || {
+            sender.send(&starting_at(request, deadline, Instant::now())?)
+        }));
         let joined = match tokio::time::timeout(limit, &mut task.0).await {
             Ok(joined) => joined,
             Err(_) => {

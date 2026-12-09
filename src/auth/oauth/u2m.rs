@@ -800,7 +800,7 @@ mod tests {
         assert!(body.contains("grant_type=refresh_token"), "{body}");
         assert!(body.contains("old-refresh-token"), "{body}");
         assert!(header(token, "user-agent").is_some());
-        assert_eq!(token.timeout, Duration::from_secs(60));
+        crate::client::host_http::assert_host_deadline(token.timeout, Duration::from_secs(60));
         assert!(requests
             .iter()
             .any(|r| path_of(&r.url) == "/oidc/.well-known/oauth-authorization-server"));

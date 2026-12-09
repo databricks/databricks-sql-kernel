@@ -398,11 +398,8 @@ async fn host_request_carries_headers_body_and_deadline() {
     assert_eq!(sent.method, "POST");
     assert_eq!(sent.url, url, "full URL, query included");
     assert_eq!(sent.body, br#"{"statement":"SELECT 1"}"#);
-    assert_eq!(
-        sent.timeout,
-        Duration::from_secs(7),
-        "client deadline when none per request"
-    );
+    // The client deadline when the request has none of its own.
+    assert_host_deadline(sent.timeout, Duration::from_secs(7));
     // Header for header what reqwest sent, except what the transport adds itself.
     let wire = &server.received_requests().await.unwrap()[0];
     let mut expected: Vec<(String, Vec<u8>)> = wire
@@ -429,7 +426,7 @@ async fn host_request_carries_headers_body_and_deadline() {
     host.execute(request, RequestType::CloudFetchDownload)
         .await
         .unwrap();
-    assert_eq!(recorder.requests()[1].timeout, Duration::from_millis(1500));
+    assert_host_deadline(recorder.requests()[1].timeout, Duration::from_millis(1500));
 
     // With SEA compression on, the kernel adds no Accept-Encoding of its own:
     // the transport negotiates compression and returns a decoded body.
@@ -850,6 +847,44 @@ async fn host_call_past_its_deadline_times_out() {
     );
     assert!(waited < Duration::from_secs(10), "waited {waited:?}");
     assert_eq!(recorder.requests().len(), 1);
+}
+
+/// The host is given the time left until the deadline when its call starts,
+/// and is not called at all once the deadline has passed.
+#[test]
+fn host_call_gets_the_time_left_at_its_start() {
+    let request = HostHttpRequest {
+        method: "GET".to_string(),
+        url: "https://queued.invalid/".to_string(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout: Duration::from_secs(10),
+    };
+    let queued = std::time::Instant::now();
+    let deadline = queued + request.timeout;
+    let started = starting_at(request.clone(), deadline, queued + Duration::from_secs(4)).unwrap();
+    assert_eq!(started.timeout, Duration::from_secs(6));
+    let error = starting_at(request, deadline, deadline).unwrap_err();
+    assert_eq!(error.kind, HostErrorKind::Timeout);
+    assert!(error.message.contains("before the callback could start"));
+}
+
+#[test]
+fn urls_in_host_error_text_lose_user_info_and_query() {
+    for (text, want) in [
+        ("plain text", "plain text"),
+        (
+            "Get \"https://u:p@s3.invalid:8443/b/k?X-Amz-Signature=abc&x=1\": EOF",
+            "Get \"https://s3.invalid:8443/b/k\": EOF",
+        ),
+        (
+            "a http://h.invalid?sig=1 b https://h2.invalid/p#frag c",
+            "a http://h.invalid b https://h2.invalid/p c",
+        ),
+        ("ends with ://", "ends with ://"),
+    ] {
+        assert_eq!(redact_urls(text), want);
+    }
 }
 
 /// A streamed request body cannot be handed to the host in one piece. The
