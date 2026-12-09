@@ -11,7 +11,15 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- Retry tuning: `HttpConfig::retry_non_idempotent_codes` adds HTTP codes on which
+  statement execution is retried, `retry_require_retry_after` retries only responses
+  with `Retry-After`, and `max_redirects` caps the redirects followed per request.
+
 ### Changed
+
+- A server `Retry-After` is now honored past `HttpConfig::retry_max_wait`, up to
+  `overall_timeout`, and an HTTP 501 on a SQL API request is no longer retried. `RetryConfig` and
+  `HttpClientConfig` have new public fields; code that builds them with struct literals must set them.
 
 ### Updated
 

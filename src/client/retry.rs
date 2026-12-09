@@ -16,7 +16,7 @@
 //!
 //! Implements the standardized DBSQL connector retry specification with:
 //! - Idempotency-aware retry strategies (idempotent vs non-idempotent)
-//! - `Retry-After` header support with min/max clamping
+//! - `Retry-After` header support, floored at the minimum wait
 //! - Exponential backoff with random jitter (50ms–750ms)
 //! - Cumulative overall timeout
 //! - Per-category configuration with global defaults
@@ -106,8 +106,8 @@ pub struct RetryConfig {
     /// and Retry-After minimum.
     pub min_wait: Duration,
 
-    /// Maximum wait time per retry. Clamps both exponential backoff ceiling
-    /// and Retry-After maximum.
+    /// Maximum wait time per retry for exponential backoff. A server
+    /// `Retry-After` is not capped by it; `overall_timeout` bounds that wait.
     pub max_wait: Duration,
 
     /// Cumulative wall-clock timeout for all retry attempts.
@@ -122,6 +122,14 @@ pub struct RetryConfig {
     /// When set, this becomes the **exhaustive** set — only these codes are
     /// retried, regardless of the strategy's default logic.
     pub override_retryable_codes: Option<HashSet<u16>>,
+
+    /// Extra HTTP codes that non-idempotent requests (ExecuteStatement) also
+    /// retry. 400, 401, 403, 404 and 501 are ignored here.
+    pub non_idempotent_retry_codes: HashSet<u16>,
+
+    /// Retry an HTTP error response only when it carries `Retry-After`.
+    /// Network errors keep their own rules.
+    pub require_retry_after: bool,
 }
 
 impl Default for RetryConfig {
@@ -132,6 +140,8 @@ impl Default for RetryConfig {
             overall_timeout: Duration::from_secs(900),
             max_retries: 5,
             override_retryable_codes: None,
+            non_idempotent_retry_codes: HashSet::new(),
+            require_retry_after: false,
         }
     }
 }
@@ -169,6 +179,8 @@ pub struct RetryConfigOverrides {
     pub overall_timeout: Option<Duration>,
     pub max_retries: Option<u32>,
     pub override_retryable_codes: Option<HashSet<u16>>,
+    pub non_idempotent_retry_codes: Option<HashSet<u16>>,
+    pub require_retry_after: Option<bool>,
 }
 
 impl RetryConfigOverrides {
@@ -183,6 +195,11 @@ impl RetryConfigOverrides {
                 .override_retryable_codes
                 .clone()
                 .or_else(|| base.override_retryable_codes.clone()),
+            non_idempotent_retry_codes: self
+                .non_idempotent_retry_codes
+                .clone()
+                .unwrap_or_else(|| base.non_idempotent_retry_codes.clone()),
+            require_retry_after: self.require_retry_after.unwrap_or(base.require_retry_after),
         }
     }
 }
@@ -194,8 +211,19 @@ const IDEMPOTENT_NON_RETRYABLE: &[u16] = &[
     400, 401, 403, 404, 405, 409, 410, 411, 412, 413, 414, 415, 416,
 ];
 
+/// Codes SQL API (`Sea`) requests also never retry. 501 means the server will
+/// never implement the request, as every driver's Thrift path treats it. Auth,
+/// CloudFetch and Telemetry requests still retry it.
+const SQL_API_NON_RETRYABLE: &[u16] = &[501];
+
+/// Codes a caller cannot opt ExecuteStatement into retrying through
+/// `non_idempotent_retry_codes`. The same five the Python connector's Thrift
+/// path never retries, so a listed 409 or 412 is retried on both paths.
+const NON_IDEMPOTENT_OPT_IN_EXCLUDED: &[u16] = &[400, 401, 403, 404, 501];
+
 /// Whether `status` is a rejection that idempotent requests never retry,
-/// ignoring any per-session `override_retryable_codes`.
+/// ignoring any per-session `override_retryable_codes`. The token-endpoint
+/// error classifier shares it, so SQL-API-only codes stay out of it.
 pub(crate) fn is_non_retryable_status(status: u16) -> bool {
     IDEMPOTENT_NON_RETRYABLE.contains(&status)
 }
@@ -205,6 +233,10 @@ pub(crate) fn is_non_retryable_status(status: u16) -> bool {
 pub struct RetryStrategy {
     idempotency: RequestIdempotency,
     override_codes: Option<HashSet<u16>>,
+    non_idempotent_codes: HashSet<u16>,
+    require_retry_after: bool,
+    /// SQL API (`Sea`) request, which also never retries `SQL_API_NON_RETRYABLE`.
+    sql_api: bool,
 }
 
 impl RetryStrategy {
@@ -213,12 +245,21 @@ impl RetryStrategy {
         Self {
             idempotency: request_type.idempotency(),
             override_codes: config.override_retryable_codes.clone(),
+            non_idempotent_codes: config.non_idempotent_retry_codes.clone(),
+            require_retry_after: config.require_retry_after,
+            sql_api: request_type.category() == RequestCategory::Sea,
         }
+    }
+
+    /// Whether this request never retries `code` unless
+    /// `override_retryable_codes` lists it.
+    fn never_retries(&self, code: u16) -> bool {
+        is_non_retryable_status(code) || (self.sql_api && SQL_API_NON_RETRYABLE.contains(&code))
     }
 
     /// Whether the given HTTP status code is retryable.
     ///
-    /// For non-idempotent requests, 429/503 are only retryable when the server
+    /// For non-idempotent requests, 503 is only retryable when the server
     /// sends a `Retry-After` header — this is the explicit signal that it is
     /// safe to retry (per Mehmet's review feedback on the spec).
     pub fn is_retryable_status(&self, status: StatusCode, has_retry_after: bool) -> bool {
@@ -230,18 +271,28 @@ impl RetryStrategy {
             return false;
         }
 
+        if self.require_retry_after && !has_retry_after {
+            return false;
+        }
+
         if let Some(ref codes) = self.override_codes {
             return codes.contains(&code);
         }
 
         match self.idempotency {
             // Idempotent: retry everything except known non-retryable codes
-            RequestIdempotency::Idempotent => !is_non_retryable_status(code),
+            RequestIdempotency::Idempotent => !self.never_retries(code),
             // Non-idempotent:
             // - 429: always retryable (rate-limited = request was not executed)
             // - 503: only retryable with Retry-After header (ambiguous whether
             //   processing started; require explicit server signal)
-            RequestIdempotency::NonIdempotent => code == 429 || (code == 503 && has_retry_after),
+            // - codes the caller opted into, except the few no opt-in covers
+            RequestIdempotency::NonIdempotent => {
+                code == 429
+                    || (code == 503 && has_retry_after)
+                    || (self.non_idempotent_codes.contains(&code)
+                        && !NON_IDEMPOTENT_OPT_IN_EXCLUDED.contains(&code))
+            }
         }
     }
 
@@ -444,10 +495,11 @@ pub(crate) fn is_socks_authentication_failure(error: &(dyn std::error::Error + '
 
 /// Calculate the backoff duration for a retry attempt.
 ///
-/// Honors `Retry-After` header if present, otherwise uses exponential backoff.
-/// Both are clamped to `[min_wait, max_wait]` and proportional jitter (5–25% of
-/// base wait, minimum 50ms) is added. Proportional jitter scales with the backoff
-/// so it remains meaningful at higher retry intervals.
+/// Honors `Retry-After` header if present, floored at `min_wait` but not capped
+/// at `max_wait`: the caller's `overall_timeout` check bounds it. Otherwise uses
+/// exponential backoff clamped to `[min_wait, max_wait]`. Proportional jitter
+/// (5–25% of base wait, minimum 50ms) is added. Proportional jitter scales with
+/// the backoff so it remains meaningful at higher retry intervals.
 pub fn calculate_backoff(
     config: &RetryConfig,
     attempt: u32,
@@ -463,8 +515,11 @@ pub fn calculate_backoff(
     let max_wait = config.max_wait.max(config.min_wait);
 
     let base_wait = if let Some(wait) = retry_after_header.and_then(parse_retry_after) {
-        // Clamp Retry-After to [min_wait, max_wait]
-        wait.clamp(config.min_wait, max_wait)
+        // Honor Retry-After, floored at min_wait. A wait past overall_timeout
+        // always fails the caller's budget check, so capping it there changes
+        // no outcome and keeps a huge server value out of the jitter math.
+        wait.max(config.min_wait)
+            .min(config.overall_timeout.max(config.min_wait))
     } else {
         // Exponential backoff: min_wait * 2^attempt (per spec)
         let exp = config.min_wait.saturating_mul(2u32.saturating_pow(attempt));
@@ -473,11 +528,36 @@ pub fn calculate_backoff(
 
     // Proportional jitter: random 5-25% of base_wait, minimum 50ms.
     // Scales with backoff so retries remain spread at higher intervals.
-    let base_ms = base_wait.as_millis() as u64;
-    let jitter_lo = (base_ms * 5 / 100).max(50);
-    let jitter_hi = (base_ms * 25 / 100).max(jitter_lo + 1);
+    let base_ms = u64::try_from(base_wait.as_millis()).unwrap_or(u64::MAX);
+    let jitter_lo = (base_ms.saturating_mul(5) / 100).max(50);
+    let jitter_hi = (base_ms.saturating_mul(25) / 100).max(jitter_lo + 1);
     let jitter_ms = rand::rng().random_range(jitter_lo..=jitter_hi);
-    base_wait + Duration::from_millis(jitter_ms)
+    base_wait.saturating_add(Duration::from_millis(jitter_ms))
+}
+
+/// The wait before the next attempt after an HTTP error response, `elapsed`
+/// into the retry budget.
+///
+/// [`calculate_backoff`] plus one rule: jitter never pushes a server
+/// `Retry-After` that fits the remaining budget over it. Without this, a
+/// `Retry-After` just under the budget (29 s with a 30 s budget) would always
+/// be refused by the caller's budget check.
+pub(crate) fn retry_wait_within_budget(
+    config: &RetryConfig,
+    attempt: u32,
+    retry_after_header: Option<&str>,
+    elapsed: Duration,
+) -> Duration {
+    let wait = calculate_backoff(config, attempt, retry_after_header);
+    let Some(server_wait) = retry_after_header.and_then(parse_retry_after) else {
+        return wait;
+    };
+    let remaining = config.overall_timeout.saturating_sub(elapsed);
+    if server_wait.max(config.min_wait) <= remaining {
+        wait.min(remaining)
+    } else {
+        wait
+    }
 }
 
 /// Parse the `Retry-After` header value.
@@ -935,6 +1015,9 @@ mod tests {
         let strategy = RetryStrategy {
             idempotency: RequestIdempotency::Idempotent,
             override_codes: None,
+            non_idempotent_codes: HashSet::new(),
+            require_retry_after: false,
+            sql_api: true,
         };
         // Idempotent: Retry-After presence doesn't matter
         assert!(strategy.is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR, false));
@@ -948,6 +1031,9 @@ mod tests {
         let strategy = RetryStrategy {
             idempotency: RequestIdempotency::Idempotent,
             override_codes: None,
+            non_idempotent_codes: HashSet::new(),
+            require_retry_after: false,
+            sql_api: true,
         };
         assert!(strategy.is_retryable_status(StatusCode::TOO_MANY_REQUESTS, false));
     }
@@ -957,6 +1043,9 @@ mod tests {
         let strategy = RetryStrategy {
             idempotency: RequestIdempotency::Idempotent,
             override_codes: None,
+            non_idempotent_codes: HashSet::new(),
+            require_retry_after: false,
+            sql_api: true,
         };
         assert!(!strategy.is_retryable_status(StatusCode::BAD_REQUEST, false));
         assert!(!strategy.is_retryable_status(StatusCode::UNAUTHORIZED, false));
@@ -972,6 +1061,9 @@ mod tests {
         let strategy = RetryStrategy {
             idempotency: RequestIdempotency::Idempotent,
             override_codes: None,
+            non_idempotent_codes: HashSet::new(),
+            require_retry_after: false,
+            sql_api: true,
         };
         // 2xx and 3xx codes are never retryable
         assert!(!strategy.is_retryable_status(StatusCode::OK, false));
@@ -986,6 +1078,9 @@ mod tests {
         let strategy = RetryStrategy {
             idempotency: RequestIdempotency::Idempotent,
             override_codes: Some(override_codes),
+            non_idempotent_codes: HashSet::new(),
+            require_retry_after: false,
+            sql_api: true,
         };
         // Only 503 is retryable now
         assert!(strategy.is_retryable_status(StatusCode::SERVICE_UNAVAILABLE, false));
@@ -1001,6 +1096,9 @@ mod tests {
         let strategy = RetryStrategy {
             idempotency: RequestIdempotency::NonIdempotent,
             override_codes: None,
+            non_idempotent_codes: HashSet::new(),
+            require_retry_after: false,
+            sql_api: true,
         };
         // 429 is always retryable — rate-limited means the request was not executed
         assert!(strategy.is_retryable_status(StatusCode::TOO_MANY_REQUESTS, true));
@@ -1012,6 +1110,9 @@ mod tests {
         let strategy = RetryStrategy {
             idempotency: RequestIdempotency::NonIdempotent,
             override_codes: None,
+            non_idempotent_codes: HashSet::new(),
+            require_retry_after: false,
+            sql_api: true,
         };
         // 503 with Retry-After: retryable (server explicitly signals retry)
         assert!(strategy.is_retryable_status(StatusCode::SERVICE_UNAVAILABLE, true));
@@ -1024,6 +1125,9 @@ mod tests {
         let strategy = RetryStrategy {
             idempotency: RequestIdempotency::NonIdempotent,
             override_codes: None,
+            non_idempotent_codes: HashSet::new(),
+            require_retry_after: false,
+            sql_api: true,
         };
         // Even with Retry-After, 500/502/504 are not in the retryable set
         assert!(!strategy.is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR, true));
@@ -1036,6 +1140,9 @@ mod tests {
         let strategy = RetryStrategy {
             idempotency: RequestIdempotency::NonIdempotent,
             override_codes: None,
+            non_idempotent_codes: HashSet::new(),
+            require_retry_after: false,
+            sql_api: true,
         };
         assert!(!strategy.is_retryable_status(StatusCode::BAD_REQUEST, true));
         assert!(!strategy.is_retryable_status(StatusCode::UNAUTHORIZED, true));
@@ -1096,13 +1203,13 @@ mod tests {
     fn test_retry_after_header_seconds() {
         let config = RetryConfig::default();
         let backoff = calculate_backoff(&config, 1, Some("5"));
-        // 5s clamped to [1s, 60s] = 5s + 5-25% jitter = 5250-6250ms
+        // 5s floored at 1s = 5s + 5-25% jitter = 5250-6250ms
         assert!(backoff >= Duration::from_millis(5250));
         assert!(backoff <= Duration::from_millis(6250));
     }
 
     #[test]
-    fn test_retry_after_clamped_to_min_max() {
+    fn test_retry_after_floored_at_min_not_capped_at_max() {
         let config = RetryConfig {
             min_wait: Duration::from_secs(3),
             max_wait: Duration::from_secs(10),
@@ -1112,9 +1219,194 @@ mod tests {
         let backoff = calculate_backoff(&config, 1, Some("1"));
         assert!(backoff >= Duration::from_millis(3150));
 
-        // Retry-After: 120 should be clamped down to max_wait (10s) + 25% = 12500ms
-        let backoff = calculate_backoff(&config, 1, Some("120"));
-        assert!(backoff <= Duration::from_millis(12_500));
+        // Retry-After: 30 is honored past max_wait (10s): 30s + 5-25% jitter.
+        let backoff = calculate_backoff(&config, 1, Some("30"));
+        assert!(backoff >= Duration::from_millis(31_500), "{backoff:?}");
+        assert!(backoff <= Duration::from_millis(37_500), "{backoff:?}");
+
+        // Exponential backoff stays capped at max_wait.
+        let backoff = calculate_backoff(&config, 10, None);
+        assert!(backoff <= Duration::from_millis(12_500), "{backoff:?}");
+    }
+
+    #[test]
+    fn test_retry_after_past_the_budget_exceeds_it_without_overflow() {
+        let config = RetryConfig {
+            overall_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        // A wait past the budget is held at the budget plus jitter, which is
+        // still over it, so the caller's budget check refuses the retry.
+        for header in ["86400", "18446744073709551615"] {
+            let backoff = calculate_backoff(&config, 1, Some(header));
+            assert!(backoff > config.overall_timeout, "{header}: {backoff:?}");
+            assert!(
+                backoff <= Duration::from_millis(6_250),
+                "{header}: {backoff:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_jitter_does_not_refuse_a_retry_after_that_fits_the_budget() {
+        let config = RetryConfig {
+            overall_timeout: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let elapsed = Duration::from_millis(500);
+        let remaining = config.overall_timeout - elapsed;
+        // 29 s fits the 29.5 s left: the wait is at least the server's and
+        // within the budget on every draw, so the caller retries.
+        for _ in 0..50 {
+            let wait = retry_wait_within_budget(&config, 1, Some("29"), elapsed);
+            assert!(wait >= Duration::from_secs(29), "{wait:?}");
+            assert!(wait <= remaining, "{wait:?}");
+        }
+        // A wait that does not fit is still over the budget and is refused.
+        let wait = retry_wait_within_budget(&config, 1, Some("30"), elapsed);
+        assert!(wait > remaining, "{wait:?}");
+        // Without Retry-After the backoff is unchanged.
+        let wait = retry_wait_within_budget(&config, 1, None, elapsed);
+        assert!(wait >= Duration::from_millis(2_100), "{wait:?}");
+        assert!(wait <= Duration::from_millis(2_500), "{wait:?}");
+    }
+
+    #[test]
+    fn test_idempotent_strategy_does_not_retry_501() {
+        let config = RetryConfig::default();
+        for request_type in [
+            RequestType::GetStatementStatus,
+            RequestType::CreateSession,
+            RequestType::ExecuteMetadataQuery,
+        ] {
+            let strategy = RetryStrategy::for_request(request_type, &config);
+            assert!(!strategy.is_retryable_status(StatusCode::NOT_IMPLEMENTED, false));
+            assert!(!strategy.is_retryable_status(StatusCode::NOT_IMPLEMENTED, true));
+            assert!(strategy.is_retryable_status(StatusCode::BAD_GATEWAY, false));
+        }
+    }
+
+    #[test]
+    fn test_501_is_retried_outside_the_sql_api() {
+        // Auth, CloudFetch (and Volume storage) and Telemetry retry 501 as on main.
+        let config = RetryConfig::default();
+        for request_type in [
+            RequestType::AuthTokenRequest,
+            RequestType::AuthDiscovery,
+            RequestType::CloudFetchDownload,
+            RequestType::TelemetryExport,
+        ] {
+            let strategy = RetryStrategy::for_request(request_type, &config);
+            assert!(
+                strategy.is_retryable_status(StatusCode::NOT_IMPLEMENTED, false),
+                "{request_type:?}"
+            );
+        }
+        // The token-endpoint error classifier keeps treating 501 as a server error.
+        assert!(!is_non_retryable_status(501));
+    }
+
+    #[test]
+    fn test_non_idempotent_retry_codes_extend_execute_statement_only() {
+        let config = RetryConfig {
+            non_idempotent_retry_codes: [502, 400, 401, 403, 404, 501, 405, 409, 412]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let execute = RetryStrategy::for_request(RequestType::ExecuteStatement, &config);
+        assert!(execute.is_retryable_status(StatusCode::BAD_GATEWAY, false));
+        // The five codes no opt-in covers stay non-retryable.
+        assert!(!execute.is_retryable_status(StatusCode::BAD_REQUEST, false));
+        assert!(!execute.is_retryable_status(StatusCode::UNAUTHORIZED, false));
+        assert!(!execute.is_retryable_status(StatusCode::FORBIDDEN, false));
+        assert!(!execute.is_retryable_status(StatusCode::NOT_FOUND, false));
+        assert!(!execute.is_retryable_status(StatusCode::NOT_IMPLEMENTED, false));
+        // Other listed 4xx codes are retried, as on the connector's Thrift path.
+        assert!(execute.is_retryable_status(StatusCode::METHOD_NOT_ALLOWED, false));
+        assert!(execute.is_retryable_status(StatusCode::CONFLICT, false));
+        assert!(execute.is_retryable_status(StatusCode::PRECONDITION_FAILED, false));
+        // Unlisted codes keep the default rule.
+        assert!(!execute.is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR, false));
+        assert!(execute.is_retryable_status(StatusCode::TOO_MANY_REQUESTS, false));
+
+        let status = RetryStrategy::for_request(RequestType::GetStatementStatus, &config);
+        assert!(!status.is_retryable_status(StatusCode::BAD_REQUEST, false));
+        assert!(!status.is_retryable_status(StatusCode::NOT_FOUND, false));
+
+        let unset =
+            RetryStrategy::for_request(RequestType::ExecuteStatement, &RetryConfig::default());
+        assert!(!unset.is_retryable_status(StatusCode::BAD_GATEWAY, false));
+    }
+
+    #[test]
+    fn test_require_retry_after_gates_every_request_type() {
+        let config = RetryConfig {
+            require_retry_after: true,
+            ..Default::default()
+        };
+        for request_type in [
+            RequestType::GetStatementStatus,
+            RequestType::ExecuteStatement,
+        ] {
+            let strategy = RetryStrategy::for_request(request_type, &config);
+            for status in [
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ] {
+                assert!(
+                    !strategy.is_retryable_status(status, false),
+                    "{request_type:?} {status}"
+                );
+                assert!(
+                    strategy.is_retryable_status(status, true),
+                    "{request_type:?} {status}"
+                );
+            }
+        }
+        let status = RetryStrategy::for_request(RequestType::GetStatementStatus, &config);
+        assert!(!status.is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR, false));
+
+        // Off (the default): the existing rules hold.
+        let default =
+            RetryStrategy::for_request(RequestType::ExecuteStatement, &RetryConfig::default());
+        assert!(default.is_retryable_status(StatusCode::TOO_MANY_REQUESTS, false));
+        assert!(!default.is_retryable_status(StatusCode::SERVICE_UNAVAILABLE, false));
+    }
+
+    #[test]
+    fn test_category_overrides_inherit_or_pin_new_retry_rules() {
+        let global = RetryConfig {
+            non_idempotent_retry_codes: [502].into_iter().collect(),
+            require_retry_after: true,
+            ..Default::default()
+        };
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            RequestCategory::Auth,
+            RetryConfigOverrides {
+                max_retries: Some(3),
+                ..Default::default()
+            },
+        );
+        overrides.insert(
+            RequestCategory::Telemetry,
+            RetryConfigOverrides {
+                non_idempotent_retry_codes: Some(HashSet::new()),
+                require_retry_after: Some(false),
+                ..Default::default()
+            },
+        );
+        let configs = build_retry_configs(&global, &overrides);
+        // Unset override fields inherit the base.
+        for category in [RequestCategory::Sea, RequestCategory::Auth] {
+            assert!(configs[&category].require_retry_after, "{category:?}");
+            assert!(configs[&category].non_idempotent_retry_codes.contains(&502));
+        }
+        // Set override fields pin the category.
+        let telemetry = &configs[&RequestCategory::Telemetry];
+        assert!(!telemetry.require_retry_after);
+        assert!(telemetry.non_idempotent_retry_codes.is_empty());
     }
 
     #[test]
@@ -1131,7 +1423,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Retry-After path: 5s clamps to [3s, effective-max=3s] = 3s + jitter.
+        // Retry-After path: 5s, floored at min_wait (3s), + jitter.
         let backoff = calculate_backoff(&config, 1, Some("5"));
         assert!(
             backoff >= Duration::from_secs(3),
@@ -1206,6 +1498,8 @@ mod tests {
         assert_eq!(config.overall_timeout, Duration::from_secs(900));
         assert_eq!(config.max_retries, 5);
         assert!(config.override_retryable_codes.is_none());
+        assert!(config.non_idempotent_retry_codes.is_empty());
+        assert!(!config.require_retry_after);
     }
 
     #[test]

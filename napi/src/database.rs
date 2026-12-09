@@ -496,21 +496,23 @@ pub struct ConnectionOptions {
     /// budget). Mirrors the pyo3 binding's `retry_*` kwargs so the Node.js
     /// driver can forward the same retry knobs the Python connector does.
     ///
-    /// Lower bound of the exponential backoff (also clamps a server
-    /// `Retry-After`). Maps onto [`HttpConfig::retry_min_wait`].
-    pub retry_min_wait_secs: Option<u32>,
-    /// Upper bound of the exponential backoff. Maps onto
-    /// [`HttpConfig::retry_max_wait`].
-    pub retry_max_wait_secs: Option<u32>,
+    /// Lower bound of the exponential backoff (also the floor for a server
+    /// `Retry-After`), in seconds; fractions are kept. Maps onto
+    /// [`HttpConfig::retry_min_wait`].
+    pub retry_min_wait_secs: Option<f64>,
+    /// Upper bound of the exponential backoff, in seconds; fractions are
+    /// kept. Maps onto [`HttpConfig::retry_max_wait`].
+    pub retry_max_wait_secs: Option<f64>,
     /// **Total** number of attempts (matching the connector's
     /// `_retry_stop_after_attempts_count` and JDBC count semantics). The
     /// kernel's [`HttpConfig::retry_max_retries`] counts retries *after* the
     /// first attempt, so this is converted with `max(0, attempts - 1)` in
     /// [`build_http_config`] — `0` / `1` both mean a single attempt, no retry.
     pub retry_max_attempts: Option<u32>,
-    /// Overall retry budget in whole seconds. Maps onto
-    /// [`HttpConfig::overall_timeout`].
-    pub retry_overall_timeout_secs: Option<u32>,
+    /// Overall retry budget in seconds; fractions are kept. Maps onto
+    /// [`HttpConfig::overall_timeout`]. A negative or non-finite value for any
+    /// of the three seconds fields is rejected with `InvalidArg`.
+    pub retry_overall_timeout_secs: Option<f64>,
     /// Enable kernel telemetry export. Tri-state: an explicit `true` or `false`
     /// takes precedence; when omitted, export defers to the
     /// `enableTelemetryForKernel` workspace feature flag, falling back to
@@ -746,7 +748,7 @@ fn build_tls_config(options: &ConnectionOptions) -> TlsConfig {
 /// `default()` then mutate. Consumes the `custom_headers` list out of
 /// `options` (pure otherwise) so it does not have to clone the header
 /// strings.
-fn build_http_config(options: &mut ConnectionOptions) -> HttpConfig {
+fn build_http_config(options: &mut ConnectionOptions) -> napi::Result<HttpConfig> {
     let mut http = HttpConfig::default();
     http.sea_response_compression_enabled =
         options.sea_response_compression_enabled.unwrap_or(false);
@@ -766,16 +768,16 @@ fn build_http_config(options: &mut ConnectionOptions) -> HttpConfig {
     // `saturating_sub(1)` (0/1 ⇒ no retries). Centralises the off-by-one here,
     // mirroring the pyo3 binding's `Session::new`.
     if let Some(s) = options.retry_min_wait_secs {
-        http.retry_min_wait = std::time::Duration::from_secs(u64::from(s));
+        http.retry_min_wait = retry_secs("retryMinWaitSecs", s)?;
     }
     if let Some(s) = options.retry_max_wait_secs {
-        http.retry_max_wait = std::time::Duration::from_secs(u64::from(s));
+        http.retry_max_wait = retry_secs("retryMaxWaitSecs", s)?;
     }
     if let Some(attempts) = options.retry_max_attempts {
         http.retry_max_retries = attempts.saturating_sub(1);
     }
     if let Some(s) = options.retry_overall_timeout_secs {
-        http.overall_timeout = std::time::Duration::from_secs(u64::from(s));
+        http.overall_timeout = retry_secs("retryOverallTimeoutSecs", s)?;
     }
     // Per-connection socket read timeout. Maps onto the kernel's
     // `request_timeout` (the reqwest `Client::timeout`). Omitted ⇒ kernel
@@ -783,7 +785,17 @@ fn build_http_config(options: &mut ConnectionOptions) -> HttpConfig {
     if let Some(ms) = options.socket_timeout_ms.filter(|&ms| ms != 0) {
         http.request_timeout = std::time::Duration::from_millis(u64::from(ms));
     }
-    http
+    Ok(http)
+}
+
+/// A finite, non-negative number of seconds as a `Duration`.
+fn retry_secs(name: &str, secs: f64) -> napi::Result<std::time::Duration> {
+    std::time::Duration::try_from_secs_f64(secs).map_err(|_| {
+        napi_err_from_kernel(
+            databricks_sql_kernel::Error::invalid_argument()
+                .message(format!("{name} must be finite and >= 0")),
+        )
+    })
 }
 
 /// Map JS telemetry fields onto the kernel [`TelemetryConfig`].
@@ -962,7 +974,7 @@ pub async fn open_session(
         // builder moves the transport fields out of `options`. Takes
         // `&mut` because it moves the `custom_headers` list out of
         // `options` to avoid cloning the header strings.
-        let http_config = build_http_config(&mut options);
+        let http_config = build_http_config(&mut options)?;
         let telemetry_config = build_telemetry_config(&options)?;
         let driver_system_configuration = build_driver_system_configuration(&options);
 
@@ -1045,8 +1057,8 @@ mod tests {
         let mut options = base();
         options.socket_timeout_ms = Some(0);
         assert_eq!(
-            build_http_config(&mut options).request_timeout,
-            build_http_config(&mut base()).request_timeout
+            build_http_config(&mut options).unwrap().request_timeout,
+            build_http_config(&mut base()).unwrap().request_timeout
         );
     }
 
@@ -1735,7 +1747,7 @@ mod tests {
             "napi pins its own user-facing pool default"
         );
         let mut o = base();
-        let http = build_http_config(&mut o);
+        let http = build_http_config(&mut o).unwrap();
         assert_eq!(
             http.pool_max_idle_per_host,
             NAPI_DEFAULT_POOL_MAX_IDLE_PER_HOST
@@ -1747,7 +1759,7 @@ mod tests {
     fn http_max_connections_overrides_pool() {
         let mut o = base();
         o.max_connections = Some(7);
-        let http = build_http_config(&mut o);
+        let http = build_http_config(&mut o).unwrap();
         assert_eq!(http.pool_max_idle_per_host, 7);
     }
 
@@ -1768,7 +1780,7 @@ mod tests {
             header("X-Env", "prod"),
             header("User-Agent", "MyApp/1.0"),
         ]);
-        let http = build_http_config(&mut o);
+        let http = build_http_config(&mut o).unwrap();
         assert_eq!(
             http.custom_headers,
             vec![
@@ -1790,7 +1802,7 @@ mod tests {
             header("User-Agent", "Caller/1.0"),
             header("User-Agent", "Connector/2.0"),
         ]);
-        let http = build_http_config(&mut o);
+        let http = build_http_config(&mut o).unwrap();
         assert_eq!(http.custom_headers.len(), 2);
         assert_eq!(http.custom_headers[0].1, "Caller/1.0");
         assert_eq!(http.custom_headers[1].1, "Connector/2.0");
@@ -1799,21 +1811,60 @@ mod tests {
     #[test]
     fn sea_response_compression_option_maps_to_http_config() {
         let mut defaults = base();
-        assert!(!build_http_config(&mut defaults).sea_response_compression_enabled);
+        assert!(
+            !build_http_config(&mut defaults)
+                .unwrap()
+                .sea_response_compression_enabled
+        );
 
         let mut enabled = base();
         enabled.sea_response_compression_enabled = Some(true);
-        assert!(build_http_config(&mut enabled).sea_response_compression_enabled);
+        assert!(
+            build_http_config(&mut enabled)
+                .unwrap()
+                .sea_response_compression_enabled
+        );
+    }
+
+    #[test]
+    fn http_retry_fractional_seconds_keep_their_precision() {
+        let mut o = base();
+        o.retry_min_wait_secs = Some(0.2); // Node retryDelayMin = 200 ms
+        o.retry_max_wait_secs = Some(0.5);
+        o.retry_overall_timeout_secs = Some(1.5);
+        let http = build_http_config(&mut o).unwrap();
+        assert_eq!(http.retry_min_wait, std::time::Duration::from_millis(200));
+        assert_eq!(http.retry_max_wait, std::time::Duration::from_millis(500));
+        assert_eq!(
+            http.overall_timeout,
+            std::time::Duration::from_millis(1_500)
+        );
+    }
+
+    #[test]
+    fn http_retry_rejects_negative_or_non_finite_seconds() {
+        for bad in [-0.5, f64::NAN, f64::INFINITY] {
+            for field in 0..3 {
+                let mut o = base();
+                match field {
+                    0 => o.retry_min_wait_secs = Some(bad),
+                    1 => o.retry_max_wait_secs = Some(bad),
+                    _ => o.retry_overall_timeout_secs = Some(bad),
+                }
+                let err = build_http_config(&mut o).unwrap_err();
+                assert_eq!(err.status, napi::Status::InvalidArg, "{bad} field {field}");
+            }
+        }
     }
 
     #[test]
     fn http_retry_knobs_map_onto_http_config() {
         let mut o = base();
-        o.retry_min_wait_secs = Some(2);
-        o.retry_max_wait_secs = Some(45);
+        o.retry_min_wait_secs = Some(2.0);
+        o.retry_max_wait_secs = Some(45.0);
         o.retry_max_attempts = Some(4); // total attempts → 3 retries
-        o.retry_overall_timeout_secs = Some(120);
-        let http = build_http_config(&mut o);
+        o.retry_overall_timeout_secs = Some(120.0);
+        let http = build_http_config(&mut o).unwrap();
         assert_eq!(http.retry_min_wait, std::time::Duration::from_secs(2));
         assert_eq!(http.retry_max_wait, std::time::Duration::from_secs(45));
         // total attempts (4) → retries after the first (3): the off-by-one.
@@ -1826,7 +1877,7 @@ mod tests {
         for attempts in [0u32, 1] {
             let mut o = base();
             o.retry_max_attempts = Some(attempts);
-            let http = build_http_config(&mut o);
+            let http = build_http_config(&mut o).unwrap();
             assert_eq!(http.retry_max_retries, 0, "attempts={attempts}");
         }
     }
@@ -1834,7 +1885,7 @@ mod tests {
     #[test]
     fn http_retry_unset_keeps_kernel_defaults() {
         let mut o = base();
-        let http = build_http_config(&mut o);
+        let http = build_http_config(&mut o).unwrap();
         let def = HttpConfig::default();
         assert_eq!(http.retry_min_wait, def.retry_min_wait);
         assert_eq!(http.retry_max_wait, def.retry_max_wait);

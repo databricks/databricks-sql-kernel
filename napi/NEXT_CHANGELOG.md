@@ -16,6 +16,9 @@ layout, or npm publishing. Pure-kernel changes go in the root
 
 ### Changed
 
+- `retryMinWaitSecs`, `retryMaxWaitSecs` and `retryOverallTimeoutSecs` keep
+  fractional seconds; a negative or non-finite value gives `InvalidArgument`.
+
 ### Updated
 
 ### Fixed

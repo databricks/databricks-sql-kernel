@@ -50,7 +50,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -1014,9 +1014,9 @@ pub struct HttpConfig {
     /// present. Default 1s.
     pub retry_min_wait: Duration,
 
-    /// Maximum backoff wait between retry attempts. Caps both the
-    /// exponential backoff and a server-supplied `Retry-After`.
-    /// Default 60s.
+    /// Maximum backoff wait between retry attempts. Caps the exponential
+    /// backoff; a server-supplied `Retry-After` is honored past it, up to
+    /// [`overall_timeout`](Self::overall_timeout). Default 60s.
     pub retry_max_wait: Duration,
 
     /// Maximum number of retries **after** the initial attempt — a
@@ -1027,6 +1027,24 @@ pub struct HttpConfig {
     /// `_retry_stop_after_attempts_count`, the JDBC driver, …) should
     /// map it as `retry_max_retries = max(0, total_attempts - 1)`.
     pub retry_max_retries: u32,
+
+    /// Extra HTTP status codes on which ExecuteStatement is retried, on top
+    /// of 429 and 503-with-`Retry-After` (the connector's
+    /// `_retry_dangerous_codes`). Retrying can run the statement twice.
+    /// 400, 401, 403, 404 and 501 are ignored. Default empty.
+    pub retry_non_idempotent_codes: HashSet<u16>,
+
+    /// Retry an SQL API error response only when it carries `Retry-After`
+    /// (the connector's `_respect_server_retry_after_header`). Auth,
+    /// CloudFetch, Volume and Telemetry requests and connection errors keep
+    /// their own rules. Default `false`.
+    pub retry_require_retry_after: bool,
+
+    /// Maximum number of redirects followed per request. `None` keeps
+    /// reqwest's default limit (10); `Some(0)` follows none. Exceeding the
+    /// limit fails the request with a "too many redirects" error, which is
+    /// not retried. Default `None`.
+    pub max_redirects: Option<u32>,
 
     /// Extra HTTP headers to send on every request. Lets wrappers
     /// forward caller-supplied headers (the connector's `http_headers`,
@@ -1082,6 +1100,9 @@ impl Default for HttpConfig {
             retry_min_wait: Duration::from_secs(1),
             retry_max_wait: Duration::from_secs(60),
             retry_max_retries: 5,
+            retry_non_idempotent_codes: HashSet::new(),
+            retry_require_retry_after: false,
+            max_redirects: None,
             custom_headers: Vec::new(),
         }
     }

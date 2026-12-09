@@ -13,7 +13,14 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Added
 
+- `Session(..., retry_dangerous_codes=None, retry_require_retry_after=None,
+  retry_max_redirects=None)` pass the connector's `_retry_dangerous_codes`,
+  `_respect_server_retry_after_header` and `_retry_max_redirects` to the kernel.
+
 ### Changed
+
+- `retry_min_wait_secs`, `retry_max_wait_secs` and `retry_overall_timeout_secs`
+  accept fractional seconds; a negative or non-finite value raises `ValueError`.
 
 ### Updated
 

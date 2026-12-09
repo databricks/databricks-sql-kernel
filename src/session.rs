@@ -383,9 +383,7 @@ impl Session {
         crate::client::http::check_revocation_support(&http_client_config.tls, revocation)?;
         validate_revocation_endpoint_scheme(&config, revocation)?;
         let retry_configs = build_retry_configs_for_session(&config);
-        // The CloudFetch retry settings disable retries, so Volume transfers
-        // use the SQL ones.
-        let storage_retry = retry_configs[&RequestCategory::Sea].clone();
+        let storage_retry = storage_retry_config(&retry_configs);
         let http_client = Arc::new(
             DatabricksHttpClient::with_revocation(http_client_config, retry_configs, revocation)
                 .map_err(|e| {
@@ -1137,6 +1135,7 @@ fn build_http_client_config(config: &SessionConfig, org_id: Option<String>) -> H
         tls: HttpTlsConfig::from_public(&config.tls),
         org_id,
         custom_headers: config.http.custom_headers.clone(),
+        max_redirects: config.http.max_redirects,
         ..HttpClientConfig::default()
     }
 }
@@ -1181,7 +1180,23 @@ fn build_proxy_config(proxy: Option<&ProxyConfig>) -> HttpProxyConfig {
 /// nominal budget (audit H05).
 const CLOUDFETCH_DOWNLOAD_BUDGET: Duration = Duration::from_secs(20);
 
+/// The retry config for Volume storage transfers. The CloudFetch settings
+/// disable retries, so storage uses the SQL API's counts, waits and budget,
+/// without the two rules that tune SQL API requests only.
+fn storage_retry_config(
+    retry_configs: &std::collections::HashMap<RequestCategory, RetryConfig>,
+) -> RetryConfig {
+    let mut storage = retry_configs[&RequestCategory::Sea].clone();
+    storage.non_idempotent_retry_codes.clear();
+    storage.require_retry_after = false;
+    storage
+}
+
 /// Build the per-category retry config for the HTTP client.
+///
+/// `retry_non_idempotent_codes` and `retry_require_retry_after` tune only the
+/// SQL API traffic (`Sea`); `Auth`, `CloudFetch` and `Telemetry` pin them to
+/// their defaults.
 ///
 /// The global config is driven by the public [`HttpConfig`] retry
 /// knobs (`retry_min_wait` / `retry_max_wait` / `retry_max_retries` /
@@ -1232,6 +1247,8 @@ fn build_retry_configs_for_session(
         max_wait,
         max_retries: config.http.retry_max_retries,
         overall_timeout: config.http.overall_timeout,
+        non_idempotent_retry_codes: config.http.retry_non_idempotent_codes.clone(),
+        require_retry_after: config.http.retry_require_retry_after,
         ..RetryConfig::default()
     };
     let mut overrides: HashMap<RequestCategory, RetryConfigOverrides> = HashMap::new();
@@ -1240,6 +1257,8 @@ fn build_retry_configs_for_session(
         RetryConfigOverrides {
             overall_timeout: Some(Duration::from_secs(30)),
             max_retries: Some(3),
+            non_idempotent_retry_codes: Some(std::collections::HashSet::new()),
+            require_retry_after: Some(false),
             ..Default::default()
         },
     );
@@ -1252,6 +1271,8 @@ fn build_retry_configs_for_session(
         RetryConfigOverrides {
             overall_timeout: Some(CLOUDFETCH_DOWNLOAD_BUDGET),
             max_retries: Some(0),
+            non_idempotent_retry_codes: Some(std::collections::HashSet::new()),
+            require_retry_after: Some(false),
             ..Default::default()
         },
     );
@@ -1262,6 +1283,8 @@ fn build_retry_configs_for_session(
             max_wait: Some(config.telemetry.retry_delay),
             overall_timeout: Some(config.telemetry.close_flush_timeout),
             max_retries: Some(config.telemetry.max_retries),
+            non_idempotent_retry_codes: Some(std::collections::HashSet::new()),
+            require_retry_after: Some(false),
             ..Default::default()
         },
     );
@@ -1829,9 +1852,17 @@ mod retry_config_tests {
             retry_max_wait: Duration::from_secs(90),
             retry_max_retries: 7,
             overall_timeout: Duration::from_secs(600),
+            retry_non_idempotent_codes: [502].into_iter().collect(),
+            retry_require_retry_after: true,
+            max_redirects: Some(2),
             ..HttpConfig::default()
         };
-        let configs = build_retry_configs_for_session(&config_with_http(http));
+        let session_config = config_with_http(http);
+        assert_eq!(
+            build_http_client_config(&session_config, None).max_redirects,
+            Some(2)
+        );
+        let configs = build_retry_configs_for_session(&session_config);
 
         // SEA inherits the user-tuned global config. (CloudFetch does NOT —
         // it keeps a fixed no-HTTP-retry override; see
@@ -1845,6 +1876,8 @@ mod retry_config_tests {
             Duration::from_secs(600),
             "Sea overall_timeout"
         );
+        assert!(c.non_idempotent_retry_codes.contains(&502));
+        assert!(c.require_retry_after);
     }
 
     #[test]
@@ -1915,6 +1948,56 @@ mod retry_config_tests {
         let auth = &configs[&RequestCategory::Auth];
         assert_eq!(auth.overall_timeout, Duration::from_secs(30));
         assert_eq!(auth.max_retries, 3);
+    }
+
+    #[test]
+    fn volume_storage_ignores_sql_api_retry_rules() {
+        let http = HttpConfig {
+            retry_non_idempotent_codes: [502].into_iter().collect(),
+            retry_require_retry_after: true,
+            retry_max_retries: 7,
+            ..HttpConfig::default()
+        };
+        let configs = build_retry_configs_for_session(&config_with_http(http));
+        let storage = storage_retry_config(&configs);
+        // The SQL API's counts and waits carry over; its two SQL-only rules do not.
+        assert_eq!(storage.max_retries, 7);
+        assert!(!storage.require_retry_after);
+        assert!(storage.non_idempotent_retry_codes.is_empty());
+        // A storage 503 without Retry-After is still retried.
+        let strategy = crate::client::retry::RetryStrategy::for_request(
+            crate::client::retry::RequestType::CloudFetchDownload,
+            &storage,
+        );
+        assert!(strategy.is_retryable_status(reqwest::StatusCode::SERVICE_UNAVAILABLE, false));
+    }
+
+    #[test]
+    fn fixed_categories_ignore_sql_api_retry_rules() {
+        let http = HttpConfig {
+            retry_non_idempotent_codes: [502].into_iter().collect(),
+            retry_require_retry_after: true,
+            ..HttpConfig::default()
+        };
+        let configs = build_retry_configs_for_session(&config_with_http(http));
+        let sea = &configs[&RequestCategory::Sea];
+        assert!(sea.require_retry_after);
+        assert!(sea.non_idempotent_retry_codes.contains(&502));
+        for category in [
+            RequestCategory::Auth,
+            RequestCategory::CloudFetch,
+            RequestCategory::Telemetry,
+        ] {
+            let config = &configs[&category];
+            assert!(!config.require_retry_after, "{category:?}");
+            assert!(config.non_idempotent_retry_codes.is_empty(), "{category:?}");
+        }
+        // A token-endpoint 503 without Retry-After is still retried.
+        let auth = crate::client::retry::RetryStrategy::for_request(
+            crate::client::retry::RequestType::AuthTokenRequest,
+            &configs[&RequestCategory::Auth],
+        );
+        assert!(auth.is_retryable_status(reqwest::StatusCode::SERVICE_UNAVAILABLE, false));
     }
 
     #[test]

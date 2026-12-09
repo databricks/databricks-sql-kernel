@@ -62,7 +62,7 @@ async fn proxy_credentials_stay_out_of_errors_and_logs() {
         max_wait: Duration::from_millis(1),
         overall_timeout: Duration::from_secs(10),
         max_retries: 1,
-        override_retryable_codes: None,
+        ..RetryConfig::default()
     };
     let secrets = ["url-user", "url-secret", "explicit-secret"];
     // (URL, explicit username/password)

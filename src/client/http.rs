@@ -25,7 +25,7 @@
 use crate::auth::AuthProvider;
 use crate::client::retry::{
     calculate_backoff, is_certificate_verification_failure, is_socks_authentication_failure,
-    RequestCategory, RequestType, RetryConfig, RetryStrategy,
+    retry_wait_within_budget, RequestCategory, RequestType, RetryConfig, RetryStrategy,
 };
 use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
@@ -359,6 +359,9 @@ pub struct HttpClientConfig {
     /// [`crate::config::HttpConfig::custom_headers`]; see its docs for
     /// the full precedence / reserved-name rules.
     pub custom_headers: Vec<(String, String)>,
+    /// Maximum redirects followed on normal traffic. `None` keeps reqwest's
+    /// default limit. Populated from [`crate::config::HttpConfig::max_redirects`].
+    pub max_redirects: Option<u32>,
 }
 
 impl Default for HttpClientConfig {
@@ -376,6 +379,7 @@ impl Default for HttpClientConfig {
             tls: TlsConfig::default(),
             org_id: None,
             custom_headers: Vec::new(),
+            max_redirects: None,
         }
     }
 }
@@ -577,15 +581,17 @@ impl DatabricksHttpClient {
         // stores and what the telemetry cache keys on. `build_reqwest_client` applies the same rule.
         let revocation = revocation.filter(|_| config.tls.allow_self_signed != Some(true));
 
-        // Follow redirects for normal traffic (reqwest's default policy).
+        // Follow redirects for normal traffic: reqwest's default policy, or
+        // at most `max_redirects` hops when set (past that, reqwest fails the
+        // request with "too many redirects", a non-retryable error).
         // `read_timeout` is a historical name; reqwest applies it as the
         // total deadline from connect through response-body completion.
-        let client = Self::build_reqwest_client(
-            &config,
-            reqwest::redirect::Policy::default(),
-            revocation,
-            Some(config.read_timeout),
-        )?;
+        let redirect = match config.max_redirects {
+            Some(max) => reqwest::redirect::Policy::limited(max as usize),
+            None => reqwest::redirect::Policy::default(),
+        };
+        let client =
+            Self::build_reqwest_client(&config, redirect, revocation, Some(config.read_timeout))?;
 
         // Surface which TLS backend was compiled in so oncall debugging
         // a handshake / unknown-CA report can tell at a glance whether
@@ -1155,7 +1161,12 @@ impl DatabricksHttpClient {
                         && attempts < max_attempts
                     {
                         let elapsed = start_time.elapsed();
-                        let wait = calculate_backoff(config, attempts, retry_after.as_deref());
+                        let wait = retry_wait_within_budget(
+                            config,
+                            attempts,
+                            retry_after.as_deref(),
+                            elapsed,
+                        );
 
                         // Check overall timeout: don't start a retry that will time out
                         if elapsed + wait > config.overall_timeout {
@@ -2252,9 +2263,7 @@ lGrv15pBcePj
 
     mod retry_integration {
         use super::*;
-        use crate::client::retry::{
-            build_retry_configs, RequestCategory, RequestType, RetryConfig, RetryConfigOverrides,
-        };
+        use crate::client::retry::{build_retry_configs, RequestType, RetryConfig};
         use std::collections::HashSet;
         use std::sync::atomic::{AtomicU32, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2266,21 +2275,8 @@ lGrv15pBcePj
             retry_config: RetryConfig,
             http_config: HttpClientConfig,
         ) -> DatabricksHttpClient {
-            let mut overrides = HashMap::new();
-            let ovr = RetryConfigOverrides {
-                min_wait: Some(retry_config.min_wait),
-                max_wait: Some(retry_config.max_wait),
-                overall_timeout: Some(retry_config.overall_timeout),
-                max_retries: Some(retry_config.max_retries),
-                override_retryable_codes: retry_config.override_retryable_codes.clone(),
-            };
-            overrides.insert(RequestCategory::Sea, ovr.clone());
-            overrides.insert(RequestCategory::CloudFetch, ovr.clone());
-            overrides.insert(RequestCategory::Auth, ovr.clone());
-            overrides.insert(RequestCategory::Telemetry, ovr);
-
-            let global = RetryConfig::default();
-            let retry_configs = build_retry_configs(&global, &overrides);
+            // Every category uses `retry_config`.
+            let retry_configs = build_retry_configs(&retry_config, &HashMap::new());
             let client = DatabricksHttpClient::new(http_config, retry_configs).unwrap();
             let auth = Arc::new(PersonalAccessToken::new("test-token".to_string()));
             client.set_auth_provider(auth);
@@ -2304,7 +2300,7 @@ lGrv15pBcePj
                 max_wait: Duration::from_millis(50),
                 overall_timeout: Duration::from_secs(10),
                 max_retries,
-                override_retryable_codes: None,
+                ..Default::default()
             }
         }
 
@@ -2918,7 +2914,7 @@ lGrv15pBcePj
                 max_wait: Duration::from_millis(800),
                 overall_timeout: Duration::from_secs(2),
                 max_retries: 100, // high limit — timeout should stop us first
-                override_retryable_codes: None,
+                ..Default::default()
             };
             let client = test_client(&mock_server, config);
             let request = client
@@ -2971,6 +2967,7 @@ lGrv15pBcePj
                 overall_timeout: Duration::from_secs(10),
                 max_retries: 3,
                 override_retryable_codes: Some(codes),
+                ..Default::default()
             };
 
             let client = test_client(&mock_server, config);
@@ -3042,7 +3039,7 @@ lGrv15pBcePj
                 max_wait: Duration::from_millis(500),
                 overall_timeout: Duration::from_secs(30),
                 max_retries: 3,
-                override_retryable_codes: None,
+                ..Default::default()
             };
             let client = test_client(&mock_server, config);
             let request = client
@@ -3115,7 +3112,7 @@ lGrv15pBcePj
                 max_wait: Duration::from_secs(5),
                 overall_timeout: Duration::from_secs(30),
                 max_retries: 3,
-                override_retryable_codes: None,
+                ..Default::default()
             };
             let client = test_client(&mock_server, config);
             let request = client
@@ -3142,8 +3139,8 @@ lGrv15pBcePj
         }
 
         #[tokio::test]
-        async fn test_retry_after_clamped_to_max_wait() {
-            // Retry-After: 10 but max_wait: 500ms → should clamp to 500ms + jitter
+        async fn test_retry_after_honored_past_max_wait() {
+            // Retry-After: 2 with max_wait 500ms: the server's 2s is honored.
             let mock_server = MockServer::start().await;
             let timestamps = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
             let ts = timestamps.clone();
@@ -3154,8 +3151,7 @@ lGrv15pBcePj
                     let n = ts.lock().unwrap().len();
                     ts.lock().unwrap().push(Instant::now());
                     if n < 1 {
-                        // Tell client to wait 10 seconds — but max_wait will clamp this
-                        ResponseTemplate::new(429).append_header("Retry-After", "10")
+                        ResponseTemplate::new(429).append_header("Retry-After", "2")
                     } else {
                         ResponseTemplate::new(200).set_body_string("ok")
                     }
@@ -3165,10 +3161,10 @@ lGrv15pBcePj
 
             let config = RetryConfig {
                 min_wait: Duration::from_millis(50),
-                max_wait: Duration::from_millis(500), // clamp Retry-After:10 down to 500ms
+                max_wait: Duration::from_millis(500),
                 overall_timeout: Duration::from_secs(30),
                 max_retries: 3,
-                override_retryable_codes: None,
+                ..Default::default()
             };
             let client = test_client(&mock_server, config);
             let request = client
@@ -3185,14 +3181,235 @@ lGrv15pBcePj
             let ts = timestamps.lock().unwrap();
             assert_eq!(ts.len(), 2);
 
-            // Gap should be ~500ms (clamped max_wait) + 5-25% jitter = 525-625ms
-            // Crucially, NOT 10 seconds
+            // 2s (Retry-After, not the 500ms max_wait) + 5-25% jitter.
             let gap = ts[1].duration_since(ts[0]);
             assert!(
-                gap >= Duration::from_millis(500) && gap <= Duration::from_millis(800),
-                "Gap with clamped Retry-After: {:?}, expected 525-800ms (NOT 10s)",
-                gap
+                gap >= Duration::from_millis(2_000) && gap <= Duration::from_millis(2_800),
+                "Gap with Retry-After: 2: {gap:?}, expected 2.1-2.8s"
             );
+        }
+
+        #[tokio::test]
+        async fn test_retry_after_past_overall_timeout_is_not_retried() {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/test"))
+                .respond_with(ResponseTemplate::new(503).append_header("Retry-After", "60"))
+                .mount(&mock_server)
+                .await;
+
+            let config = RetryConfig {
+                overall_timeout: Duration::from_secs(3),
+                ..fast_retry_config(5)
+            };
+            let client = test_client(&mock_server, config);
+            let request = client
+                .inner()
+                .get(format!("{}/test", mock_server.uri()))
+                .build()
+                .unwrap();
+
+            let started = Instant::now();
+            let error = client
+                .execute(request, RequestType::GetStatementStatus)
+                .await
+                .expect_err("a wait past the budget must not be slept");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                started.elapsed()
+            );
+            assert!(error.message.contains("retry timeout exceeded"), "{error}");
+            assert_eq!(mock_server.received_requests().await.unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn test_501_is_not_retried_for_idempotent_requests() {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/test"))
+                .respond_with(ResponseTemplate::new(501))
+                .mount(&mock_server)
+                .await;
+
+            let client = test_client(&mock_server, fast_retry_config(3));
+            let request = client
+                .inner()
+                .get(format!("{}/test", mock_server.uri()))
+                .build()
+                .unwrap();
+
+            let error = client
+                .execute(request, RequestType::GetStatementStatus)
+                .await
+                .expect_err("501 must fail");
+            assert_eq!(error.http_status, Some(501), "{error}");
+            assert_eq!(mock_server.received_requests().await.unwrap().len(), 1);
+        }
+
+        /// Mount `502` for the first `failures` POSTs to `/statements`, then 200.
+        async fn execute_502_then_ok(server: &MockServer, failures: u32) {
+            let counter = Arc::new(AtomicU32::new(0));
+            Mock::given(method("POST"))
+                .and(path("/statements"))
+                .respond_with(move |_req: &wiremock::Request| {
+                    if counter.fetch_add(1, Ordering::SeqCst) < failures {
+                        ResponseTemplate::new(502)
+                    } else {
+                        ResponseTemplate::new(200).set_body_string("{}")
+                    }
+                })
+                .mount(server)
+                .await;
+        }
+
+        #[tokio::test]
+        async fn test_non_idempotent_retry_codes_retry_execute_statement() {
+            // Configured: 502 then 200 on ExecuteStatement is retried and succeeds.
+            let server = MockServer::start().await;
+            execute_502_then_ok(&server, 1).await;
+            let config = RetryConfig {
+                non_idempotent_retry_codes: [502].into_iter().collect(),
+                ..fast_retry_config(3)
+            };
+            let client = test_client(&server, config);
+            let request = client
+                .inner()
+                .post(format!("{}/statements", server.uri()))
+                .build()
+                .unwrap();
+            client
+                .execute(request, RequestType::ExecuteStatement)
+                .await
+                .expect("a configured code is retried");
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+            // Unconfigured: the same 502 fails after one request.
+            let server = MockServer::start().await;
+            execute_502_then_ok(&server, 1).await;
+            let client = test_client(&server, fast_retry_config(3));
+            let request = client
+                .inner()
+                .post(format!("{}/statements", server.uri()))
+                .build()
+                .unwrap();
+            let error = client
+                .execute(request, RequestType::ExecuteStatement)
+                .await
+                .expect_err("ExecuteStatement does not retry 502 by default");
+            assert_eq!(error.http_status, Some(502), "{error}");
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn test_require_retry_after_skips_responses_without_it() {
+            for (header, expected_requests) in [(None, 1), (Some("0"), 2)] {
+                let server = MockServer::start().await;
+                let counter = Arc::new(AtomicU32::new(0));
+                Mock::given(method("GET"))
+                    .and(path("/test"))
+                    .respond_with(move |_req: &wiremock::Request| {
+                        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                            let response = ResponseTemplate::new(503);
+                            match header {
+                                Some(value) => response.append_header("Retry-After", value),
+                                None => response,
+                            }
+                        } else {
+                            ResponseTemplate::new(200).set_body_string("ok")
+                        }
+                    })
+                    .mount(&server)
+                    .await;
+                let config = RetryConfig {
+                    require_retry_after: true,
+                    ..fast_retry_config(3)
+                };
+                let client = test_client(&server, config);
+                let request = client
+                    .inner()
+                    .get(format!("{}/test", server.uri()))
+                    .build()
+                    .unwrap();
+                let result = client
+                    .execute(request, RequestType::GetStatementStatus)
+                    .await;
+                assert_eq!(result.is_ok(), header.is_some(), "Retry-After {header:?}");
+                assert_eq!(
+                    server.received_requests().await.unwrap().len(),
+                    expected_requests,
+                    "Retry-After {header:?}"
+                );
+            }
+        }
+
+        /// Mount a chain `/hop0 -> /hop1 -> ... -> /hop{hops}` of 302s ending in 200.
+        async fn redirect_chain(server: &MockServer, hops: u32) {
+            for hop in 0..hops {
+                Mock::given(method("GET"))
+                    .and(path(format!("/hop{hop}")))
+                    .respond_with(
+                        ResponseTemplate::new(302)
+                            .insert_header("Location", format!("{}/hop{}", server.uri(), hop + 1)),
+                    )
+                    .mount(server)
+                    .await;
+            }
+            Mock::given(method("GET"))
+                .and(path(format!("/hop{hops}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+                .mount(server)
+                .await;
+        }
+
+        async fn follow_chain(max_redirects: Option<u32>, hops: u32) -> (Result<Response>, usize) {
+            let server = MockServer::start().await;
+            redirect_chain(&server, hops).await;
+            let client = test_client_with_http_config(
+                fast_retry_config(3),
+                HttpClientConfig {
+                    max_redirects,
+                    ..HttpClientConfig::default()
+                },
+            );
+            let request = client
+                .inner()
+                .get(format!("{}/hop0", server.uri()))
+                .build()
+                .unwrap();
+            let result = client
+                .execute(request, RequestType::GetStatementStatus)
+                .await;
+            (result, server.received_requests().await.unwrap().len())
+        }
+
+        #[tokio::test]
+        async fn test_max_redirects_bounds_redirects() {
+            // n = 3: three hops, then 200.
+            let (result, requests) = follow_chain(Some(3), 3).await;
+            assert_eq!(
+                result
+                    .expect("3 redirects are allowed")
+                    .text()
+                    .await
+                    .unwrap(),
+                "ok"
+            );
+            assert_eq!(requests, 4);
+
+            // Unset keeps reqwest's default limit, so the same chain succeeds.
+            let (result, _) = follow_chain(None, 3).await;
+            assert!(result.is_ok());
+
+            // n = 1 and n = 0: the next redirect fails with "too many redirects",
+            // after one attempt (no retry).
+            for max in [1, 0] {
+                let (result, requests) = follow_chain(Some(max), 3).await;
+                let error = result.expect_err("redirect past the limit must fail");
+                assert!(error.message.contains("too many redirects"), "{error}");
+                assert!(error.message.contains("after 1 attempts"), "{error}");
+                assert_eq!(requests, max as usize + 1, "max_redirects={max}");
+            }
         }
 
         #[tokio::test]
