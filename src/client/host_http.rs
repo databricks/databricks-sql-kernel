@@ -37,6 +37,9 @@ pub(crate) enum HostErrorKind {
     Timeout,
     /// TLS or certificate failure. Never retried.
     Tls,
+    /// A failure that another attempt cannot fix, such as a host name that
+    /// does not exist. Never retried, like the kernel's own client.
+    Permanent,
 }
 
 impl HostErrorKind {
@@ -46,6 +49,7 @@ impl HostErrorKind {
             Self::Connect => "connect",
             Self::Timeout => "timeout",
             Self::Tls => "TLS",
+            Self::Permanent => "permanent",
         }
     }
 }

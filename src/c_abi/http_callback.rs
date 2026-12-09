@@ -355,6 +355,7 @@ pub unsafe extern "C" fn kernel_http_response_set_error(
             1 => Some(HostErrorKind::Connect),
             2 => Some(HostErrorKind::Timeout),
             3 => Some(HostErrorKind::Tls),
+            4 => Some(HostErrorKind::Permanent),
             _ => None,
         };
         let message = c_bytes(message)

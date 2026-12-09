@@ -1326,7 +1326,7 @@ impl DatabricksHttpClient {
                         SendError::Host(ref host) => (
                             error.to_string(),
                             strategy.is_retryable_host_error(host.kind),
-                            host.kind == HostErrorKind::Tls,
+                            matches!(host.kind, HostErrorKind::Tls | HostErrorKind::Permanent),
                         ),
                         // A response the kernel cannot accept is a host defect;
                         // sending it again would not change it.
