@@ -26,6 +26,7 @@ use arrow_schema::{DataType, Field, Schema};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use databricks_sql_kernel::c_abi::result::{
     kernel_result_stream_close, kernel_result_stream_next_batch, kernel_result_stream_t,
+    kernel_result_stream_try_next_batch,
 };
 use databricks_sql_kernel::c_abi::session::{
     kernel_auth_headers_add, kernel_session_close, kernel_session_config_new,
@@ -196,6 +197,19 @@ unsafe fn next(stream: *mut kernel_result_stream_t, id: u64, expect_batch: bool)
     assert_eq!(!array.is_released(), expect_batch);
 }
 
+/// Calls `kernel_result_stream_try_next_batch` as `id` and returns whether a batch
+/// was handed back. A ready batch is released when the local array is dropped.
+unsafe fn try_next(stream: *mut kernel_result_stream_t, id: u64) -> bool {
+    let mut ready = false;
+    let mut array = FFI_ArrowArray::empty();
+    let mut schema = FFI_ArrowSchema::empty();
+    kernel_set_call_context(id);
+    let status = kernel_result_stream_try_next_batch(stream, &mut ready, &mut array, &mut schema);
+    kernel_set_call_context(0);
+    assert_eq!(status, KernelStatusCode::Success);
+    ready
+}
+
 unsafe fn finish(
     session: *mut kernel_session_t,
     stmt: *mut kernel_statement_t,
@@ -281,6 +295,22 @@ fn inline_prefetch_keeps_execute_context_and_cleanup_has_none() {
 
 #[test]
 fn cloudfetch_prefetch_and_later_download_refresh_keep_spawn_context() {
+    let requests = run_cloudfetch_refresh(false);
+    assert_cloudfetch_refresh_contexts(&requests, "222");
+}
+
+#[test]
+fn cloudfetch_try_next_batch_refill_keeps_caller_context() {
+    // try_next_batch runs before any blocking read and spawns the refill as caller 222.
+    let requests = run_cloudfetch_refresh(true);
+    assert_cloudfetch_refresh_contexts(&requests, "222");
+}
+
+/// Runs the CloudFetch refresh scenario and returns the mock server's requests.
+/// The stale link answers 403 after a short delay, so the refresh runs in the
+/// download task spawned by the reader. With `try_first`, the reader calls
+/// `kernel_result_stream_try_next_batch` as caller 222 before any blocking read.
+fn run_cloudfetch_refresh(try_first: bool) -> Vec<Request> {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (page_sent, page_seen) = mpsc::channel();
     let pages = Arc::new(AtomicUsize::new(0));
@@ -300,14 +330,14 @@ fn cloudfetch_prefetch_and_later_download_refresh_keep_spawn_context() {
         let body = response(json!({"external_links": [first_link]}));
         Mock::given(method("POST")).and(path(STATEMENTS)).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
         Mock::given(method("GET")).and(path("/cloud0")).respond_with(ResponseTemplate::new(200).set_body_bytes(first)).mount(&server).await;
-        Mock::given(method("GET")).and(path("/cloud1-stale")).respond_with(ResponseTemplate::new(403).set_delay(Duration::from_secs(12))).mount(&server).await;
+        Mock::given(method("GET")).and(path("/cloud1-stale")).respond_with(ResponseTemplate::new(403).set_delay(Duration::from_secs(4))).mount(&server).await;
         Mock::given(method("GET")).and(path("/cloud1-fresh")).respond_with(ResponseTemplate::new(200).set_body_bytes(second)).mount(&server).await;
         let pages = Arc::clone(&pages);
         Mock::given(method("GET")).and(path(CHUNKS)).respond_with(move |_: &Request| {
             let count = pages.fetch_add(1, Ordering::SeqCst);
             let (url, expiry) = if count == 0 {
                 let _ = page_sent.send(());
-                (stale_url.clone(), (chrono::Utc::now() + chrono::Duration::seconds(40)).to_rfc3339())
+                (stale_url.clone(), (chrono::Utc::now() + chrono::Duration::seconds(33)).to_rfc3339())
             } else {
                 (fresh_url.clone(), "2099-01-01T00:00:00.000Z".to_string())
             };
@@ -325,12 +355,22 @@ fn cloudfetch_prefetch_and_later_download_refresh_keep_spawn_context() {
         page_seen
             .recv_timeout(Duration::from_secs(10))
             .expect("execute-time link prefetch");
-        next(stream, 222, true);
-        next(stream, 333, true);
+        if try_first {
+            let ready = try_next(stream, 222);
+            for _ in 0..(2 - usize::from(ready)) {
+                next(stream, 333, true);
+            }
+        } else {
+            next(stream, 222, true);
+            next(stream, 333, true);
+        }
         next(stream, 444, false);
         finish(session, stmt, exec, stream);
     }
-    let requests = rt.block_on(wait_for_statement_close(&server));
+    rt.block_on(wait_for_statement_close(&server))
+}
+
+fn assert_cloudfetch_refresh_contexts(requests: &[Request], refresh_context: &str) {
     let link_gets: Vec<_> = requests
         .iter()
         .filter(|r| r.method.as_str() == "GET" && r.url.path() == CHUNKS)
@@ -343,7 +383,7 @@ fn cloudfetch_prefetch_and_later_download_refresh_keep_spawn_context() {
     );
     assert_eq!(
         context(link_gets[1]),
-        Some("222"),
+        Some(refresh_context),
         "nested download spawned during next_batch"
     );
     assert!(
