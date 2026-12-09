@@ -16,10 +16,9 @@ cadences and may not move in lockstep with the crate.
 
 ## [v1.7.0] - 2026-12-08
 
-No changes to the Rust crate since `v1.6.0`. The version bumps in lockstep
-with the Python binding, which re-releases as `v1.7.0` after `v1.6.0` was
-yanked from PyPI; see the
-[Python changelog](https://github.com/databricks/databricks-sql-kernel/blob/main/pyo3/CHANGELOG.md).
+No changes to the Rust crate or the C ABI since `v1.6.0`. This release only
+bumps the version to match the Python binding, which re-released as `v1.7.0`
+after `v1.6.0` was yanked from PyPI.
 
 ## [v1.6.0] - 2026-12-07
 
