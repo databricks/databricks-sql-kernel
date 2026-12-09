@@ -42,10 +42,10 @@
 //! plain-http `Proxy-Authorization` header, which reqwest adds while preparing
 //! each request, never reaches the origin or another proxy.
 //!
-//! One limit: reqwest adds that header once, before the first hop, and on a
-//! redirect removes it only when the host or port changes. A plain-http
-//! redirect to another scheme on the same host and port (which no Databricks
-//! endpoint sends) would carry it to that hop's route.
+//! reqwest adds that header once, before the first hop, and on a redirect
+//! removes it only when the host or port changes. A plain-http redirect to
+//! another scheme on the same host and port is a different destination with
+//! its own route, so [`redirect_policy`] refuses it.
 
 use crate::kernel_error::Error;
 use crate::klog::warn;
@@ -54,6 +54,29 @@ use reqwest::Url;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+/// The redirect policy of a client with a resolver: reqwest's default, plus
+/// one refusal. reqwest keeps the request's sensitive headers, among them the
+/// `Proxy-Authorization` it added for a plain-http destination's proxy, across
+/// a redirect to the same host and port. When such a redirect leaves plain
+/// http, the next hop is another destination and may take another route, so it
+/// is not followed.
+pub(crate) fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let next = attempt.url();
+        let leaves_http_in_place = attempt.previous().last().is_some_and(|previous| {
+            previous.scheme() == "http"
+                && next.scheme() != "http"
+                && previous.host_str() == next.host_str()
+                && previous.port_or_known_default() == next.port_or_known_default()
+        });
+        if leaves_http_in_place {
+            return attempt
+                .error("refused a redirect from http to another scheme on the same host and port");
+        }
+        reqwest::redirect::Policy::default().redirect(attempt)
+    })
+}
 
 /// The host's answer for one destination.
 #[derive(Clone, Debug, PartialEq, Eq)]

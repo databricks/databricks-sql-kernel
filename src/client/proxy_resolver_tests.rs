@@ -841,6 +841,32 @@ async fn redirect_is_resolved_again() {
     assert!(h.calls_for(&format!("http://proxied.test:{port}/")) >= 1);
 }
 
+/// A plain-http redirect to https on the same host and port would keep the
+/// `Proxy-Authorization` header reqwest added for the first hop, so it is not
+/// followed: nothing is sent for the second hop.
+#[tokio::test]
+async fn redirect_leaving_http_on_the_same_host_and_port_is_refused() {
+    let h = Harness::fast().await;
+    let port = h.direct.port;
+    let to_https = h.url("https", "creds.test", "/after");
+    let error = h
+        .get(&h.url("http", "creds.test", &format!("/redir?to={to_https}")))
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("redirect"), "{error:?}");
+    assert_eq!(h.proxy.count("/redir"), 1, "{:?}", h.proxy.events());
+    assert_eq!(h.proxy.count(&format!("connect creds.test:{port}")), 0);
+    assert_eq!(h.direct.connections(), 0);
+    assert_eq!(h.calls_for(&format!("https://creds.test:{port}/")), 0);
+
+    // The same redirect to another host is followed and resolved again.
+    let to_direct = h.url("https", "direct.test", "/after");
+    h.get(&h.url("http", "creds.test", &format!("/redir?to={to_direct}")))
+        .await
+        .unwrap();
+    assert_eq!(h.calls_for(&format!("https://direct.test:{port}/")), 1);
+}
+
 /// Userinfo in an answer is sent as `Proxy-Authorization` on absolute-form
 /// requests and CONNECT, and as RFC 1929 credentials to a SOCKS5 proxy.
 #[tokio::test]

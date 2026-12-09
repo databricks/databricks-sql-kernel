@@ -601,9 +601,13 @@ impl DatabricksHttpClient {
         // Follow redirects for normal traffic (reqwest's default policy).
         // `read_timeout` is a historical name; reqwest applies it as the
         // total deadline from connect through response-body completion.
+        let redirect = match proxy_resolver {
+            Some(_) => super::proxy_resolver::redirect_policy(),
+            None => reqwest::redirect::Policy::default(),
+        };
         let client = Self::build_reqwest_client(
             &config,
-            reqwest::redirect::Policy::default(),
+            redirect,
             revocation,
             Some(config.read_timeout),
             proxy_resolver.as_ref(),
