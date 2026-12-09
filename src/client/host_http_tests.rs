@@ -869,6 +869,36 @@ fn host_call_gets_the_time_left_at_its_start() {
     assert!(error.message.contains("before the callback could start"));
 }
 
+/// `{:?}` of a request or response never prints header values, bodies or the
+/// URL's query.
+#[test]
+fn debug_output_has_no_credentials() {
+    let request = HostHttpRequest {
+        method: "POST".to_string(),
+        url: "https://idp.invalid/token?sig=QUERYSECRET".to_string(),
+        headers: vec![("Authorization".to_string(), b"Bearer HEADERSECRET".to_vec())],
+        body: b"client_secret=BODYSECRET".to_vec(),
+        timeout: Duration::from_secs(5),
+    };
+    let response = HostHttpResponse {
+        status: 200,
+        headers: vec![(b"Set-Cookie".to_vec(), b"COOKIESECRET".to_vec())],
+        body: b"{\"access_token\":\"TOKENSECRET\"}".to_vec(),
+        invalid: None,
+    };
+    let text = format!("{request:?} {response:?}");
+    assert!(!text.contains("SECRET"), "{text}");
+    for shown in [
+        "POST",
+        "https://idp.invalid/token",
+        "Authorization",
+        "Set-Cookie",
+        "200",
+    ] {
+        assert!(text.contains(shown), "{shown} missing from {text}");
+    }
+}
+
 #[test]
 fn urls_in_host_error_text_lose_user_info_and_query() {
     for (text, want) in [

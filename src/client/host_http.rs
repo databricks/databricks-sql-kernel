@@ -56,7 +56,7 @@ impl HostErrorKind {
 
 /// One request for the host to perform. Everything is owned, so the host can
 /// read it on any thread.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct HostHttpRequest {
     pub(crate) method: String,
     pub(crate) url: String,
@@ -67,8 +67,24 @@ pub(crate) struct HostHttpRequest {
     pub(crate) timeout: Duration,
 }
 
+/// `Debug` shows header names and sizes only: header values and bodies carry
+/// credentials (Authorization, OAuth secrets and tokens), and the URL's query
+/// can be a presigned signature.
+impl fmt::Debug for HostHttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("HostHttpRequest")
+            .field("method", &self.method)
+            .field("url", &redact_urls(&self.url))
+            .field("header_names", &names)
+            .field("body_len", &self.body.len())
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
 /// The host's answer: a status, headers and the whole decoded body.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct HostHttpResponse {
     /// `0` when the host set no status.
     pub(crate) status: i32,
@@ -77,6 +93,23 @@ pub(crate) struct HostHttpResponse {
     /// Why the host's answer cannot be used (for example a body write with no
     /// data). Fails the request without a retry even if the host reports success.
     pub(crate) invalid: Option<String>,
+}
+
+/// `Debug` shows header names and sizes only, as for [`HostHttpRequest`].
+impl fmt::Debug for HostHttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<_> = self
+            .headers
+            .iter()
+            .map(|(name, _)| String::from_utf8_lossy(name))
+            .collect();
+        f.debug_struct("HostHttpResponse")
+            .field("status", &self.status)
+            .field("header_names", &names)
+            .field("body_len", &self.body.len())
+            .field("invalid", &self.invalid)
+            .finish()
+    }
 }
 
 /// How long past a request's deadline the kernel waits for the host to return
