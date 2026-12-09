@@ -174,9 +174,10 @@ For the C ABI, set `kernel_set_call_context` before each blocking call and reset
 it afterwards on the same OS thread. The callback receives that ID, or zero for
 kernel-owned work, including automatic closes and inline cleanup.
 `kernel_session_close` and `kernel_executed_async_statement_close` keep the
-caller's ID; `kernel_executed_statement_close`, `kernel_statement_close` and the
-automatic close after a drain send their DELETE with ID zero. Result-stream prefetch, link fetch and refresh carry the ID
-active when each task was spawned, including one set for a later result call.
+caller's ID; `kernel_executed_statement_close` and the automatic close after a
+drain send their DELETE with ID zero. Result-stream prefetch, link fetch and
+refresh carry the ID active when each task was spawned, including one set for a
+later result call.
 Keep IDs registered for the life of a result stream; work may outlive stream
 closure or a timed-out call, so expired IDs must be handled safely.
 The Python and Node bindings reject conflicting token, OAuth, JWT, Azure,

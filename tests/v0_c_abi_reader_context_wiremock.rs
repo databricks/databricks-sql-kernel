@@ -17,7 +17,7 @@
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::{Int64Array, RecordBatch};
@@ -330,14 +330,16 @@ fn run_cloudfetch_refresh(try_first: bool) -> Vec<Request> {
         let body = response(json!({"external_links": [first_link]}));
         Mock::given(method("POST")).and(path(STATEMENTS)).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
         Mock::given(method("GET")).and(path("/cloud0")).respond_with(ResponseTemplate::new(200).set_body_bytes(first)).mount(&server).await;
-        Mock::given(method("GET")).and(path("/cloud1-stale")).respond_with(ResponseTemplate::new(403).set_delay(Duration::from_secs(4))).mount(&server).await;
+        // A 40-second TTL leaves 10 seconds beyond the 30-second expiry buffer
+        // to start the download; the 12-second response delay crosses that buffer.
+        Mock::given(method("GET")).and(path("/cloud1-stale")).respond_with(ResponseTemplate::new(403).set_delay(Duration::from_secs(12))).mount(&server).await;
         Mock::given(method("GET")).and(path("/cloud1-fresh")).respond_with(ResponseTemplate::new(200).set_body_bytes(second)).mount(&server).await;
         let pages = Arc::clone(&pages);
         Mock::given(method("GET")).and(path(CHUNKS)).respond_with(move |_: &Request| {
             let count = pages.fetch_add(1, Ordering::SeqCst);
             let (url, expiry) = if count == 0 {
                 let _ = page_sent.send(());
-                (stale_url.clone(), (chrono::Utc::now() + chrono::Duration::seconds(33)).to_rfc3339())
+                (stale_url.clone(), (chrono::Utc::now() + chrono::Duration::seconds(40)).to_rfc3339())
             } else {
                 (fresh_url.clone(), "2099-01-01T00:00:00.000Z".to_string())
             };
@@ -356,10 +358,15 @@ fn run_cloudfetch_refresh(try_first: bool) -> Vec<Request> {
             .recv_timeout(Duration::from_secs(10))
             .expect("execute-time link prefetch");
         if try_first {
-            let ready = try_next(stream, 222);
-            for _ in 0..(2 - usize::from(ready)) {
-                next(stream, 333, true);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !try_next(stream, 222) {
+                assert!(
+                    Instant::now() < deadline,
+                    "first batch did not become ready"
+                );
+                std::thread::sleep(Duration::from_millis(10));
             }
+            next(stream, 333, true);
         } else {
             next(stream, 222, true);
             next(stream, 333, true);
