@@ -1421,7 +1421,9 @@ mod tests {
         let body = reqwest::Body::wrap_stream(futures::stream::once(async {
             Err::<Bytes, _>(local_error(std::io::ErrorKind::Other.into(), "source"))
         }));
-        let error = Client::new()
+        let client =
+            DatabricksHttpClient::storage_client(&HttpClientConfig::default(), None).unwrap();
+        let error = client
             .put(server.uri())
             .body(body)
             .send()

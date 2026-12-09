@@ -29,7 +29,10 @@ enum CertificateFailure {
     Expired,
 }
 
-fn test_client(config: HttpClientConfig, overall_timeout: Duration) -> DatabricksHttpClient {
+pub(super) fn test_client(
+    config: HttpClientConfig,
+    overall_timeout: Duration,
+) -> DatabricksHttpClient {
     let retry = RetryConfig {
         max_retries: 2,
         min_wait: Duration::from_millis(1),
@@ -139,7 +142,7 @@ async fn assert_certificate_failure(failure: CertificateFailure) {
             _ => server_params.signed_by(&server_key, &issuer).unwrap(),
         };
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -291,7 +294,7 @@ async fn trusted_chain_completes_with_revocation_off() {
         .signed_by(&server_key, &issuer)
         .unwrap();
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

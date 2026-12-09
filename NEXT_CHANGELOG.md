@@ -44,17 +44,10 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
-- Proxy credentials are redacted from proxy URLs in errors, logs and `Debug`
-  output.
-- `Error` and `ResultManifest` have new public fields (`local_error`,
-  `is_volume_operation`). Code that builds them with struct literals must set them.
-
 ### Updated
 
 ### Fixed
 
-- The C ABI and shared telemetry runtime threads now block SIGPIPE. A TLS write after a peer reset no longer kills a host that doesn't ignore SIGPIPE, such as a Go program linking the C ABI; the write fails with `EPIPE` and the request reports the connection error instead.
-- The Rust ADBC driver's own runtime threads now block SIGPIPE too, so a Go program loading the driver through a cgo driver manager isn't killed by a write after a peer reset. Caller-injected runtimes are unchanged.
 
 ---
 *Note: When making changes, please add your change under the appropriate
