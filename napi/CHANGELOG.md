@@ -19,7 +19,7 @@ they ship on independent cadences.
 No changes to the Node.js binding since `v1.6.0`. The version bumps in
 lockstep with the Python binding, which re-releases as `v1.7.0` after
 `v1.6.0` was yanked from PyPI; see the
-[Python changelog](../pyo3/CHANGELOG.md).
+[Python changelog](https://github.com/databricks/databricks-sql-kernel/blob/main/pyo3/CHANGELOG.md).
 
 ## [v1.6.0] - 2026-12-07
 
