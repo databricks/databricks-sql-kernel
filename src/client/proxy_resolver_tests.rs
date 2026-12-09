@@ -222,7 +222,7 @@ async fn socks(mut s: TcpStream, log: &Mutex<Log>) -> Option<TcpStream> {
     s.read_exact(&mut greeting).await.ok()?;
     let mut methods = vec![0; greeting[1] as usize];
     s.read_exact(&mut methods).await.ok()?;
-    let mut user = String::from("-");
+    let (mut user, mut pass) = (String::from("-"), String::from("-"));
     if methods.contains(&2) {
         s.write_all(&[5, 2]).await.ok()?;
         let mut version_and_len = [0u8; 2];
@@ -232,6 +232,7 @@ async fn socks(mut s: TcpStream, log: &Mutex<Log>) -> Option<TcpStream> {
         let mut password = vec![0; s.read_u8().await.ok()? as usize];
         s.read_exact(&mut password).await.ok()?;
         user = String::from_utf8_lossy(&name).into_owned();
+        pass = String::from_utf8_lossy(&password).into_owned();
         s.write_all(&[1, 0]).await.ok()?;
     } else {
         s.write_all(&[5, 0]).await.ok()?;
@@ -255,7 +256,7 @@ async fn socks(mut s: TcpStream, log: &Mutex<Log>) -> Option<TcpStream> {
     log.lock()
         .unwrap()
         .events
-        .push(format!("socks {target}:{port} user={user}"));
+        .push(format!("socks {target}:{port} user={user} pass={pass}"));
     s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
     Some(s)
 }
@@ -274,7 +275,14 @@ async fn http<S: AsyncRead + AsyncWrite + Unpin>(
         let line = head.lines().next().unwrap_or_default().to_string();
         let mut parts = line.split(' ');
         let (method, target) = (parts.next()?, parts.next()?.to_string());
-        let auth = header(&head, "proxy-authorization").is_some();
+        let credentials = header(&head, "proxy-authorization");
+        let auth = credentials.is_some();
+        if let Some(value) = credentials {
+            log.lock()
+                .unwrap()
+                .events
+                .push(format!("credentials {value}"));
+        }
         if method == "CONNECT" {
             log.lock()
                 .unwrap()
@@ -383,6 +391,9 @@ impl ResolveProxy for Rules {
             "creds.test" => route(format!("http://user:fake-secret@127.0.0.1:{proxy}")),
             "socks.test" => route(format!("socks5h://127.0.0.1:{socks}")),
             "socks-creds.test" => route(format!("socks5h://suser:fake-secret@127.0.0.1:{socks}")),
+            // Percent-encoded user info: `us@er` / `p:ss wd` and `s@user` / `p:w`.
+            "creds-enc.test" => route(format!("http://us%40er:p%3Ass%20wd@127.0.0.1:{proxy}")),
+            "socks-enc.test" => route(format!("socks5h://s%40user:p%3Aw@127.0.0.1:{socks}")),
             "long.test" => ProxyDecision::Refuse("x".repeat(5000)),
             "badscheme.test" => route("socks4x://127.0.0.1:1".into()),
             "ftp.test" => route(format!("ftp://127.0.0.1:{proxy}")),
@@ -885,17 +896,84 @@ async fn proxy_credentials_from_answer() {
             .count(&format!("connect creds.test:{port} auth=true")),
         1
     );
+    // The exact credential, not only its presence: Basic base64("user:fake-secret").
+    assert_eq!(
+        h.proxy.count("credentials Basic dXNlcjpmYWtlLXNlY3JldA=="),
+        2,
+        "{:?}",
+        h.proxy.events()
+    );
     h.get(&h.url("http", "socks-creds.test", "/c"))
         .await
         .unwrap();
     assert_eq!(
-        h.socks
-            .count(&format!("socks socks-creds.test:{port} user=suser")),
+        h.socks.count(&format!(
+            "socks socks-creds.test:{port} user=suser pass=fake-secret"
+        )),
         1,
         "{:?}",
         h.socks.events()
     );
     assert_eq!(h.direct.connections(), 0);
+}
+
+/// Percent-encoded user info in an answer is decoded before it is sent.
+#[tokio::test]
+async fn proxy_credentials_are_percent_decoded() {
+    let h = Harness::fast().await;
+    let port = h.direct.port;
+    h.get(&h.url("http", "creds-enc.test", "/c")).await.unwrap();
+    // Basic base64("us@er:p:ss wd").
+    assert_eq!(
+        h.proxy.count("credentials Basic dXNAZXI6cDpzcyB3ZA=="),
+        1,
+        "{:?}",
+        h.proxy.events()
+    );
+    h.get(&h.url("http", "socks-enc.test", "/c")).await.unwrap();
+    assert_eq!(
+        h.socks
+            .count(&format!("socks socks-enc.test:{port} user=s@user pass=p:w")),
+        1,
+        "{:?}",
+        h.socks.events()
+    );
+}
+
+/// The documented limit: a plain-http request redirected to a plain-http host
+/// behind a proxy with credentials reaches that proxy without them, because
+/// reqwest adds `Proxy-Authorization` only before the first hop.
+#[tokio::test]
+async fn redirect_to_a_credentialed_proxy_goes_without_credentials() {
+    let h = Harness::fast().await;
+    let port = h.direct.port;
+    let to_creds = h.url("http", "creds.test", "/after");
+    h.get(&h.url("http", "direct.test", &format!("/redir?to={to_creds}")))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.proxy
+            .count(&format!("proxy http://creds.test:{port}/after auth=false")),
+        1,
+        "{:?}",
+        h.proxy.events()
+    );
+    assert_eq!(h.proxy.count("credentials "), 0);
+}
+
+/// `{:?}` of a decision never prints the proxy credentials.
+#[test]
+fn decision_debug_hides_proxy_credentials() {
+    let text = format!(
+        "{:?} {:?} {:?}",
+        ProxyDecision::Proxy("http://user:fake-secret@proxy.test:3128/x".into()),
+        ProxyDecision::Direct,
+        ProxyDecision::Refuse("no route".into()),
+    );
+    assert_eq!(
+        text,
+        r#"Proxy("http://proxy.test:3128/x") Direct Refuse("no route")"#
+    );
 }
 
 /// A socks5h answer sends the host name to the proxy, which resolves it.

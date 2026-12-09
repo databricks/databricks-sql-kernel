@@ -46,6 +46,12 @@
 //! removes it only when the host or port changes. A plain-http redirect to
 //! another scheme on the same host and port is a different destination with
 //! its own route, so [`redirect_policy`] refuses it.
+//!
+//! One limit follows from the same reqwest behaviour: a plain-http request
+//! that is redirected to a plain-http host whose answer is an http proxy with
+//! credentials reaches that proxy without them, and the proxy answers 407.
+//! The request fails; nothing is sent to a wrong route. https destinations
+//! are not affected, because their credentials go on the CONNECT.
 
 use crate::kernel_error::Error;
 use crate::klog::warn;
@@ -79,7 +85,7 @@ pub(crate) fn redirect_policy() -> reqwest::redirect::Policy {
 }
 
 /// The host's answer for one destination.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum ProxyDecision {
     /// Connect to the destination directly.
     Direct,
@@ -88,6 +94,28 @@ pub(crate) enum ProxyDecision {
     Proxy(String),
     /// Do not connect; the reason becomes part of the request's error.
     Refuse(String),
+}
+
+/// `Debug` never prints a proxy URL's user info, which holds the proxy
+/// credentials.
+impl std::fmt::Debug for ProxyDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct => f.write_str("Direct"),
+            Self::Refuse(reason) => f.debug_tuple("Refuse").field(reason).finish(),
+            Self::Proxy(url) => {
+                let shown = match url.split_once("://") {
+                    Some((scheme, rest)) => {
+                        let (authority, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+                        format!("{scheme}://{host}{tail}")
+                    }
+                    None => "<not a URL>".to_string(),
+                };
+                f.debug_tuple("Proxy").field(&shown).finish()
+            }
+        }
+    }
 }
 
 /// Decides the route for a destination given as `scheme://host[:port]/`. It
