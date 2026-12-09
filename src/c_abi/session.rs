@@ -26,6 +26,7 @@
 //! `_rollback`, gated by `kernel_session_config_set_ignore_transactions`
 //! (default = ignore). Backed by the shared `Session` transaction methods.
 
+use super::http_callback::{HttpCallback, KernelHttpCallback, KernelHttpReleaseCallback};
 use super::{block_on_ffi, KernelStatusCode};
 use crate::config::{
     AuthConfig, ConnectionConfig, GeospatialResultRepresentation, HttpConfig, ProxyConfig,
@@ -332,6 +333,9 @@ pub struct KernelSessionConfig {
     /// lets the kernel use only its own defaults; `Some` lets the kernel fill
     /// any omitted fields it knows how to derive.
     driver_system_configuration: Option<DriverSystemConfiguration>,
+    /// Host HTTP callback (populated by `kernel_session_config_set_http_callback`).
+    /// `Some` sends every request of the session through the host.
+    http_callback: Option<HttpCallback>,
 }
 
 /// C-side proxy config captured from `kernel_session_config_set_proxy`.
@@ -431,6 +435,7 @@ pub unsafe extern "C" fn kernel_session_config_new(
         result: ResultConfig::default(),
         telemetry: TelemetryConfig::default(),
         driver_system_configuration: None,
+        http_callback: None,
     });
     std::ptr::write(out, Box::into_raw(config));
     KernelStatusCode::Success
@@ -771,6 +776,40 @@ pub unsafe extern "C" fn kernel_session_config_set_auth_external(
             release,
             user_data,
         }));
+        Ok(())
+    })
+}
+
+/// Send every HTTP request of the session through a host callback instead of
+/// the kernel's own client; see [`KernelHttpCallback`]. The kernel still builds
+/// each request (retries, backoff, auth, custom and org-id headers, the
+/// effective `User-Agent`, per-request deadlines) and calls `callback` once per
+/// attempt. The host owns TLS, proxying, connection pooling, redirects and
+/// compression, so the kernel's TLS and proxy settings do not apply. Volume
+/// file transfers and Azure tenant discovery fail with `InvalidArgument` while
+/// a callback is set. Last call wins.
+///
+/// `release`, if non-null, is called exactly once with `user_data` when the
+/// kernel no longer needs it (see [`KernelHttpReleaseCallback`]). If this call
+/// fails, `release` is not called and the caller keeps `user_data`.
+///
+/// # Safety
+/// `config` must be a live config handle. `callback` and `release` must be
+/// safe to call from any thread with `user_data` until `release` runs.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_http_callback(
+    config: *mut KernelSessionConfig,
+    callback: Option<KernelHttpCallback>,
+    release: Option<KernelHttpReleaseCallback>,
+    user_data: *mut c_void,
+) -> KernelStatusCode {
+    // Built only after the checks pass, so a rejected call never runs `release`
+    // and the caller keeps `user_data`. Replacing a callback drops (and
+    // releases) the previous one.
+    set_on_config(config, |c| {
+        let callback = callback
+            .ok_or_else(|| Error::invalid_argument().message("callback must not be null"))?;
+        c.http_callback = Some(HttpCallback::new(callback, release, user_data));
         Ok(())
     })
 }
@@ -1950,7 +1989,11 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
         result,
         telemetry,
         driver_system_configuration,
+        http_callback,
     } = config;
+    // Dropping the session's last HTTP client drops the last `Arc`, which runs `release`.
+    let host_sender = http_callback
+        .map(|callback| crate::client::host_http::HostSender::new(std::sync::Arc::new(callback)));
 
     block_on_ffi(move || {
         Box::pin(async move {
@@ -2001,14 +2044,17 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                 || request_timeout.is_some()
                 || max_connections.is_some()
                 || retry.is_some()
+                || host_sender.is_some()
             {
-                builder = builder.http(merge_http_config(
+                let mut http = merge_http_config(
                     custom_headers,
                     sea_response_compression_enabled,
                     request_timeout,
                     max_connections,
                     retry,
-                ));
+                );
+                http.host_sender = host_sender;
+                builder = builder.http(http);
             }
 
             // Programmatic proxy (env-var behaviour preserved when unset).

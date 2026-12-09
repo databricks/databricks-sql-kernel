@@ -27,8 +27,10 @@
  */
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "databricks_kernel.h"
 
@@ -567,12 +569,163 @@ static void test_executed_null_handle_rejected(void) {
   CHECK(n == -1, "num_modified_rows(NULL exec) → -1");
 }
 
+/* Host HTTP callback. The callback serves CreateSession and DELETE itself, so a
+ * session opens against an unroutable host with no network I/O. */
+/* The counters are written on kernel threads (the callback and its release)
+ * and read on the test thread, so they are atomic. */
+typedef struct {
+  atomic_int calls;
+  atomic_int releases;
+  const char* mode;     /* "serve", "fail" or "crlf" */
+  atomic_int saw_create; /* CreateSession arrived with method, URL, auth, body and deadline */
+} HttpProbe;
+
+static int32_t probe_http(void* user_data, const KernelHttpRequest* request,
+                          KernelHttpResponse* response) {
+  HttpProbe* probe = (HttpProbe*)user_data;
+  probe->calls++;
+  if (strcmp(probe->mode, "fail") == 0) {
+    (void)kernel_http_response_set_error(response, KernelHttpErrorKind_Tls,
+                                         "probe transport says no");
+    return 1;
+  }
+  const char* method = kernel_http_request_method(request);
+  const char* url = kernel_http_request_url(request);
+  size_t body_len = 0;
+  const uint8_t* body = kernel_http_request_body(request, &body_len);
+  int has_auth = 0;
+  for (size_t i = 0; i < kernel_http_request_header_count(request); i++) {
+    if (strcmp(kernel_http_request_header_name(request, i), "authorization") == 0 &&
+        strcmp(kernel_http_request_header_value(request, i), "Bearer dapi-not-a-real-token") == 0) {
+      has_auth = 1;
+    }
+  }
+  const char* sessions = "/api/2.0/sql/warehouses/wh123/sessions";
+  size_t url_len = strlen(url), suffix_len = strlen(sessions);
+  if (strcmp(method, "POST") == 0 && url_len >= suffix_len &&
+      strcmp(url + url_len - suffix_len, sessions) == 0) {
+    probe->saw_create = has_auth && body != NULL && body_len > 0 &&
+                        kernel_http_request_header_name(request, 1000) == NULL &&
+                        kernel_http_request_timeout_ms(request) > 0;
+    (void)kernel_http_response_set_status(response, 200);
+    if (strcmp(probe->mode, "crlf") == 0) {
+      (void)kernel_http_response_add_header(response, "x-probe", "a\r\nX-Injected: 1");
+    }
+    (void)kernel_http_response_add_header(response, "Content-Type", "application/json");
+    const char* part1 = "{\"session_id\":";
+    const char* part2 = "\"sess-c\"}";
+    (void)kernel_http_response_write_body(response, (const uint8_t*)part1, strlen(part1));
+    (void)kernel_http_response_write_body(response, (const uint8_t*)part2, strlen(part2));
+    return 0;
+  }
+  (void)kernel_http_response_set_status(response, 200);
+  (void)kernel_http_response_write_body(response, (const uint8_t*)"{}", 2);
+  return 0;
+}
+
+static void http_probe_release(void* user_data) { ((HttpProbe*)user_data)->releases++; }
+
+static void wait_for_release(HttpProbe* probe) {
+  struct timespec pause = {0, 20 * 1000 * 1000};
+  for (int i = 0; i < 250 && probe->releases == 0; i++) {
+    nanosleep(&pause, NULL);
+  }
+}
+
+static KernelSessionConfig* http_probe_config(HttpProbe* probe) {
+  KernelSessionConfig* config = NULL;
+  (void)kernel_session_config_new(&config);
+  (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
+  (void)kernel_session_config_set_auth_pat(config, "dapi-not-a-real-token");
+  KernelStatusCode rc =
+      kernel_session_config_set_http_callback(config, probe_http, http_probe_release, probe);
+  CHECK(rc == KernelStatusCode_Success, "set_http_callback succeeds");
+  return config;
+}
+
+static void test_http_callback(void) {
+  KernelSessionConfig* config = NULL;
+  HttpProbe probe = {0, 0, "serve", 0};
+
+  /* Rejected calls never take ownership of user_data. */
+  KernelStatusCode rc =
+      kernel_session_config_set_http_callback(NULL, probe_http, http_probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_http_callback(NULL cfg) → InvalidArgument");
+  (void)kernel_session_config_new(&config);
+  rc = kernel_session_config_set_http_callback(config, NULL, http_probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "set_http_callback(NULL callback) → InvalidArgument");
+  CHECK(probe.releases == 0, "rejected set_http_callback does not release user_data");
+
+  /* Replacing the callback releases it once; freeing the config releases the new one. */
+  HttpProbe second = {0, 0, "serve", 0};
+  (void)kernel_session_config_set_http_callback(config, probe_http, http_probe_release, &probe);
+  rc = kernel_session_config_set_http_callback(config, probe_http, http_probe_release, &second);
+  CHECK(rc == KernelStatusCode_Success && probe.releases == 1,
+        "a later set_http_callback releases the previous user_data once");
+  kernel_session_config_free(config);
+  CHECK(second.releases == 1 && probe.releases == 1 && probe.calls + second.calls == 0,
+        "freeing an unopened config releases once, with no call");
+
+  /* A session opens through the callback against an unroutable host. */
+  probe = (HttpProbe){0, 0, "serve", 0};
+  kernel_session_t* session = NULL;
+  rc = kernel_session_open(http_probe_config(&probe), &session);
+  CHECK(rc == KernelStatusCode_Success && session != NULL,
+        "session opens with every request served by the callback");
+  CHECK(probe.saw_create, "CreateSession reached the callback with auth, body and a deadline");
+  CHECK(probe.releases == 0, "user_data is kept while the session is open");
+  if (session != NULL) {
+    (void)kernel_session_close(session);
+  }
+  wait_for_release(&probe);
+  CHECK(probe.releases == 1, "closing the session releases user_data once");
+
+  /* A failing callback fails the open with its message, once, without retry. */
+  probe = (HttpProbe){0, 0, "fail", 0};
+  session = NULL;
+  rc = kernel_session_open(http_probe_config(&probe), &session);
+  CHECK(rc == KernelStatusCode_NetworkError && session == NULL,
+        "failing callback → NetworkError");
+  KernelError err;
+  memset(&err, 0, sizeof(err));
+  CHECK(kernel_get_last_error(&err) && err.message != NULL &&
+            strstr(err.message, "probe transport says no") != NULL && !err.retryable,
+        "open error carries the callback's message; TLS failures are not retryable");
+  CHECK(probe.calls == 1, "a TLS failure is not retried");
+  wait_for_release(&probe);
+  CHECK(probe.releases == 1, "failed open releases user_data once");
+
+  /* A response header with CR/LF fails the request and is never echoed. */
+  probe = (HttpProbe){0, 0, "crlf", 0};
+  session = NULL;
+  rc = kernel_session_open(http_probe_config(&probe), &session);
+  CHECK(rc != KernelStatusCode_Success && session == NULL, "CR/LF response header fails open");
+  memset(&err, 0, sizeof(err));
+  CHECK(kernel_get_last_error(&err) && err.message != NULL &&
+            strstr(err.message, "invalid response") != NULL &&
+            strstr(err.message, "X-Injected") == NULL,
+        "CR/LF rejection names the invalid response without echoing the value");
+  wait_for_release(&probe);
+  CHECK(probe.releases == 1, "CR/LF failure releases user_data once");
+
+  /* Accessors and setters are NULL- and bounds-checked. */
+  CHECK(kernel_http_request_method(NULL) == NULL && kernel_http_request_url(NULL) == NULL &&
+            kernel_http_request_header_count(NULL) == 0 &&
+            kernel_http_request_header_name(NULL, 0) == NULL &&
+            kernel_http_request_timeout_ms(NULL) == 0,
+        "request accessors tolerate NULL");
+  CHECK(kernel_http_response_set_status(NULL, 200) == KernelStatusCode_InvalidArgument,
+        "response_set_status(NULL) → InvalidArgument");
+}
+
 int main(void) {
   test_config_lifecycle();
   test_null_guards();
   test_open_requires_connection_and_auth();
   test_open_unreachable_host_errors();
   test_auth_external_setter();
+  test_http_callback();
   test_http_path_and_m2m_setters();
   test_port_setter();
   test_setter_null_arg_rejected();

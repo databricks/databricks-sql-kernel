@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::circuit_breaker::maybe_wrap_exporter;
+use super::circuit_breaker::{maybe_wrap_exporter, maybe_wrap_exporter_unshared};
 use super::databricks::{DatabricksTelemetryExporter, TelemetryEndpoint};
 use super::exporter::TelemetryExporter;
 use super::manager::{TelemetryClientLease, TelemetryClientManager};
@@ -329,7 +329,21 @@ fn exporter_for_config(
 ) -> (Arc<dyn TelemetryExporter>, bool) {
     // The circuit breaker follows the client cache key, so sessions with different revocation
     // modes to one host get separate breakers.
+    // A session whose requests go through a host HTTP sender gets its own
+    // unmanaged telemetry client: a cached per-host client keeps the HTTP client
+    // of the session that created it, so sharing it would send one session's
+    // telemetry through another session's transport. For the same reason it gets
+    // a breaker of its own: a failing host transport must not stop telemetry for
+    // any other session, with or without a host transport.
+    let host_sender = http_client.host_sender().is_some();
     let breaker_key = telemetry_cache_key(&connection.host, http_client.revocation());
+    let wrap = |exporter: Arc<dyn TelemetryExporter>| {
+        if host_sender {
+            maybe_wrap_exporter_unshared(&connection.host, config, exporter)
+        } else {
+            maybe_wrap_exporter(&connection.host, &breaker_key, config, exporter)
+        }
+    };
     #[cfg(test)]
     {
         if let Some(exporter) = config.exporter.clone() {
@@ -337,25 +351,17 @@ fn exporter_for_config(
             // parallel tests commonly reuse the same mock host with different
             // capturing exporters, and cache reuse would route events to the
             // exporter from whichever test created the host client first.
-            return (
-                maybe_wrap_exporter(&connection.host, &breaker_key, config, exporter),
-                true,
-            );
+            return (wrap(exporter), true);
         }
     }
 
     (
-        maybe_wrap_exporter(
+        wrap(Arc::new(DatabricksTelemetryExporter::new(
             &connection.host,
-            &breaker_key,
-            config,
-            Arc::new(DatabricksTelemetryExporter::new(
-                &connection.host,
-                http_client,
-                TelemetryEndpoint::Authenticated,
-            )),
-        ),
-        false,
+            http_client,
+            TelemetryEndpoint::Authenticated,
+        ))),
+        host_sender,
     )
 }
 

@@ -23,6 +23,7 @@
 //! - Configurable timeouts
 
 use crate::auth::AuthProvider;
+use crate::client::host_http::{HostErrorKind, HostSender, SendError};
 use crate::client::retry::{
     calculate_backoff, is_certificate_verification_failure, is_socks_authentication_failure,
     RequestCategory, RequestType, RetryConfig, RetryStrategy,
@@ -470,6 +471,9 @@ pub struct DatabricksHttpClient {
     auth_provider: OnceLock<Arc<dyn AuthProvider>>,
     retry_configs: HashMap<RequestCategory, RetryConfig>,
     revocation: Option<bool>,
+    /// When set, the host performs every request this client sends instead of
+    /// `client` (see [`crate::client::host_http`]).
+    host_sender: Option<HostSender>,
 }
 
 impl DatabricksHttpClient {
@@ -609,7 +613,40 @@ impl DatabricksHttpClient {
             auth_provider: OnceLock::new(),
             retry_configs,
             revocation,
+            host_sender: None,
         })
+    }
+
+    /// Route every request this client sends through `sender` instead of the
+    /// kernel's reqwest client.
+    pub(crate) fn with_host_sender(mut self, sender: Option<HostSender>) -> Self {
+        self.host_sender = sender;
+        self
+    }
+
+    /// The host sender, when the host performs this client's requests.
+    pub(crate) fn host_sender(&self) -> Option<&HostSender> {
+        self.host_sender.as_ref()
+    }
+
+    /// Send one built request once, through the host sender when one is set.
+    /// No retry, auth or header handling: callers build the full request.
+    pub(crate) async fn send_once(
+        &self,
+        request: Request,
+    ) -> std::result::Result<Response, SendError> {
+        match &self.host_sender {
+            Some(sender) => {
+                sender
+                    .send_reqwest(request, &self.config.user_agent, self.config.read_timeout)
+                    .await
+            }
+            None => self
+                .client
+                .execute(request)
+                .await
+                .map_err(SendError::Reqwest),
+        }
     }
 
     /// Build a `reqwest::Client` from `config` with the given redirect policy
@@ -973,6 +1010,14 @@ impl DatabricksHttpClient {
     /// `azure_tenant_id` (which skips discovery entirely). A single hop is
     /// sufficient for discovery, so no retry is attempted here.
     pub async fn first_redirect_location(&self, url: &str) -> Result<Option<String>> {
+        // The host sender has no "do not follow redirects" mode, and this probe
+        // must not bypass the host's transport.
+        if self.host_sender.is_some() {
+            return Err(super::host_http::unsupported_with_host_sender(
+                "Azure tenant discovery is not supported with a custom HTTP transport; \
+                 set the Azure tenant id explicitly",
+            ));
+        }
         let client = Self::build_reqwest_client(
             &self.config,
             reqwest::redirect::Policy::none(),
@@ -1126,7 +1171,7 @@ impl DatabricksHttpClient {
                 max_attempts
             );
 
-            match self.client.execute(request).await {
+            match self.send_once(request).await {
                 Ok(response) => {
                     let status = response.status();
 
@@ -1205,17 +1250,37 @@ impl DatabricksHttpClient {
                         format_args!("HTTP {}", status.as_u16()),
                     ));
                 }
-                Err(mut e) => {
-                    // reqwest's Display prints the request URL; a presigned URL's query is its credential.
-                    if let Some(url) = e.url_mut() {
-                        url.set_query(None);
-                    }
-                    let mut causes = super::error_chain(&e)
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>();
-                    causes.dedup();
-                    let error_message = causes.join(": ");
-                    if strategy.is_retryable_error(&e) && attempts < max_attempts {
+                Err(error) => {
+                    // `retryable`: whether the strategy retries this failure;
+                    // `permanent`: whether the final error is reported as not
+                    // retryable (certificate, SOCKS authentication or TLS failure).
+                    let (error_message, retryable, permanent) = match error {
+                        SendError::Reqwest(mut e) => {
+                            // reqwest's Display prints the request URL; a presigned URL's query is its credential.
+                            if let Some(url) = e.url_mut() {
+                                url.set_query(None);
+                            }
+                            let mut causes = super::error_chain(&e)
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>();
+                            causes.dedup();
+                            (
+                                causes.join(": "),
+                                strategy.is_retryable_error(&e),
+                                is_certificate_verification_failure(&e)
+                                    || is_socks_authentication_failure(&e),
+                            )
+                        }
+                        SendError::Host(ref host) => (
+                            error.to_string(),
+                            strategy.is_retryable_host_error(host.kind),
+                            matches!(host.kind, HostErrorKind::Tls | HostErrorKind::Permanent),
+                        ),
+                        // A response the kernel cannot accept is a host defect;
+                        // sending it again would not change it.
+                        SendError::InvalidResponse(_) => (error.to_string(), false, true),
+                    };
+                    if retryable && attempts < max_attempts {
                         let elapsed = start_time.elapsed();
                         let wait = calculate_backoff(config, attempts, None);
 
@@ -1253,15 +1318,12 @@ impl DatabricksHttpClient {
                         start_time.elapsed().as_secs_f64(),
                         error_message
                     );
-                    return Err(Error::network_error()
-                        .with_retryable(
-                            !is_certificate_verification_failure(&e)
-                                && !is_socks_authentication_failure(&e),
-                        )
-                        .message(format!(
+                    return Err(Error::network_error().with_retryable(!permanent).message(
+                        format!(
                             "HTTP request failed after {} attempts: {}",
                             attempts, error_message
-                        )));
+                        ),
+                    ));
                 }
             }
         }

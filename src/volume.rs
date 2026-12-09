@@ -125,6 +125,9 @@ pub(crate) struct Storage {
     idle_limit: Option<Duration>,
     cancellation: CancellationToken,
     runtime: tokio::runtime::Handle,
+    /// The session's requests go through a host HTTP sender, which cannot
+    /// carry Volume transfers: they fail before anything is sent.
+    host_sender: bool,
 }
 
 impl Storage {
@@ -143,7 +146,14 @@ impl Storage {
             idle_limit: idle_limit.filter(|limit| !limit.is_zero()),
             cancellation: CancellationToken::new(),
             runtime,
+            host_sender: false,
         }
+    }
+
+    /// Mark the session as using a host HTTP sender, so transfers are rejected.
+    pub(crate) fn with_host_sender(mut self, host_sender: bool) -> Self {
+        self.host_sender = host_sender;
+        self
     }
 
     pub(crate) fn transfer_state(
@@ -270,6 +280,13 @@ impl VolumeState {
         options: &VolumeOptions,
         input_bytes: Option<Bytes>,
     ) -> Result<Local> {
+        // Checked before the local file is touched or any client is built.
+        if self.storage.host_sender {
+            return Err(crate::client::host_http::unsupported_with_host_sender(
+                "Volume file transfers (PUT, GET and REMOVE) are not supported with a custom \
+                 HTTP transport",
+            ));
+        }
         let local = prepare(
             instruction.operation.clone(),
             options.allowed_paths.clone(),
@@ -1336,6 +1353,45 @@ mod tests {
         let error = run(&storage(0, None), put, dir.path()).await.unwrap_err();
         assert_eq!(error.http_status, Some(303));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// With a host HTTP sender, every Volume transfer fails before a local file
+    /// is touched or any client sends a request.
+    #[tokio::test]
+    async fn volume_transfer_rejected_with_host_sender() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"data").unwrap();
+        let destination = dir.path().join("destination");
+        for (name, batch) in [
+            ("PUT", instruction("PUT", &server.uri(), &source)),
+            ("GET", instruction("GET", &server.uri(), &destination)),
+            ("REMOVE", remove(&server.uri())),
+        ] {
+            let storage = Arc::new(
+                Storage::new(
+                    HttpClientConfig::default(),
+                    None,
+                    RetryConfig::default(),
+                    None,
+                    tokio::runtime::Handle::current(),
+                )
+                .with_host_sender(true),
+            );
+            let error = run(&storage, batch, dir.path()).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgument, "{name}");
+            assert!(
+                error
+                    .message
+                    .contains("Volume file transfers (PUT, GET and REMOVE) are not supported with a custom HTTP transport"),
+                "{name}: {}",
+                error.message
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), b"data");
     }
 
     #[tokio::test]

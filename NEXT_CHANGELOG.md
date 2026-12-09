@@ -11,6 +11,8 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- C ABI: `kernel_session_config_set_http_callback` lets a host perform every HTTP request of a session (SQL API, OAuth, CloudFetch, telemetry and feature flags) through its own transport. While it is set, Volume file transfers and Azure tenant discovery are rejected.
+
 ### Changed
 
 ### Updated
