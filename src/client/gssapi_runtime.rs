@@ -467,6 +467,17 @@ pub(crate) fn initial_token(target: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    /// Called by the tests that need MIT GSSAPI when it did not load. They skip
+    /// by default. With `KERNEL_REQUIRE_GSSAPI` set (CI does this) a missing
+    /// library fails the test, so the skip cannot hide a broken loader.
+    fn skip_without_gssapi(error: &str) {
+        assert!(
+            std::env::var_os("KERNEL_REQUIRE_GSSAPI").is_none(),
+            "KERNEL_REQUIRE_GSSAPI is set but MIT GSSAPI did not load: {error}"
+        );
+        eprintln!("skipped: {error}");
+    }
+
     #[test]
     fn missing_library_fails_with_an_install_hint() {
         let err = load(c"libdatabricks-no-such-gssapi.so.2")
@@ -483,11 +494,11 @@ mod tests {
 
     /// With the library present, a token for a principal in a realm that does
     /// not exist fails, and the error carries the major and minor status text.
-    /// Skipped where MIT Kerberos is not installed.
+    /// Skipped where MIT Kerberos is not installed, unless `KERNEL_REQUIRE_GSSAPI` is set.
     #[test]
     fn token_failure_reports_gssapi_status() {
         if let Err(e) = library() {
-            eprintln!("skipped: {e}");
+            skip_without_gssapi(&e);
             return;
         }
         let err = initial_token("HTTP/proxy.invalid@DATABRICKS-KERNEL-TEST.INVALID")
@@ -718,7 +729,7 @@ mod tests {
     #[test]
     fn cached_service_ticket_creates_sensitive_negotiate_header() {
         if let Err(error) = library() {
-            eprintln!("skipped: {error}");
+            skip_without_gssapi(&error);
             return;
         }
         if std::env::var_os(CACHE_TEST_CHILD).is_some() {

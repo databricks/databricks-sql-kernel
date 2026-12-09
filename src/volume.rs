@@ -171,13 +171,31 @@ impl Storage {
         self.cancellation.cancel();
     }
 
+    /// Each caller bounds its own wait for the first build by the request
+    /// timeout. `OnceCell` reruns a failed build for the next waiter, so
+    /// without this a stalled token would cost each concurrent caller a full
+    /// timeout in turn.
     async fn client(&self) -> Result<Client> {
-        let initial = self
-            .client
-            .get_or_try_init(|| {
+        let budget = self.config.read_timeout;
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            .checked_add(budget)
+            .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600));
+        let initial = tokio::time::timeout_at(
+            deadline,
+            self.client.get_or_try_init(|| {
                 DatabricksHttpClient::storage_client_async(&self.config, self.revocation)
-            })
-            .await?;
+            }),
+        )
+        .await
+        .map_err(|_| {
+            Error::timeout()
+                .message(format!(
+                    "Negotiate proxy authentication timed out: no token within the {budget:?} \
+                     request timeout"
+                ))
+                .with_retryable(false)
+        })??;
         Ok(self
             .negotiate_client
             .read()
@@ -369,11 +387,10 @@ impl VolumeState {
                 .map_err(|e| (e, None))?
             {
                 Ok(response) => break response,
-                Err(mut error) if negotiate && is_proxy_auth_required(&error) => {
+                Err(error) if negotiate && is_proxy_auth_required(&error) => {
                     if fresh_token {
-                        if let Some(url) = error.url_mut() {
-                            url.set_query(None);
-                        }
+                        // Like every other storage error, do not show the presigned URL.
+                        let error = error.without_url();
                         let mut causes = crate::client::error_chain(&error)
                             .map(ToString::to_string)
                             .collect::<Vec<_>>();
@@ -1397,6 +1414,41 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Unauthenticated);
         assert!(error.message.contains("no Kerberos credentials"));
         assert!(proxy.seen.lock().unwrap().connects.is_empty());
+    }
+
+    /// Concurrent first transfers wait on one stalled token build. Each caller's
+    /// wait is bounded by one request timeout, so all of them fail at about one
+    /// timeout, not one timeout apart.
+    #[tokio::test(flavor = "current_thread")]
+    async fn negotiate_stalled_token_fails_concurrent_transfers_within_one_timeout() {
+        let proxy = StubProxy::start(false, Duration::ZERO).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut config = negotiate_config(&proxy, &calls);
+        config.read_timeout = Duration::from_secs(1);
+        config.proxy.auth = ProxyAuth::NegotiateCallback(NegotiateTokenCallback::new({
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_secs(4));
+                Ok(b"tok".to_vec())
+            }
+        }));
+        let storage = storage_with_config(config, 0, None);
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let results = futures::future::join_all(
+            (0..3).map(|_| run(&storage, remove("https://origin.test/volume"), dir.path())),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        for result in results {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Timeout, "{}", error.message);
+        }
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "three waiters took {elapsed:?}; each should share one 1s budget"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

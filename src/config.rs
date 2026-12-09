@@ -1180,17 +1180,20 @@ pub enum ProxyAuth {
     /// Kerberos via MIT GSSAPI on Linux (`libgssapi_krb5.so.2`, loaded only
     /// when a token is needed). Non-Linux platforms link through cross-krb5:
     /// GSS.framework on macOS, SSPI on Windows, and system GSSAPI on other
-    /// Unix (including BSDs, illumos and Android). Uses the caller's ambient
-    /// credentials (credential cache or logon
-    /// session). No password, keytab or delegation. The target is
+    /// Unix (including BSDs, illumos and Android). Takes no password or
+    /// keytab setting and no delegation; it uses the ambient credentials
+    /// (the credential cache or Windows logon session), which may come from
+    /// a client keytab. The target is
     /// `<service>/<host>[@<realm>]`, by default `HTTP/<proxy host>` in the
-    /// default realm. On Unix the token is a raw Kerberos token,
-    /// which MIT and Heimdal acceptors (such as squid's
-    /// `negotiate_kerberos_auth`) accept under `Negotiate`; a proxy that
-    /// accepts only SPNEGO-wrapped tokens rejects it with 407. Windows sends
-    /// SPNEGO (the SSPI Negotiate package). Requires the `proxy-negotiate`
-    /// cargo feature; without it, `Session::open` rejects this variant as
-    /// unsupported.
+    /// default realm. The host is not canonicalized, so the proxy host in the
+    /// URL must be the service principal's fully qualified name. Every
+    /// platform sends a raw Kerberos token, which MIT and Heimdal acceptors
+    /// (such as squid's `negotiate_kerberos_auth`) accept under `Negotiate`;
+    /// a proxy that accepts only SPNEGO-wrapped tokens rejects it with 407.
+    /// That includes Windows, which requests Kerberos directly, not SSPI's
+    /// Negotiate package, so it fails closed instead of falling back to NTLM.
+    /// Requires the `proxy-negotiate` cargo feature; without it,
+    /// `Session::open` rejects this variant as unsupported.
     Negotiate {
         /// Service part of the target name. Default `HTTP`.
         service: Option<String>,

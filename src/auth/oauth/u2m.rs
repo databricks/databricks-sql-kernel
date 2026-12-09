@@ -45,7 +45,7 @@ use crate::auth::AuthProvider;
 use crate::client::http::DatabricksHttpClient;
 use crate::kernel_error::{Error, Result};
 use crate::util::runtime::block_on_in_runtime;
-use oauth2::basic::BasicClient;
+use oauth2::basic::{BasicClient, BasicErrorResponseType};
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, CsrfToken, HttpRequest, HttpResponse, PkceCodeChallenge,
     RedirectUrl, RefreshToken, RequestTokenError, Scope, TokenResponse, TokenUrl,
@@ -96,6 +96,16 @@ fn token_error_text<T: oauth2::ErrorResponse + 'static>(e: &RequestTokenError<Er
         RequestTokenError::Request(e) => e.message.clone(),
         other => other.to_string(),
     }
+}
+
+/// Whether the server answered a token request with `invalid_grant`, which
+/// means the refresh token is expired or revoked.
+fn is_invalid_grant(e: &RequestTokenError<Error, oauth2::basic::BasicErrorResponse>) -> bool {
+    matches!(
+        e,
+        RequestTokenError::ServerResponse(response)
+            if *response.error() == BasicErrorResponseType::InvalidGrant
+    )
 }
 
 /// Persist `token` to the on-disk cache, or do nothing when disk caching
@@ -502,12 +512,25 @@ impl AuthProvider for AuthorizationCodeProvider {
                                     // browser flow remains reachable only for a
                                     // genuine first connect (no cached token),
                                     // below.
-                                    let e = token_error_text(&e);
-                                    crate::klog::warn!("OAuth token refresh failed: {}", e);
-                                    return Err(Error::unauthenticated().message(format!(
-                                        "OAuth token refresh failed (refresh token expired or \
-                                         revoked); re-authentication required: {e}"
-                                    )));
+                                    // A transport or timeout failure keeps the
+                                    // kernel's own kind and message.
+                                    let e = match e {
+                                        RequestTokenError::Request(e) => return Err(e),
+                                        other => other,
+                                    };
+                                    let text = token_error_text(&e);
+                                    crate::klog::warn!("OAuth token refresh failed: {}", text);
+                                    return Err(Error::unauthenticated().message(
+                                        if is_invalid_grant(&e) {
+                                            format!(
+                                                "OAuth token refresh failed (refresh token \
+                                                 expired or revoked); re-authentication \
+                                                 required: {text}"
+                                            )
+                                        } else {
+                                            format!("OAuth token refresh failed: {text}")
+                                        },
+                                    ));
                                 }
                             }
                         }
@@ -574,13 +597,15 @@ impl AuthProvider for AuthorizationCodeProvider {
                         .set_pkce_verifier(pkce_verifier)
                         .request_async(&|request| send_token_request(&http_client, request))
                         .await
-                        .map_err(|e| {
-                            Error::unauthenticated()
+                        .map_err(|e| match e {
+                            // A transport or timeout failure keeps its kind and message.
+                            RequestTokenError::Request(e) => e,
+                            other => Error::unauthenticated()
                                 .message(format!(
                                     "U2M authorization code exchange failed: {}",
-                                    token_error_text(&e)
+                                    token_error_text(&other)
                                 ))
-                                .context("authorization code grant")
+                                .context("authorization code grant"),
                         })?;
 
                     // Convert to OAuthToken
@@ -844,6 +869,120 @@ mod tests {
         assert!(
             result.is_err(),
             "Should fail when falling back to browser flow in unit test"
+        );
+    }
+
+    /// The error from a refresh whose token request goes to `token_endpoint`.
+    /// Seeds an expired cached token with a refresh token, then reads the
+    /// provider's error. Browser flow is suppressed; a refresh failure must not
+    /// reach it.
+    async fn refresh_error(mock_server: &MockServer, token_endpoint: String) -> Error {
+        Mock::given(method("GET"))
+            .and(path("/oidc/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_endpoint": format!("{}/oidc/v1/authorize", mock_server.uri()),
+                "token_endpoint": token_endpoint,
+            })))
+            .mount(mock_server)
+            .await;
+        let scopes = vec!["all-apis".to_string(), "offline_access".to_string()];
+        let http_client = Arc::new(
+            DatabricksHttpClient::with_default_retry(HttpClientConfig::default())
+                .expect("Failed to create HTTP client"),
+        );
+        let cached_token = OAuthToken::new(
+            "expired-access-token".to_string(),
+            "Bearer".to_string(),
+            1,
+            Some("expired-refresh-token".to_string()),
+            scopes.clone(),
+        );
+        TokenCache::save(
+            &mock_server.uri(),
+            "test-client-id",
+            &scopes,
+            &cached_token,
+            TEST_CACHE_PASSPHRASE,
+        );
+        let mut provider = AuthorizationCodeProvider::new_with_full_config(
+            &mock_server.uri(),
+            "test-client-id",
+            &http_client,
+            scopes,
+            vec![0],
+            Duration::from_secs(5),
+            None,
+            Some(TEST_CACHE_PASSPHRASE.to_string()),
+        )
+        .await
+        .expect("Failed to create provider");
+        provider.suppress_browser();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        provider.get_auth_header().unwrap_err()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_invalid_grant_reports_expired_or_revoked() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oidc/v1/token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "Refresh token expired"
+            })))
+            .mount(&mock_server)
+            .await;
+        let error =
+            refresh_error(&mock_server, format!("{}/oidc/v1/token", mock_server.uri())).await;
+        assert_eq!(error.code, crate::ErrorCode::Unauthenticated);
+        assert!(
+            error.message.contains("expired or revoked"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_server_error_is_not_reported_as_expired() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oidc/v1/token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("gateway trouble"))
+            .mount(&mock_server)
+            .await;
+        let error =
+            refresh_error(&mock_server, format!("{}/oidc/v1/token", mock_server.uri())).await;
+        assert_eq!(error.code, crate::ErrorCode::Unauthenticated);
+        assert!(
+            error.message.starts_with("OAuth token refresh failed: "),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("expired or revoked"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_transport_failure_keeps_kernel_error() {
+        let mock_server = MockServer::start().await;
+        // Nothing listens on port 1, so the refresh request never gets a response.
+        let error =
+            refresh_error(&mock_server, "http://127.0.0.1:1/oidc/v1/token".to_string()).await;
+        assert_eq!(error.code, crate::ErrorCode::NetworkError);
+        assert!(
+            error.message.starts_with("token request failed"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("expired or revoked"),
+            "{}",
+            error.message
         );
     }
 

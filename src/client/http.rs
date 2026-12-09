@@ -840,6 +840,12 @@ impl DatabricksHttpClient {
             builder = builder.use_rustls_tls();
         }
 
+        // Negotiate tokens ride only on an https CONNECT. `send_once` refuses
+        // plain-HTTP requests, and this also covers requests made through `inner()`.
+        if !matches!(config.proxy.auth, crate::config::ProxyAuth::Default) {
+            builder = builder.https_only(true);
+        }
+
         // Apply TLS configuration
         if config.tls.enabled == Some(false) {
             builder = builder.https_only(false);

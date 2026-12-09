@@ -178,8 +178,10 @@ fn platform_token(target: &str) -> std::result::Result<Vec<u8>, String> {
 }
 
 /// Non-Linux platforms, linked through cross-krb5: macOS (GSS.framework),
-/// Windows (the SSPI Negotiate package), and system GSSAPI on other Unix
-/// (including BSDs, illumos and Android). Unix sends a raw Kerberos token.
+/// Windows (SSPI), and system GSSAPI on other Unix (including BSDs, illumos
+/// and Android). Every platform sends a raw Kerberos token. On Windows the
+/// Kerberos package is requested directly, not SSPI's Negotiate package,
+/// which may fall back to NTLM when no ticket is available.
 /// Ambient credentials (`None` principal); no delegation.
 #[cfg(all(
     feature = "proxy-negotiate",
@@ -187,9 +189,6 @@ fn platform_token(target: &str) -> std::result::Result<Vec<u8>, String> {
     any(unix, windows)
 ))]
 fn platform_token(target: &str) -> std::result::Result<Vec<u8>, String> {
-    #[cfg(windows)]
-    let flags = cross_krb5::InitiateFlags::NEGOTIATE_TOKEN;
-    #[cfg(not(windows))]
     let flags = cross_krb5::InitiateFlags::empty();
     let (_pending, token) =
         cross_krb5::ClientCtx::new(flags, None, target, None).map_err(|e| format!("{e:#}"))?;

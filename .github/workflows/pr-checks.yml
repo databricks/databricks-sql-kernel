@@ -135,6 +135,9 @@ jobs:
         run: cargo test --workspace
 
       - name: cargo test (proxy-negotiate)
+        # Makes the real-GSSAPI tests fail, not skip, when MIT Kerberos does not load.
+        env:
+          KERNEL_REQUIRE_GSSAPI: "1"
         run: cargo test --lib --features proxy-negotiate
 
   c-abi:

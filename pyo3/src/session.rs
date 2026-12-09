@@ -20,7 +20,9 @@
 //! they `block_on` the same pool without keeping the `Session`
 //! pyclass alive longer than the user keeps a reference.
 
-use crate::auth::{build_auth_config, build_external_auth_config, OAuthParams, ProviderLink};
+use crate::auth::{
+    build_auth_config, build_external_auth_config, owned_callable, OAuthParams, ProviderLink,
+};
 use crate::executed_async::ExecutedAsyncStatement;
 use crate::metadata::Metadata;
 use crate::runtime::KernelRuntime;
@@ -267,15 +269,16 @@ fn build_http_config(
 /// Explicit proxy from the `proxy_*` kwargs; `None` keeps the kernel's
 /// environment-variable proxy behaviour. `proxy_negotiate_token` is a
 /// zero-argument callable returning one raw SPNEGO/Kerberos token
-/// (`bytes`) for the proxy; the kernel calls it from a worker thread at
-/// session open and once more if the proxy answers a `CONNECT` with 407.
-/// If it raises or returns no token, the request fails closed.
+/// (`bytes`) for the proxy. The kernel calls it from a worker thread at
+/// session open, once more if the proxy answers a `CONNECT` with 407, and
+/// on every 407 rebuild, possibly concurrently from several threads. If it
+/// raises or returns no token, the request fails closed. The returned link
+/// keeps the callable visible to the cycle collector.
 fn build_proxy_config(
-    py: Python<'_>,
     url: Option<String>,
     bypass_hosts: Option<String>,
     negotiate_token: Option<Py<PyAny>>,
-) -> PyResult<Option<databricks_sql_kernel::ProxyConfig>> {
+) -> PyResult<(Option<databricks_sql_kernel::ProxyConfig>, ProviderLink)> {
     // The kernel ignores a bypass list without a proxy URL, so reject it here
     // rather than drop it silently.
     if url.is_none() && bypass_hosts.is_some() {
@@ -284,17 +287,20 @@ fn build_proxy_config(
         ));
     }
     if url.is_none() && bypass_hosts.is_none() && negotiate_token.is_none() {
-        return Ok(None);
+        return Ok((None, ProviderLink::default()));
     }
     let mut proxy = databricks_sql_kernel::ProxyConfig::default();
     proxy.url = url;
     proxy.bypass_hosts = bypass_hosts;
+    let mut link = ProviderLink::default();
     if let Some(callable) = negotiate_token {
-        if !callable.bind(py).is_callable() {
+        if !Python::attach(|py| callable.bind(py).is_callable()) {
             return Err(pyo3::exceptions::PyTypeError::new_err(
                 "proxy_negotiate_token must be a callable returning bytes",
             ));
         }
+        let (slot, owned) = owned_callable(callable)?;
+        link = owned;
         proxy.auth = databricks_sql_kernel::ProxyAuth::NegotiateCallback(
             databricks_sql_kernel::NegotiateTokenCallback::new(move || {
                 // The kernel can ask for a token after the interpreter has
@@ -303,6 +309,15 @@ fn build_proxy_config(
                 // instead of attaching during finalization, so fail closed.
                 // The error names no token bytes.
                 let attached = Python::try_attach(|py| {
+                    // Clone it out so the call runs without the lock held.
+                    let callable = slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|callable| callable.clone_ref(py))
+                        .ok_or_else(|| {
+                            "proxy_negotiate_token was released with its Session".to_string()
+                        })?;
                     let value = callable.call0(py).map_err(|e| e.to_string())?;
                     let value = value.bind(py);
                     let bytes = value
@@ -320,7 +335,7 @@ fn build_proxy_config(
             }),
         );
     }
-    Ok(Some(proxy))
+    Ok((Some(proxy), link))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -421,10 +436,11 @@ impl Session {
     /// list requires `proxy_url`: passing it alone raises `ValueError`.
     /// `proxy_negotiate_token` (requires `proxy_url`) authenticates to it
     /// with `Proxy-Authorization: Negotiate`: a zero-argument callable
-    /// returning one raw SPNEGO/Kerberos token as `bytes`, called at
-    /// session open and once more if the proxy answers 407. If it raises
-    /// or returns no token, the connection fails; it never falls back to
-    /// another proxy or a direct connection.
+    /// returning one raw SPNEGO/Kerberos token as `bytes`. It is called at
+    /// session open, for the Volume client, and on every proxy 407 rebuild,
+    /// possibly concurrently from several threads. If it raises or returns
+    /// no token, the connection fails; it never falls back to another proxy
+    /// or a direct connection.
     ///
     /// Retry/backoff: all optional, default to the kernel's built-in
     /// policy (1s/60s backoff, 6 total attempts, 900s budget) when
@@ -693,18 +709,19 @@ impl Session {
             token_cache_enabled,
             token_cache_passphrase,
         };
-        let (auth_config, header_provider) = match (resolved_auth_type.as_str(), header_provider) {
-            ("external", provider) => build_external_auth_config(provider)?,
-            (_, Some(_)) => {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "header_provider requires auth_type='external'",
-                ))
-            }
-            (_, None) => (
-                build_auth_config(&resolved_auth_type, access_token, oauth)?,
-                ProviderLink::default(),
-            ),
-        };
+        let (auth_config, mut header_provider) =
+            match (resolved_auth_type.as_str(), header_provider) {
+                ("external", provider) => build_external_auth_config(provider)?,
+                (_, Some(_)) => {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "header_provider requires auth_type='external'",
+                    ))
+                }
+                (_, None) => (
+                    build_auth_config(&resolved_auth_type, access_token, oauth)?,
+                    ProviderLink::default(),
+                ),
+            };
 
         // Build a TLS config only when the caller relaxed or extended
         // the secure default — otherwise leave the builder on its
@@ -727,8 +744,9 @@ impl Session {
             None
         };
 
-        let proxy_config =
-            build_proxy_config(py, proxy_url, proxy_bypass_hosts, proxy_negotiate_token)?;
+        let (proxy_config, negotiate_link) =
+            build_proxy_config(proxy_url, proxy_bypass_hosts, proxy_negotiate_token)?;
+        header_provider.absorb(negotiate_link);
 
         // Build an HttpConfig only when the caller tuned the request timeout,
         // retry/backoff, or supplied custom headers; otherwise leave the
