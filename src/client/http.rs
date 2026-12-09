@@ -25,7 +25,7 @@
 use crate::auth::AuthProvider;
 use crate::client::retry::{
     calculate_backoff, is_certificate_verification_failure, is_socks_authentication_failure,
-    RequestCategory, RequestType, RetryConfig, RetryStrategy,
+    retry_wait_within_budget, RequestCategory, RequestType, RetryConfig, RetryStrategy,
 };
 use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
@@ -1161,7 +1161,12 @@ impl DatabricksHttpClient {
                         && attempts < max_attempts
                     {
                         let elapsed = start_time.elapsed();
-                        let wait = calculate_backoff(config, attempts, retry_after.as_deref());
+                        let wait = retry_wait_within_budget(
+                            config,
+                            attempts,
+                            retry_after.as_deref(),
+                            elapsed,
+                        );
 
                         // Check overall timeout: don't start a retry that will time out
                         if elapsed + wait > config.overall_timeout {

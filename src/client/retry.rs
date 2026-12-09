@@ -124,7 +124,7 @@ pub struct RetryConfig {
     pub override_retryable_codes: Option<HashSet<u16>>,
 
     /// Extra HTTP codes that non-idempotent requests (ExecuteStatement) also
-    /// retry. Codes that idempotent requests never retry are ignored here.
+    /// retry. 400, 401, 403, 404 and 501 are ignored here.
     pub non_idempotent_retry_codes: HashSet<u16>,
 
     /// Retry an HTTP error response only when it carries `Retry-After`.
@@ -216,6 +216,11 @@ const IDEMPOTENT_NON_RETRYABLE: &[u16] = &[
 /// CloudFetch and Telemetry requests still retry it.
 const SQL_API_NON_RETRYABLE: &[u16] = &[501];
 
+/// Codes a caller cannot opt ExecuteStatement into retrying through
+/// `non_idempotent_retry_codes`. The same five the Python connector's Thrift
+/// path never retries, so a listed 409 or 412 is retried on both paths.
+const NON_IDEMPOTENT_OPT_IN_EXCLUDED: &[u16] = &[400, 401, 403, 404, 501];
+
 /// Whether `status` is a rejection that idempotent requests never retry,
 /// ignoring any per-session `override_retryable_codes`. The token-endpoint
 /// error classifier shares it, so SQL-API-only codes stay out of it.
@@ -281,11 +286,12 @@ impl RetryStrategy {
             // - 429: always retryable (rate-limited = request was not executed)
             // - 503: only retryable with Retry-After header (ambiguous whether
             //   processing started; require explicit server signal)
-            // - codes the caller opted into, unless no request may retry them
+            // - codes the caller opted into, except the few no opt-in covers
             RequestIdempotency::NonIdempotent => {
                 code == 429
                     || (code == 503 && has_retry_after)
-                    || (self.non_idempotent_codes.contains(&code) && !self.never_retries(code))
+                    || (self.non_idempotent_codes.contains(&code)
+                        && !NON_IDEMPOTENT_OPT_IN_EXCLUDED.contains(&code))
             }
         }
     }
@@ -527,6 +533,31 @@ pub fn calculate_backoff(
     let jitter_hi = (base_ms.saturating_mul(25) / 100).max(jitter_lo + 1);
     let jitter_ms = rand::rng().random_range(jitter_lo..=jitter_hi);
     base_wait.saturating_add(Duration::from_millis(jitter_ms))
+}
+
+/// The wait before the next attempt after an HTTP error response, `elapsed`
+/// into the retry budget.
+///
+/// [`calculate_backoff`] plus one rule: jitter never pushes a server
+/// `Retry-After` that fits the remaining budget over it. Without this, a
+/// `Retry-After` just under the budget (29 s with a 30 s budget) would always
+/// be refused by the caller's budget check.
+pub(crate) fn retry_wait_within_budget(
+    config: &RetryConfig,
+    attempt: u32,
+    retry_after_header: Option<&str>,
+    elapsed: Duration,
+) -> Duration {
+    let wait = calculate_backoff(config, attempt, retry_after_header);
+    let Some(server_wait) = retry_after_header.and_then(parse_retry_after) else {
+        return wait;
+    };
+    let remaining = config.overall_timeout.saturating_sub(elapsed);
+    if server_wait.max(config.min_wait) <= remaining {
+        wait.min(remaining)
+    } else {
+        wait
+    }
 }
 
 /// Parse the `Retry-After` header value.
@@ -1217,6 +1248,30 @@ mod tests {
     }
 
     #[test]
+    fn test_jitter_does_not_refuse_a_retry_after_that_fits_the_budget() {
+        let config = RetryConfig {
+            overall_timeout: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let elapsed = Duration::from_millis(500);
+        let remaining = config.overall_timeout - elapsed;
+        // 29 s fits the 29.5 s left: the wait is at least the server's and
+        // within the budget on every draw, so the caller retries.
+        for _ in 0..50 {
+            let wait = retry_wait_within_budget(&config, 1, Some("29"), elapsed);
+            assert!(wait >= Duration::from_secs(29), "{wait:?}");
+            assert!(wait <= remaining, "{wait:?}");
+        }
+        // A wait that does not fit is still over the budget and is refused.
+        let wait = retry_wait_within_budget(&config, 1, Some("30"), elapsed);
+        assert!(wait > remaining, "{wait:?}");
+        // Without Retry-After the backoff is unchanged.
+        let wait = retry_wait_within_budget(&config, 1, None, elapsed);
+        assert!(wait >= Duration::from_millis(2_100), "{wait:?}");
+        assert!(wait <= Duration::from_millis(2_500), "{wait:?}");
+    }
+
+    #[test]
     fn test_idempotent_strategy_does_not_retry_501() {
         let config = RetryConfig::default();
         for request_type in [
@@ -1254,15 +1309,23 @@ mod tests {
     #[test]
     fn test_non_idempotent_retry_codes_extend_execute_statement_only() {
         let config = RetryConfig {
-            non_idempotent_retry_codes: [502, 400, 404, 501].into_iter().collect(),
+            non_idempotent_retry_codes: [502, 400, 401, 403, 404, 501, 405, 409, 412]
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
         let execute = RetryStrategy::for_request(RequestType::ExecuteStatement, &config);
         assert!(execute.is_retryable_status(StatusCode::BAD_GATEWAY, false));
-        // Listed codes that SQL API requests never retry stay non-retryable.
+        // The five codes no opt-in covers stay non-retryable.
         assert!(!execute.is_retryable_status(StatusCode::BAD_REQUEST, false));
+        assert!(!execute.is_retryable_status(StatusCode::UNAUTHORIZED, false));
+        assert!(!execute.is_retryable_status(StatusCode::FORBIDDEN, false));
         assert!(!execute.is_retryable_status(StatusCode::NOT_FOUND, false));
         assert!(!execute.is_retryable_status(StatusCode::NOT_IMPLEMENTED, false));
+        // Other listed 4xx codes are retried, as on the connector's Thrift path.
+        assert!(execute.is_retryable_status(StatusCode::METHOD_NOT_ALLOWED, false));
+        assert!(execute.is_retryable_status(StatusCode::CONFLICT, false));
+        assert!(execute.is_retryable_status(StatusCode::PRECONDITION_FAILED, false));
         // Unlisted codes keep the default rule.
         assert!(!execute.is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR, false));
         assert!(execute.is_retryable_status(StatusCode::TOO_MANY_REQUESTS, false));

@@ -383,9 +383,7 @@ impl Session {
         crate::client::http::check_revocation_support(&http_client_config.tls, revocation)?;
         validate_revocation_endpoint_scheme(&config, revocation)?;
         let retry_configs = build_retry_configs_for_session(&config);
-        // The CloudFetch retry settings disable retries, so Volume transfers
-        // use the SQL ones.
-        let storage_retry = retry_configs[&RequestCategory::Sea].clone();
+        let storage_retry = storage_retry_config(&retry_configs);
         let http_client = Arc::new(
             DatabricksHttpClient::with_revocation(http_client_config, retry_configs, revocation)
                 .map_err(|e| {
@@ -1182,6 +1180,18 @@ fn build_proxy_config(proxy: Option<&ProxyConfig>) -> HttpProxyConfig {
 /// nominal budget (audit H05).
 const CLOUDFETCH_DOWNLOAD_BUDGET: Duration = Duration::from_secs(20);
 
+/// The retry config for Volume storage transfers. The CloudFetch settings
+/// disable retries, so storage uses the SQL API's counts, waits and budget,
+/// without the two rules that tune SQL API requests only.
+fn storage_retry_config(
+    retry_configs: &std::collections::HashMap<RequestCategory, RetryConfig>,
+) -> RetryConfig {
+    let mut storage = retry_configs[&RequestCategory::Sea].clone();
+    storage.non_idempotent_retry_codes.clear();
+    storage.require_retry_after = false;
+    storage
+}
+
 /// Build the per-category retry config for the HTTP client.
 ///
 /// `retry_non_idempotent_codes` and `retry_require_retry_after` tune only the
@@ -1938,6 +1948,28 @@ mod retry_config_tests {
         let auth = &configs[&RequestCategory::Auth];
         assert_eq!(auth.overall_timeout, Duration::from_secs(30));
         assert_eq!(auth.max_retries, 3);
+    }
+
+    #[test]
+    fn volume_storage_ignores_sql_api_retry_rules() {
+        let http = HttpConfig {
+            retry_non_idempotent_codes: [502].into_iter().collect(),
+            retry_require_retry_after: true,
+            retry_max_retries: 7,
+            ..HttpConfig::default()
+        };
+        let configs = build_retry_configs_for_session(&config_with_http(http));
+        let storage = storage_retry_config(&configs);
+        // The SQL API's counts and waits carry over; its two SQL-only rules do not.
+        assert_eq!(storage.max_retries, 7);
+        assert!(!storage.require_retry_after);
+        assert!(storage.non_idempotent_retry_codes.is_empty());
+        // A storage 503 without Retry-After is still retried.
+        let strategy = crate::client::retry::RetryStrategy::for_request(
+            crate::client::retry::RequestType::CloudFetchDownload,
+            &storage,
+        );
+        assert!(strategy.is_retryable_status(reqwest::StatusCode::SERVICE_UNAVAILABLE, false));
     }
 
     #[test]
