@@ -19,7 +19,7 @@
 //! module makes the storage request that row describes.
 
 use crate::client::http::{DatabricksHttpClient, HttpClientConfig};
-use crate::client::retry::{calculate_backoff, RequestType, RetryConfig, RetryStrategy};
+use crate::client::retry::{retry_wait_within_budget, RequestType, RetryConfig, RetryStrategy};
 use crate::kernel_error::{Error, LocalFileError, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
@@ -289,10 +289,12 @@ impl VolumeState {
                 Ok(()) => return Ok(local),
                 Err(failure) => failure,
             };
-            let wait = calculate_backoff(retry, attempt, retry_after.as_deref());
             // The retry budget runs from the first failure, so a long transfer that
             // is still making progress keeps the whole budget for a late failure.
             let waited = first_failure.get_or_insert_with(Instant::now).elapsed();
+            // As in the main HTTP loop: jitter never pushes a `Retry-After` that
+            // fits the remaining budget past it.
+            let wait = retry_wait_within_budget(retry, attempt, retry_after.as_deref(), waited);
             if !error.retryable
                 || attempt >= retry.max_retries
                 || waited.saturating_add(wait) > retry.overall_timeout
@@ -1322,6 +1324,41 @@ mod tests {
         let denied = instruction("GET", &format!("{}/denied", server.uri()), &destination);
         let error = run(&storage, denied, dir.path()).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::PermissionDenied);
+    }
+
+    /// A `Retry-After` that fits the retry budget is retried: jitter on top of
+    /// the server's wait (at least 50 ms) must not push it past the budget.
+    #[tokio::test]
+    async fn a_retry_after_that_fits_the_budget_is_retried() {
+        let server = MockServer::start().await;
+        Mock::given(path("/busy"))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "1"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/busy"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("recovered"))
+            .mount(&server)
+            .await;
+        let retry = RetryConfig {
+            max_retries: 1,
+            min_wait: Duration::ZERO,
+            max_wait: Duration::ZERO,
+            overall_timeout: Duration::from_millis(1040),
+            ..Default::default()
+        };
+        let storage = Arc::new(Storage::new(
+            HttpClientConfig::default(),
+            None,
+            retry,
+            None,
+            tokio::runtime::Handle::current(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("destination");
+        let busy = instruction("GET", &format!("{}/busy", server.uri()), &destination);
+        run(&storage, busy, dir.path()).await.unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"recovered");
     }
 
     #[tokio::test]
