@@ -41,6 +41,11 @@
 //! connection can never carry a request whose destination was refused, and a
 //! plain-http `Proxy-Authorization` header, which reqwest adds while preparing
 //! each request, never reaches the origin or another proxy.
+//!
+//! One limit: reqwest adds that header once, before the first hop, and on a
+//! redirect removes it only when the host or port changes. A plain-http
+//! redirect to another scheme on the same host and port (which no Databricks
+//! endpoint sends) would carry it to that hop's route.
 
 use crate::kernel_error::Error;
 use crate::klog::warn;

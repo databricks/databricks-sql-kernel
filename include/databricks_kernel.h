@@ -460,8 +460,9 @@ KernelStatusCode kernel_http_response_set_error(KernelHttpResponse* response, in
  * use, missing, set more than once or rejected by a setter, or when the
  * callback returns non-zero. Such a failure is the destination's cached
  * decision and is not retried; its error names the destination's origin and
- * the reason of that decision, cut to 1024 bytes (never the proxy URL), so the
- * reason must not contain credentials.
+ * the reason of that decision (never the proxy URL), so the reason must not
+ * contain credentials. A reason longer than 1024 bytes is cut to at most 1024
+ * bytes, at a UTF-8 character boundary, and ends with "...".
  *
  * The callback runs on the kernel's async workers, possibly concurrently, on
  * the connect path: it must be fast, must not block and must not call kernel
