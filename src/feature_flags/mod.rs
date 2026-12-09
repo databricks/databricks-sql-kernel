@@ -673,9 +673,9 @@ mod tests {
             Some(&b"Bearer test-token"[..])
         );
         assert!(header(&requests[0], "user-agent").is_some());
-        assert_eq!(
+        crate::client::host_http::assert_host_deadline(
             requests[0].timeout,
-            REQUEST_TIMEOUT.min(Duration::from_secs(60))
+            REQUEST_TIMEOUT.min(Duration::from_secs(60)),
         );
     }
 

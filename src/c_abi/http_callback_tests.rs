@@ -595,7 +595,7 @@ async fn http_callback_copies_request_and_response() {
     assert_eq!(seen.method, "PUT");
     assert_eq!(seen.url, "https://copy.invalid/a/b?c=d");
     assert_eq!(seen.body, b"request body");
-    assert_eq!(seen.timeout, Duration::from_millis(2500));
+    crate::client::host_http::assert_host_deadline(seen.timeout, Duration::from_millis(2500));
     let mut headers: Vec<_> = seen
         .headers
         .iter()
@@ -673,14 +673,18 @@ async fn http_callback_error_kinds_and_invalid_input() {
         (
             "tls kind",
             |r| unsafe {
-                let m = CString::new("certificate rejected").unwrap();
+                // The URL's user info and presigned query do not reach the error.
+                let m = CString::new(
+                    "certificate rejected for https://user:pw@storage.invalid/f?sig=SECRET#x",
+                )
+                .unwrap();
                 assert_eq!(
                     kernel_http_response_set_error(r, 3, m.as_ptr()),
                     KernelStatusCode::Success
                 );
                 1
             },
-            "custom HTTP transport TLS error: certificate rejected",
+            "custom HTTP transport TLS error: certificate rejected for https://storage.invalid/f",
         ),
         (
             "unknown kind",

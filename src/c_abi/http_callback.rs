@@ -19,7 +19,7 @@
 
 use super::KernelStatusCode;
 use crate::client::host_http::{
-    HostErrorKind, HostHttpError, HostHttpRequest, HostHttpResponse, HostHttpSender,
+    redact_urls, HostErrorKind, HostHttpError, HostHttpRequest, HostHttpResponse, HostHttpSender,
 };
 use crate::kernel_error::Error;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -338,7 +338,8 @@ pub unsafe extern "C" fn kernel_http_response_write_body(
 /// Describe why the callback is about to return non-zero. `kind` is one of the
 /// `KernelHttpErrorKind` values and decides the retry; `message` (may be NULL)
 /// becomes part of the request's error and is copied. Do not include
-/// credentials or presigned URLs.
+/// credentials; the kernel removes the user info, query and fragment of URLs
+/// in it.
 ///
 /// # Safety
 /// `response` must be the pointer passed to the running callback; `message`
@@ -358,8 +359,10 @@ pub unsafe extern "C" fn kernel_http_response_set_error(
             4 => Some(HostErrorKind::Permanent),
             _ => None,
         };
+        // The message reaches kernel errors and logs, so URLs in it lose their
+        // user info and query, as the kernel's own client's errors do.
         let message = c_bytes(message)
-            .map(|m| String::from_utf8_lossy(m).into_owned())
+            .map(|m| redact_urls(&String::from_utf8_lossy(m)))
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "the callback reported no detail".to_string());
         r.error = Some(HostHttpError {
