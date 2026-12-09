@@ -406,12 +406,16 @@ impl VolumeState {
                             None,
                         ));
                     }
-                    client = DatabricksHttpClient::storage_client_async(
-                        &self.storage.config,
-                        self.storage.revocation,
-                    )
-                    .await
-                    .map_err(|e| (e.with_retryable(false), None))?;
+                    client = self
+                        .idle_bounded(
+                            &mut progressed,
+                            DatabricksHttpClient::storage_client_async(
+                                &self.storage.config,
+                                self.storage.revocation,
+                            ),
+                        )
+                        .await
+                        .map_err(|e| (e.with_retryable(false), None))?;
                     fresh_token = true;
                 }
                 Err(error) => return Err((storage_error(error, strategy), None)),
@@ -1325,6 +1329,66 @@ mod tests {
         assert_negotiate_only(&seen);
         assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
         assert!(storage.negotiate_client.read().unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn negotiate_fresh_token_rebuild_obeys_volume_idle_limit() {
+        let proxy = StubProxy::start(true, Duration::ZERO).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (fresh_token_tx, fresh_token_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let mut config = negotiate_config(&proxy, &calls);
+        config.read_timeout = Duration::from_secs(5);
+        config.proxy.auth = ProxyAuth::NegotiateCallback(NegotiateTokenCallback::new({
+            let calls = calls.clone();
+            move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 2 {
+                    let _ = fresh_token_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2));
+                    let _ = finished_tx.send(());
+                }
+                Ok(format!("tok-{n}").into_bytes())
+            }
+        }));
+        let storage = storage_with_config(config, 0, Some(Duration::from_millis(100)));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let mut transfer = tokio::spawn(async move {
+            run(&storage, remove("https://origin.test/volume"), &root).await
+        });
+        tokio::task::spawn_blocking(move || {
+            fresh_token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        })
+        .await
+        .unwrap();
+
+        let started = Instant::now();
+        let bounded = tokio::time::timeout(Duration::from_secs(1), &mut transfer).await;
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        tokio::task::spawn_blocking(move || {
+            finished_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        })
+        .await
+        .unwrap();
+        let result = match bounded {
+            Ok(joined) => joined.unwrap(),
+            Err(_) => {
+                let _ = transfer.await;
+                panic!("fresh-token client rebuild should honor the idle limit");
+            }
+        };
+        let error = result.unwrap_err();
+        assert!(error.message.contains("made no progress"), "{error}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(proxy.seen.lock().unwrap().connects.len(), 1);
     }
 
     #[tokio::test]

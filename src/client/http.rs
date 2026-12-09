@@ -840,16 +840,18 @@ impl DatabricksHttpClient {
             builder = builder.use_rustls_tls();
         }
 
-        // Negotiate tokens ride only on an https CONNECT. `send_once` refuses
-        // plain-HTTP requests, and this also covers requests made through `inner()`.
+        // Negotiate tokens ride only on an HTTPS CONNECT. Keep the client HTTPS-only
+        // even when TLS is disabled; this also covers requests made through `inner()`.
         if !matches!(config.proxy.auth, crate::config::ProxyAuth::Default) {
             builder = builder.https_only(true);
         }
 
         // Apply TLS configuration
         if config.tls.enabled == Some(false) {
-            builder = builder.https_only(false);
-            warn!("TLS is disabled — connections will use plain HTTP");
+            if matches!(config.proxy.auth, crate::config::ProxyAuth::Default) {
+                builder = builder.https_only(false);
+            }
+            warn!("TLS is disabled — plain HTTP is permitted where proxy authentication allows");
         }
 
         // reqwest does not support accepting only self-signed certs while still
@@ -1866,6 +1868,31 @@ mod tests {
             config.user_agent,
             format!("DatabricksSQLKernel/{}", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[tokio::test]
+    async fn negotiate_proxy_stays_https_only_when_tls_is_disabled() {
+        let mut config = HttpClientConfig::default();
+        config.proxy.url = Some("http://127.0.0.1:9".to_string());
+        config.proxy.auth = crate::config::ProxyAuth::NegotiateCallback(
+            crate::config::NegotiateTokenCallback::new(|| Ok(b"token".to_vec())),
+        );
+        config.tls.enabled = Some(false);
+        let client = DatabricksHttpClient::build_reqwest_client(
+            &config,
+            reqwest::redirect::Policy::none(),
+            None,
+            Some(Duration::from_secs(1)),
+            None,
+        )
+        .unwrap();
+
+        let error = client
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .expect_err("Negotiate must reject plain HTTP before connecting");
+        assert!(error.is_builder(), "{error}");
     }
 
     #[tokio::test]
