@@ -24,6 +24,7 @@
 
 use crate::auth::AuthProvider;
 use crate::client::host_http::{HostErrorKind, HostSender, SendError};
+use crate::client::proxy_resolver::{self, ProxyResolver};
 use crate::client::retry::{
     calculate_backoff, is_certificate_verification_failure, is_socks_authentication_failure,
     RequestCategory, RequestType, RetryConfig, RetryStrategy,
@@ -113,7 +114,8 @@ fn http_error(status: u16, body: &str, context: impl std::fmt::Display) -> Error
 /// resolve the target host locally; `socks4a` and `socks5h` let the proxy
 /// resolve it. Bare `socks://` is rejected because drivers disagree on its
 /// DNS mode.
-const PROXY_URL_SCHEMES: &[&str] = &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+pub(super) const PROXY_URL_SCHEMES: &[&str] =
+    &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
 
 /// `url` with any `userinfo@` replaced by `***@`, for logs and errors.
 ///
@@ -474,6 +476,9 @@ pub struct DatabricksHttpClient {
     /// When set, the host performs every request this client sends instead of
     /// `client` (see [`crate::client::host_http`]).
     host_sender: Option<HostSender>,
+    /// When set, the host decides the route of every connection this client's
+    /// reqwest clients make (see [`crate::client::proxy_resolver`]).
+    proxy_resolver: Option<ProxyResolver>,
 }
 
 impl DatabricksHttpClient {
@@ -493,9 +498,21 @@ impl DatabricksHttpClient {
     /// makes. The policy is kept outside [`TlsConfig`], so that struct keeps its published
     /// shape.
     pub(crate) fn with_revocation(
+        config: HttpClientConfig,
+        retry_configs: HashMap<RequestCategory, RetryConfig>,
+        revocation: Option<bool>,
+    ) -> Result<Self> {
+        Self::with_proxy_resolver(config, retry_configs, revocation, None)
+    }
+
+    /// Like [`Self::with_revocation`], with the host deciding the route of every
+    /// connection when `proxy_resolver` is set. `config.proxy` must then have
+    /// no URL, and the proxy environment variables are not read.
+    pub(crate) fn with_proxy_resolver(
         mut config: HttpClientConfig,
         retry_configs: HashMap<RequestCategory, RetryConfig>,
         revocation: Option<bool>,
+        proxy_resolver: Option<ProxyResolver>,
     ) -> Result<Self> {
         // Fold any caller-supplied `User-Agent` custom header into the
         // effective UA, and remove it from `custom_headers` so it isn't
@@ -584,11 +601,16 @@ impl DatabricksHttpClient {
         // Follow redirects for normal traffic (reqwest's default policy).
         // `read_timeout` is a historical name; reqwest applies it as the
         // total deadline from connect through response-body completion.
+        let redirect = match proxy_resolver {
+            Some(_) => super::proxy_resolver::redirect_policy(),
+            None => reqwest::redirect::Policy::default(),
+        };
         let client = Self::build_reqwest_client(
             &config,
-            reqwest::redirect::Policy::default(),
+            redirect,
             revocation,
             Some(config.read_timeout),
+            proxy_resolver.as_ref(),
         )?;
 
         // Surface which TLS backend was compiled in so oncall debugging
@@ -614,6 +636,7 @@ impl DatabricksHttpClient {
             retry_configs,
             revocation,
             host_sender: None,
+            proxy_resolver,
         })
     }
 
@@ -627,6 +650,11 @@ impl DatabricksHttpClient {
     /// The host sender, when the host performs this client's requests.
     pub(crate) fn host_sender(&self) -> Option<&HostSender> {
         self.host_sender.as_ref()
+    }
+
+    /// The host proxy resolver, when the host decides this client's routes.
+    pub(crate) fn proxy_resolver(&self) -> Option<&ProxyResolver> {
+        self.proxy_resolver.as_ref()
     }
 
     /// Send one built request once, through the host sender when one is set.
@@ -661,6 +689,7 @@ impl DatabricksHttpClient {
         redirect: reqwest::redirect::Policy,
         revocation: Option<bool>,
         timeout: Option<Duration>,
+        proxy_resolver: Option<&ProxyResolver>,
     ) -> Result<Client> {
         check_revocation_support(&config.tls, revocation)?;
         #[cfg(feature = "tls-rustls")]
@@ -800,7 +829,14 @@ impl DatabricksHttpClient {
         }
 
         // Apply proxy configuration
-        if let Some(ref proxy_url) = config.proxy.url {
+        if let Some(resolver) = proxy_resolver {
+            if config.proxy.url.is_some() {
+                return Err(Error::invalid_argument()
+                    .message("a proxy resolver cannot be combined with a proxy URL"));
+            }
+            builder = resolver.install(builder);
+            debug!("HTTP client routes each destination through the host proxy resolver");
+        } else if let Some(ref proxy_url) = config.proxy.url {
             // Validate proxy URL scheme
             let scheme_ok = proxy_url
                 .split_once("://")
@@ -911,8 +947,15 @@ impl DatabricksHttpClient {
     pub(crate) fn storage_client(
         config: &HttpClientConfig,
         revocation: Option<bool>,
+        proxy_resolver: Option<&ProxyResolver>,
     ) -> Result<Client> {
-        Self::build_reqwest_client(config, reqwest::redirect::Policy::none(), revocation, None)
+        Self::build_reqwest_client(
+            config,
+            reqwest::redirect::Policy::none(),
+            revocation,
+            None,
+            proxy_resolver,
+        )
     }
 
     /// Returns the client configuration.
@@ -1023,9 +1066,13 @@ impl DatabricksHttpClient {
             reqwest::redirect::Policy::none(),
             self.revocation,
             Some(self.config.read_timeout),
+            self.proxy_resolver.as_ref(),
         )?;
         let response = client.get(url).send().await.map_err(|e| {
-            Error::network_error().message(format!("Redirect-probe request to {url} failed: {e}"))
+            proxy_resolver::refusal(&e).unwrap_or_else(|| {
+                Error::network_error()
+                    .message(format!("Redirect-probe request to {url} failed: {e}"))
+            })
         })?;
         Ok(response
             .headers()
@@ -1251,6 +1298,15 @@ impl DatabricksHttpClient {
                     ));
                 }
                 Err(error) => {
+                    // A connection the host proxy resolver refused: the decision
+                    // is deterministic, so it fails now, without a retry. A
+                    // redirect hop's error names the hop's origin.
+                    if let SendError::Reqwest(e) = &error {
+                        if let Some(refused) = proxy_resolver::refusal(e) {
+                            debug!("{:?}: {}", request_type, refused.message);
+                            return Err(refused);
+                        }
+                    }
                     // `retryable`: whether the strategy retries this failure;
                     // `permanent`: whether the final error is reported as not
                     // retryable (certificate, SOCKS authentication or TLS failure).

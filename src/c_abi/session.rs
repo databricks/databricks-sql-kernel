@@ -27,6 +27,9 @@
 //! (default = ignore). Backed by the shared `Session` transaction methods.
 
 use super::http_callback::{HttpCallback, KernelHttpCallback, KernelHttpReleaseCallback};
+use super::proxy_resolver::{
+    KernelProxyResolverCallback, KernelProxyResolverReleaseCallback, ProxyResolverCallback,
+};
 use super::{block_on_ffi, KernelStatusCode};
 use crate::config::{
     AuthConfig, ConnectionConfig, GeospatialResultRepresentation, HttpConfig, ProxyConfig,
@@ -336,6 +339,9 @@ pub struct KernelSessionConfig {
     /// Host HTTP callback (populated by `kernel_session_config_set_http_callback`).
     /// `Some` sends every request of the session through the host.
     http_callback: Option<HttpCallback>,
+    /// Host proxy resolver (populated by `kernel_session_config_set_proxy_resolver`).
+    /// `Some` lets the host decide the proxy for every connection.
+    proxy_resolver: Option<ProxyResolverCallback>,
 }
 
 /// C-side proxy config captured from `kernel_session_config_set_proxy`.
@@ -436,6 +442,7 @@ pub unsafe extern "C" fn kernel_session_config_new(
         telemetry: TelemetryConfig::default(),
         driver_system_configuration: None,
         http_callback: None,
+        proxy_resolver: None,
     });
     std::ptr::write(out, Box::into_raw(config));
     KernelStatusCode::Success
@@ -810,6 +817,41 @@ pub unsafe extern "C" fn kernel_session_config_set_http_callback(
         let callback = callback
             .ok_or_else(|| Error::invalid_argument().message("callback must not be null"))?;
         c.http_callback = Some(HttpCallback::new(callback, release, user_data));
+        Ok(())
+    })
+}
+
+/// Let the host decide the proxy for every connection of the session; see
+/// [`KernelProxyResolverCallback`]. The kernel asks once per session for each
+/// destination, with `scheme://host[:port]/`, for SQL API, OAuth, CloudFetch,
+/// telemetry, feature-flag, Volume and redirect requests, and keeps that first
+/// answer for every later connection and request to the destination. A
+/// refused, unusable or missing answer fails every request to that
+/// destination without a retry and without connecting. The
+/// proxy environment variables are not read. Opening fails with
+/// `InvalidArgument` when `kernel_session_config_set_proxy` or
+/// `kernel_session_config_set_http_callback` is also set. Last call wins.
+///
+/// `release`, if non-null, is called exactly once with `user_data` when the
+/// kernel no longer needs it (see [`KernelProxyResolverReleaseCallback`]). If
+/// this call fails, `release` is not called and the caller keeps `user_data`.
+///
+/// # Safety
+/// `config` must be a live config handle. `callback` and `release` must be
+/// safe to call from any thread with `user_data` until `release` runs.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_proxy_resolver(
+    config: *mut KernelSessionConfig,
+    callback: Option<KernelProxyResolverCallback>,
+    release: Option<KernelProxyResolverReleaseCallback>,
+    user_data: *mut c_void,
+) -> KernelStatusCode {
+    // Built only after the checks pass, so a rejected call never runs `release`.
+    // Replacing a resolver drops (and releases) the previous one.
+    set_on_config(config, |c| {
+        let callback = callback
+            .ok_or_else(|| Error::invalid_argument().message("callback must not be null"))?;
+        c.proxy_resolver = Some(ProxyResolverCallback::new(callback, release, user_data));
         Ok(())
     })
 }
@@ -1990,10 +2032,28 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
         telemetry,
         driver_system_configuration,
         http_callback,
+        proxy_resolver,
     } = config;
+    if proxy_resolver.is_some() {
+        let other = if proxy.is_some() {
+            Some("kernel_session_config_set_proxy")
+        } else if http_callback.is_some() {
+            Some("kernel_session_config_set_http_callback")
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            return Err(crate::c_abi::error::store_and_code(
+                Error::invalid_argument().message(format!(
+                    "kernel_session_config_set_proxy_resolver cannot be combined with {other}"
+                )),
+            ));
+        }
+    }
     // Dropping the session's last HTTP client drops the last `Arc`, which runs `release`.
     let host_sender = http_callback
         .map(|callback| crate::client::host_http::HostSender::new(std::sync::Arc::new(callback)));
+    let proxy_resolver = proxy_resolver.map(crate::client::proxy_resolver::ProxyResolver::new);
 
     block_on_ffi(move || {
         Box::pin(async move {
@@ -2045,6 +2105,7 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                 || max_connections.is_some()
                 || retry.is_some()
                 || host_sender.is_some()
+                || proxy_resolver.is_some()
             {
                 let mut http = merge_http_config(
                     custom_headers,
@@ -2054,6 +2115,7 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                     retry,
                 );
                 http.host_sender = host_sender;
+                http.proxy_resolver = proxy_resolver;
                 builder = builder.http(http);
             }
 

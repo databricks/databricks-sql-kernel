@@ -32,6 +32,12 @@
 #include <string.h>
 #include <time.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include "databricks_kernel.h"
 
 static int failures = 0;
@@ -719,6 +725,167 @@ static void test_http_callback(void) {
         "response_set_status(NULL) → InvalidArgument");
 }
 
+/* Host proxy resolver. Loopback listeners that never accept: a connection the
+ * kernel makes completes in the backlog and waits there, so the test sees which
+ * listener the resolver routed it to. The requests then time out (1 s, no
+ * retry). The counters are written on kernel threads and read on the test
+ * thread, so they are atomic. */
+typedef struct {
+  atomic_int calls;
+  atomic_int releases;
+  char warehouse[80]; /* destination answered with `answer`; others refused */
+  const char* answer; /* "direct" or a proxy URL */
+} ResolverProbe;
+
+static int32_t probe_resolve(void* user_data, const char* url, KernelProxyAnswer* answer) {
+  ResolverProbe* probe = (ResolverProbe*)user_data;
+  probe->calls++;
+  if (strcmp(url, probe->warehouse) != 0) {
+    return (int32_t)kernel_proxy_answer_set_refusal(answer, "probe allows the warehouse only");
+  }
+  if (strcmp(probe->answer, "direct") == 0) {
+    return (int32_t)kernel_proxy_answer_set_direct(answer);
+  }
+  return (int32_t)kernel_proxy_answer_set_proxy(answer, probe->answer);
+}
+
+static void resolver_probe_release(void* user_data) { ((ResolverProbe*)user_data)->releases++; }
+
+static void wait_for_resolver_release(ResolverProbe* probe) {
+  struct timespec pause = {0, 20 * 1000 * 1000};
+  for (int i = 0; i < 250 && probe->releases == 0; i++) {
+    nanosleep(&pause, NULL);
+  }
+}
+
+/* A listening loopback socket that never accepts; writes its port. */
+static int idle_listener(int* port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof(addr);
+  if (fd < 0 || bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0 ||
+      getsockname(fd, (struct sockaddr*)&addr, &len) != 0) {
+    return -1;
+  }
+  *port = ntohs(addr.sin_port);
+  return fd;
+}
+
+/* The first bytes of a connection waiting on `fd`, or "" when none is there. */
+static void pending(int fd, char* out, size_t size) {
+  out[0] = '\0';
+  struct pollfd p = {fd, POLLIN, 0};
+  if (poll(&p, 1, 1000) != 1) {
+    return;
+  }
+  int conn = accept(fd, NULL, NULL);
+  if (conn < 0) {
+    return;
+  }
+  struct pollfd q = {conn, POLLIN, 0};
+  ssize_t n = poll(&q, 1, 1000) == 1 ? read(conn, out, size - 1) : 0;
+  out[n > 0 ? n : 0] = '\0';
+  if (n <= 0) {
+    strcpy(out, "(connected)");
+  }
+  close(conn);
+}
+
+static KernelStatusCode open_with_resolver(const char* host, ResolverProbe* probe) {
+  KernelSessionConfig* config = NULL;
+  (void)kernel_session_config_new(&config);
+  (void)kernel_session_config_set_warehouse(config, host, "wh123");
+  (void)kernel_session_config_set_auth_pat(config, "dapi-not-a-real-token");
+  (void)kernel_session_config_set_request_timeout(config, 1000);
+  (void)kernel_session_config_set_retry_config(config, 1, 1, 0, 0);
+  KernelStatusCode rc =
+      kernel_session_config_set_proxy_resolver(config, probe_resolve, resolver_probe_release, probe);
+  CHECK(rc == KernelStatusCode_Success, "set_proxy_resolver succeeds");
+  kernel_session_t* session = NULL;
+  rc = kernel_session_open(config, &session);
+  if (session != NULL) {
+    (void)kernel_session_close(session);
+  }
+  wait_for_resolver_release(probe);
+  return rc;
+}
+
+static void test_proxy_resolver(void) {
+  /* Rejected calls never take ownership of user_data. */
+  ResolverProbe probe = {0, 0, "", "direct"};
+  KernelSessionConfig* config = NULL;
+  KernelStatusCode rc =
+      kernel_session_config_set_proxy_resolver(NULL, probe_resolve, resolver_probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_proxy_resolver(NULL cfg) → InvalidArgument");
+  (void)kernel_session_config_new(&config);
+  rc = kernel_session_config_set_proxy_resolver(config, NULL, resolver_probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "set_proxy_resolver(NULL callback) → InvalidArgument");
+  CHECK(probe.releases == 0, "rejected set_proxy_resolver does not release user_data");
+  (void)kernel_session_config_set_proxy_resolver(config, probe_resolve, resolver_probe_release,
+                                                 &probe);
+  kernel_session_config_free(config);
+  CHECK(probe.releases == 1 && probe.calls == 0, "freeing an unopened config releases once");
+  CHECK(kernel_proxy_answer_set_direct(NULL) == KernelStatusCode_InvalidArgument &&
+            kernel_proxy_answer_set_refusal(NULL, "x") == KernelStatusCode_InvalidArgument,
+        "answer setters reject a NULL answer");
+
+  int warehouse_port = 0, proxy_port = 0;
+  int warehouse = idle_listener(&warehouse_port);
+  int proxy = idle_listener(&proxy_port);
+  CHECK(warehouse >= 0 && proxy >= 0, "loopback listeners start");
+  char host[64], buf[256], proxy_url[64], connect_line[64];
+  snprintf(host, sizeof(host), "https://127.0.0.1:%d", warehouse_port);
+  snprintf(proxy_url, sizeof(proxy_url), "http://127.0.0.1:%d", proxy_port);
+  snprintf(connect_line, sizeof(connect_line), "CONNECT 127.0.0.1:%d ", warehouse_port);
+
+  /* Direct for the loopback warehouse: the warehouse listener gets the connection. */
+  probe = (ResolverProbe){0, 0, "", "direct"};
+  snprintf(probe.warehouse, sizeof(probe.warehouse), "%s/", host);
+  rc = open_with_resolver(host, &probe);
+  CHECK(rc != KernelStatusCode_Success && probe.calls >= 1, "direct answer: open is attempted");
+  pending(warehouse, buf, sizeof(buf));
+  CHECK(buf[0] != '\0', "direct answer connects to the warehouse");
+  pending(proxy, buf, sizeof(buf));
+  CHECK(buf[0] == '\0', "direct answer sends nothing to the proxy");
+  CHECK(probe.releases == 1, "failed open releases user_data once");
+
+  /* A proxy answer: only the proxy is contacted, with a CONNECT to the warehouse. */
+  probe = (ResolverProbe){0, 0, "", proxy_url};
+  snprintf(probe.warehouse, sizeof(probe.warehouse), "%s/", host);
+  rc = open_with_resolver(host, &probe);
+  CHECK(rc != KernelStatusCode_Success, "proxy answer: open is attempted");
+  pending(proxy, buf, sizeof(buf));
+  CHECK(strncmp(buf, connect_line, strlen(connect_line)) == 0,
+        "proxy answer sends CONNECT for the warehouse to the proxy");
+  pending(warehouse, buf, sizeof(buf));
+  CHECK(buf[0] == '\0', "proxy answer does not connect to the warehouse");
+  CHECK(probe.releases == 1, "proxy answer: user_data released once");
+
+  /* Another host is refused: no connection, no retry, the reason is reported. */
+  probe = (ResolverProbe){0, 0, "", "direct"};
+  snprintf(probe.warehouse, sizeof(probe.warehouse), "%s/", host);
+  rc = open_with_resolver("https://other.example.invalid", &probe);
+  KernelError err;
+  memset(&err, 0, sizeof(err));
+  CHECK(rc == KernelStatusCode_NetworkError && kernel_get_last_error(&err) &&
+            err.message != NULL && !err.retryable &&
+            strstr(err.message, "https://other.example.invalid:443: probe allows the warehouse "
+                                "only") != NULL,
+        "refused host fails without retry, naming the origin and reason");
+  CHECK(probe.calls == 1, "a refusal is asked once and not retried");
+  pending(warehouse, buf, sizeof(buf));
+  CHECK(buf[0] == '\0', "refused host: nothing reaches the warehouse listener");
+  pending(proxy, buf, sizeof(buf));
+  CHECK(buf[0] == '\0', "refused host: nothing reaches the proxy listener");
+  CHECK(probe.releases == 1, "refused open releases user_data once");
+  close(warehouse);
+  close(proxy);
+}
+
 int main(void) {
   test_config_lifecycle();
   test_null_guards();
@@ -726,6 +893,7 @@ int main(void) {
   test_open_unreachable_host_errors();
   test_auth_external_setter();
   test_http_callback();
+  test_proxy_resolver();
   test_http_path_and_m2m_setters();
   test_port_setter();
   test_setter_null_arg_rejected();

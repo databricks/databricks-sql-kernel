@@ -30,6 +30,7 @@ use std::time::Duration;
 use reqwest::Url;
 use serde::{de::DeserializeOwned, Deserialize};
 
+use crate::client::host_http::SendError;
 use crate::client::DatabricksHttpClient;
 use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
@@ -365,6 +366,13 @@ impl FeatureFlagResolver {
         })?;
         // One attempt, through the host HTTP sender when the session has one.
         let response = self.http_client.send_once(request).await.map_err(|error| {
+            // A connection the host proxy resolver refused keeps its reason
+            // and is not retryable.
+            if let SendError::Reqwest(e) = &error {
+                if let Some(refused) = crate::client::proxy_resolver::refusal(e) {
+                    return refused;
+                }
+            }
             let kernel_error = if error.is_timeout() {
                 Error::timeout()
             } else {
@@ -749,6 +757,48 @@ mod tests {
             .err()
             .expect("delayed response should exceed the request timeout");
         assert_eq!(error.code, ErrorCode::Timeout);
+    }
+
+    /// A feature-flag GET whose connection the host proxy resolver refuses
+    /// fails with the refusal: not retryable, naming the origin and reason,
+    /// and nothing reaches the server.
+    #[tokio::test]
+    async fn feature_flag_fetch_keeps_a_proxy_resolver_refusal() {
+        use crate::client::proxy_resolver::{tests::RefuseHost, ProxyResolver};
+        let server = MockServer::start().await;
+        let http_client = Arc::new(
+            DatabricksHttpClient::with_proxy_resolver(
+                HttpClientConfig::default(),
+                HashMap::new(),
+                None,
+                Some(ProxyResolver::new(RefuseHost {
+                    host: "127.0.0.1",
+                    reason: "flags denied by policy",
+                })),
+            )
+            .unwrap(),
+        );
+        http_client.set_auth_provider(Arc::new(PersonalAccessToken::new("test-token")));
+        let resolver = FeatureFlagResolver::with_cache(
+            server.uri(),
+            http_client,
+            ClientIdentity::new(ClientType::Go, "1.2.3"),
+            Arc::new(FeatureFlagCache::default()),
+        );
+
+        let error = resolver
+            .fetch(resolver.authenticated_request().await.unwrap())
+            .await
+            .err()
+            .expect("the refused GET fails");
+        assert_eq!(error.code, ErrorCode::NetworkError);
+        assert!(!error.retryable, "{error}");
+        let expected = format!(
+            "the proxy resolver refused http://127.0.0.1:{}: flags denied by policy",
+            server.address().port()
+        );
+        assert_eq!(error.message, expected);
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
