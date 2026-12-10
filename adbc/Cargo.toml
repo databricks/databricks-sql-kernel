@@ -33,7 +33,7 @@ arrow-schema = "59"
 # version is retained so Cargo can replace the path when packaging after both
 # crates become publishable. `tls-rustls` offers the post-quantum key exchange
 # on every platform, independent of the system TLS library.
-databricks-sql-kernel = { version = "1.6.0", path = "..", default-features = false, features = ["tls-rustls"] }
+databricks-sql-kernel = { version = "1.7.0", path = "..", default-features = false, features = ["tls-rustls"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
