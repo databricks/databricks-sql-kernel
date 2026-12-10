@@ -382,6 +382,13 @@ pub struct DefaultOpts {
     /// multi-statement transactions (a Private Preview feature; requires
     /// catalog-managed tables server-side).
     pub ignore_transactions: bool,
+
+    /// Local directories Volume transfers may use, for statements that set no
+    /// [`StatementSpec::volume_allowed_paths`](crate::StatementSpec::volume_allowed_paths)
+    /// and for statements read through
+    /// [`Session::attach_async_statement`](crate::Session::attach_async_statement).
+    /// `None` (the default) runs no transfer.
+    pub volume_allowed_paths: Option<Vec<PathBuf>>,
 }
 
 impl Default for DefaultOpts {
@@ -392,6 +399,7 @@ impl Default for DefaultOpts {
             // Match the reference/JDBC default of IgnoreTransactions=1:
             // transaction control is no-oped unless a caller opts in.
             ignore_transactions: true,
+            volume_allowed_paths: None,
         }
     }
 }

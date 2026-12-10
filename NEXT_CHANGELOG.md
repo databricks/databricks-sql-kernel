@@ -13,6 +13,18 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
+- Volume `PUT`, `GET` and `REMOVE`: the allowed local directories are a session
+  default, `DefaultOpts::volume_allowed_paths`, that
+  `StatementSpec::volume_allowed_paths` overrides. A statement read through
+  `Session::attach_async_statement` runs its transfer with the session's
+  directories. `StatementSpec::volume_input` sets the upload for
+  `PUT '__input_stream__'`. `VolumeOptions` and `StatementSpec::volume` are
+  removed, and a `REMOVE` of a missing object always succeeds.
+- C ABI: `kernel_statement_set_volume_allowed_paths` replaces
+  `kernel_statement_set_volume_options` and takes no `REMOVE` flag;
+  `kernel_session_config_set_volume_allowed_paths` sets the session's
+  directories.
+
 ### Updated
 
 ### Fixed

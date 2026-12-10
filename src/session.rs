@@ -168,9 +168,10 @@ impl SessionInner {
 
     pub(crate) fn new_volume_state(
         &self,
-        options: Option<crate::volume::VolumeOptions>,
+        allowed_paths: Option<Vec<std::path::PathBuf>>,
+        input_bytes: Option<tokio_util::bytes::Bytes>,
     ) -> Arc<crate::volume::VolumeState> {
-        self.storage.transfer_state(options)
+        self.storage.transfer_state(allowed_paths, input_bytes)
     }
 
     /// Crate-internal accessor for the server-issued session ID.
@@ -393,6 +394,10 @@ impl Session {
                 })?,
         );
         let storage = Arc::new(crate::volume::Storage::new(
+            config
+                .defaults
+                .as_ref()
+                .and_then(|defaults| defaults.volume_allowed_paths.clone()),
             http_client.config().clone(),
             http_client.revocation(),
             storage_retry,
@@ -735,6 +740,10 @@ impl Session {
     /// what lets `get_query_state` re-attach on every poll without the
     /// poll loop closing the statement it's watching.)
     ///
+    /// Reading the result of a Volume PUT, GET or REMOVE runs its transfer with
+    /// [`DefaultOpts::volume_allowed_paths`](crate::DefaultOpts::volume_allowed_paths).
+    /// Only closing the session stops that transfer.
+    ///
     /// [`status`]: ExecutedAsyncStatement::status
     /// [`close`]: ExecutedAsyncStatement::close
     /// [`cancel`]: ExecutedAsyncStatement::cancel
@@ -771,7 +780,8 @@ impl Session {
                 Arc::clone(&self.inner),
                 statement_id,
                 response.status,
-            ))
+            )
+            .with_volume(Some(self.inner.new_volume_state(None, None))))
         }
         .instrument(span)
         .await

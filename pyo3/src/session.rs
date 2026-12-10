@@ -390,6 +390,12 @@ impl Session {
     /// rejects unknown ones with a `KernelError(code='SqlError')`
     /// when it picks them up.
     ///
+    /// `volume_allowed_paths` lists the local directories a Volume PUT may
+    /// read from and a GET may write to. With it set, executing a Volume PUT,
+    /// GET or REMOVE, or reading one through `attach_async_statement`, also
+    /// runs its file transfer, and `[]` allows only REMOVE. `None` (the
+    /// default) returns the instruction row and moves no file.
+    ///
     /// `enable_geospatial_support` selects whether `GEOMETRY` / `GEOGRAPHY`
     /// results use their native Arrow representation. `True` (the default)
     /// requests Arrow `struct<srid: int32, wkb: binary>` values; `False`
@@ -437,6 +443,7 @@ impl Session {
         http_headers=None,
         catalog=None,
         schema=None,
+        volume_allowed_paths=None,
         session_conf=None,
         enable_geospatial_support=true,
         driver_name=None,
@@ -506,6 +513,7 @@ impl Session {
         http_headers: Option<Vec<(String, String)>>,
         catalog: Option<String>,
         schema: Option<String>,
+        volume_allowed_paths: Option<Vec<std::path::PathBuf>>,
         session_conf: Option<HashMap<String, String>>,
         enable_geospatial_support: bool,
         driver_name: Option<String>,
@@ -738,10 +746,11 @@ impl Session {
             if let Some(system_configuration) = driver_system_configuration {
                 builder = builder.driver_system_configuration(system_configuration);
             }
-            if catalog.is_some() || schema.is_some() {
+            if catalog.is_some() || schema.is_some() || volume_allowed_paths.is_some() {
                 let mut defaults = databricks_sql_kernel::DefaultOpts::default();
                 defaults.catalog = catalog;
                 defaults.schema = schema;
+                defaults.volume_allowed_paths = volume_allowed_paths;
                 builder = builder.defaults(defaults);
             }
             if let Some(conf) = session_conf {

@@ -549,9 +549,7 @@ impl Statement {
                             Status::InvalidArguments,
                         )
                     })?;
-                self.inner()?
-                    .spec()
-                    .volume(roots.map(|roots| kernel::VolumeOptions::new(roots, true)));
+                self.inner()?.spec().volume_allowed_paths(roots);
                 Ok(())
             }
             ROWS_FETCHED_PER_BLOCK_OPTION | "adbc.databricks.rows_fetched_per_block" => {
@@ -649,11 +647,9 @@ impl Statement {
             STAGING_ALLOWED_PATHS_OPTION => self
                 .inner()?
                 .spec_ref()
-                .volume
+                .volume_allowed_paths
                 .as_ref()
-                .map(|options| {
-                    serde_json::to_string(&options.allowed_paths).expect("paths serialize")
-                })
+                .map(|paths| serde_json::to_string(paths).expect("paths serialize"))
                 .ok_or_else(|| option_not_found("statement string", key)),
             _ if key.starts_with(STATEMENT_CONF_PREFIX) => self
                 .inner()?
@@ -871,7 +867,7 @@ impl adbc_core::Statement for Statement {
     fn execute_update(&mut self) -> Result<Option<i64>> {
         self.invalidate_results();
         let _connection_operation = self.register_connection_operation()?;
-        let staging = self.inner()?.spec_ref().volume.is_some();
+        let staging = self.inner()?.spec_ref().volume_allowed_paths.is_some();
         let Some(binding) = self.binding.take() else {
             if !self.enable_direct_results {
                 let (executed, stream) = self.execute_async_inner()?;

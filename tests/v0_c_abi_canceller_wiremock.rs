@@ -59,8 +59,8 @@ use databricks_sql_kernel::c_abi::result::{
 };
 use databricks_sql_kernel::c_abi::session::{
     kernel_session_close, kernel_session_config_new, kernel_session_config_set_auth_pat,
-    kernel_session_config_set_http_path, kernel_session_new_statement, kernel_session_open,
-    kernel_session_t, KernelSessionConfig,
+    kernel_session_config_set_http_path, kernel_session_config_set_volume_allowed_paths,
+    kernel_session_new_statement, kernel_session_open, kernel_session_t, KernelSessionConfig,
 };
 use databricks_sql_kernel::c_abi::statement::{
     kernel_executed_async_statement_canceller_cancel,
@@ -76,7 +76,7 @@ use databricks_sql_kernel::c_abi::statement::{
     kernel_statement_canceller_cancel, kernel_statement_canceller_free,
     kernel_statement_canceller_new, kernel_statement_canceller_t, kernel_statement_close,
     kernel_statement_execute, kernel_statement_execute_with_timeout_ms, kernel_statement_set_sql,
-    kernel_statement_set_volume_options, kernel_statement_submit,
+    kernel_statement_set_volume_allowed_paths, kernel_statement_submit,
     kernel_statement_submit_with_timeout_ms, kernel_statement_t, KernelStatementStatusKind,
     MAX_CLIENT_QUERY_TIMEOUT_MS,
 };
@@ -280,7 +280,7 @@ fn async_c_abi_reports_the_volume_marker_from_the_successful_status_poll() {
 }
 
 #[test]
-fn volume_options_run_the_transfer_and_local_errors_reach_the_caller() {
+fn volume_allowed_paths_run_the_transfer_and_local_errors_reach_the_caller() {
     let dir = tempfile::tempdir().unwrap();
     let download = dir.path().join("download");
     let missing = dir.path().join("missing");
@@ -307,7 +307,13 @@ fn volume_options_run_the_transfer_and_local_errors_reach_the_caller() {
         });
 
         unsafe {
-            let session = open_session_c_abi(&server.uri());
+            // The GET takes its directories from the statement, the PUT from the session.
+            let session_paths = if operation == "PUT" {
+                allowed.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            let session = open_session_with_volume_paths(&server.uri(), session_paths);
             let mut stmt = std::ptr::null_mut();
             assert_eq!(
                 kernel_session_new_statement(session, &mut stmt),
@@ -318,10 +324,12 @@ fn volume_options_run_the_transfer_and_local_errors_reach_the_caller() {
                 kernel_statement_set_sql(stmt, sql.as_ptr()),
                 KernelStatusCode::Success
             );
-            assert_eq!(
-                kernel_statement_set_volume_options(stmt, allowed.as_ptr(), false),
-                KernelStatusCode::Success
-            );
+            if operation == "GET" {
+                assert_eq!(
+                    kernel_statement_set_volume_allowed_paths(stmt, allowed.as_ptr()),
+                    KernelStatusCode::Success
+                );
+            }
             let mut exec: *mut kernel_executed_statement_t = std::ptr::null_mut();
             let rc = kernel_statement_execute(stmt, &mut exec);
             if operation == "GET" {
@@ -1199,6 +1207,15 @@ impl Respond for HeldSecondExecute {
 /// # Safety
 /// Caller owns the returned handle and must `kernel_session_close` it.
 unsafe fn open_session_c_abi(uri: &str) -> *mut kernel_session_t {
+    open_session_with_volume_paths(uri, std::ptr::null())
+}
+
+/// [`open_session_c_abi`] with the session's Volume directories set to
+/// `volume_allowed_paths`, a JSON array or NULL.
+unsafe fn open_session_with_volume_paths(
+    uri: &str,
+    volume_allowed_paths: *const std::ffi::c_char,
+) -> *mut kernel_session_t {
     let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
     assert_eq!(
         kernel_session_config_new(&mut config),
@@ -1213,6 +1230,10 @@ unsafe fn open_session_c_abi(uri: &str) -> *mut kernel_session_t {
     let token = CString::new("dapi_test_token").unwrap();
     assert_eq!(
         kernel_session_config_set_auth_pat(config, token.as_ptr()),
+        KernelStatusCode::Success
+    );
+    assert_eq!(
+        kernel_session_config_set_volume_allowed_paths(config, volume_allowed_paths),
         KernelStatusCode::Success
     );
     let mut session: *mut kernel_session_t = std::ptr::null_mut();

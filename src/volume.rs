@@ -42,82 +42,19 @@ const UPLOAD_CHUNK: usize = 256 * 1024;
 #[cfg(unix)]
 const PIPE_READER_POLL: Duration = Duration::from_millis(50);
 
-/// Caller settings for Volume file transfers, set on
-/// [`StatementSpec::volume`](crate::StatementSpec::volume).
-///
-/// With options set, executing a statement whose result the server marks as a
-/// Volume PUT, GET or REMOVE also runs its storage transfer, and the execution
-/// fails if the transfer does. Without them, the execution returns
-/// the instruction row and moves no file. Either way the instruction row stays
-/// readable.
-///
-/// A PUT reads a regular file, or uploads [`input_bytes`](Self::input_bytes)
-/// for `PUT '__input_stream__'`. A GET writes the object's content, decoding
-/// a gzip `Content-Encoding`. A GET into a new file removes it if the download
-/// fails or is cancelled. A GET into an existing file replaces its content
-/// only after the download succeeds; a failure while copying into it can leave
-/// it partly written. An existing file whose folder refuses a temporary file
-/// is written directly, so there a failed or cancelled download can leave it
-/// truncated or partly written. On Unix a GET also writes into an existing
-/// pipe or character device as the download arrives: a pipe waits for a
-/// reader up to the idle limit, and a failure after the first bytes reach it
-/// is not retried.
-///
-/// The idle limit is the session's
-/// [`HttpConfig::request_timeout`](crate::HttpConfig::request_timeout): a
-/// transfer fails after that long without progress.
-///
-/// Cancelling the execution stops the transfer, and so does dropping a call
-/// that waits on it, unless an [`AsyncStatementReader`](crate::AsyncStatementReader)
-/// made the call. Stopping cannot undo a PUT or REMOVE that storage already
-/// applied, and a GET whose download is already being copied into an existing
-/// file finishes that copy.
-#[non_exhaustive]
-#[derive(Clone, Default)]
-pub struct VolumeOptions {
-    /// Directories a PUT may read from and a GET may write to. The local path,
-    /// with symlinks resolved, must be inside one of them when the file is
-    /// opened or created. The check assumes nothing else swaps files or links in
-    /// these directories during a transfer.
-    pub allowed_paths: Vec<PathBuf>,
-    /// Report success when REMOVE targets an object that does not exist.
-    pub remove_not_found_is_success: bool,
-    /// The content `PUT '__input_stream__'` uploads. Without it, that PUT fails.
-    /// On a [`StatementSpec`](crate::StatementSpec), the next execution takes
-    /// it, even one that fails or is not a Volume PUT.
-    pub input_bytes: Option<Bytes>,
-}
+/// The upload for `PUT '__input_stream__'`, shown by length in `Debug`.
+#[derive(Clone)]
+pub(crate) struct InputBytes(pub(crate) Bytes);
 
-impl VolumeOptions {
-    pub fn new(allowed_paths: Vec<PathBuf>, remove_not_found_is_success: bool) -> Self {
-        Self {
-            allowed_paths,
-            remove_not_found_is_success,
-            input_bytes: None,
-        }
-    }
-
-    /// Sets the content `PUT '__input_stream__'` uploads.
-    pub fn with_input_bytes(mut self, input_bytes: impl Into<Bytes>) -> Self {
-        self.input_bytes = Some(input_bytes.into());
-        self
-    }
-}
-
-impl std::fmt::Debug for VolumeOptions {
+impl std::fmt::Debug for InputBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VolumeOptions")
-            .field("allowed_paths", &self.allowed_paths)
-            .field(
-                "remove_not_found_is_success",
-                &self.remove_not_found_is_success,
-            )
-            .field("input_bytes", &self.input_bytes.as_ref().map(Bytes::len))
-            .finish()
+        write!(f, "{} bytes", self.0.len())
     }
 }
 
 pub(crate) struct Storage {
+    /// The session's allowed directories, for statements that set none.
+    allowed_paths: Option<Vec<PathBuf>>,
     config: HttpClientConfig,
     revocation: Option<bool>,
     client: OnceCell<Client>,
@@ -129,6 +66,7 @@ pub(crate) struct Storage {
 
 impl Storage {
     pub(crate) fn new(
+        allowed_paths: Option<Vec<PathBuf>>,
         config: HttpClientConfig,
         revocation: Option<bool>,
         retry: RetryConfig,
@@ -136,6 +74,7 @@ impl Storage {
         runtime: tokio::runtime::Handle,
     ) -> Self {
         Self {
+            allowed_paths,
             config,
             revocation,
             client: OnceCell::new(),
@@ -146,16 +85,15 @@ impl Storage {
         }
     }
 
+    /// One execution's transfer state. `allowed_paths` overrides the session's.
     pub(crate) fn transfer_state(
         self: &Arc<Self>,
-        mut options: Option<VolumeOptions>,
+        allowed_paths: Option<Vec<PathBuf>>,
+        input_bytes: Option<Bytes>,
     ) -> Arc<VolumeState> {
-        let input_bytes = options
-            .as_mut()
-            .and_then(|options| options.input_bytes.take());
         Arc::new(VolumeState {
             storage: Arc::clone(self),
-            options,
+            allowed_paths: allowed_paths.or_else(|| self.allowed_paths.clone()),
             input_bytes: std::sync::Mutex::new(input_bytes),
             cancellation: self.cancellation.child_token(),
             outcome: OnceLock::new(),
@@ -181,7 +119,8 @@ type Outcome = Shared<BoxFuture<'static, Result<()>>>;
 /// so the transfer runs at most once.
 pub(crate) struct VolumeState {
     storage: Arc<Storage>,
-    options: Option<VolumeOptions>,
+    /// `None` runs no transfer.
+    allowed_paths: Option<Vec<PathBuf>>,
     /// Taken when the transfer starts, so the upload does not outlive it.
     input_bytes: std::sync::Mutex<Option<Bytes>>,
     cancellation: CancellationToken,
@@ -201,7 +140,7 @@ impl VolumeState {
         instruction: Result<Option<RecordBatch>>,
         owner: bool,
     ) -> Result<()> {
-        let Some(options) = &self.options else {
+        let Some(allowed_paths) = &self.allowed_paths else {
             return Ok(());
         };
         let outcome = match self.outcome.get() {
@@ -213,7 +152,7 @@ impl VolumeState {
                     instruction?.ok_or_else(|| invalid("Missing Volume instruction row"))?;
                 let instruction = Instruction::decode(&batch)?;
                 self.outcome
-                    .get_or_init(|| self.spawn(instruction, options.clone()))
+                    .get_or_init(|| self.spawn(instruction, allowed_paths.clone()))
                     .clone()
             }
         };
@@ -225,7 +164,7 @@ impl VolumeState {
         outcome
     }
 
-    fn spawn(self: &Arc<Self>, instruction: Instruction, options: VolumeOptions) -> Outcome {
+    fn spawn(self: &Arc<Self>, instruction: Instruction, allowed_paths: Vec<PathBuf>) -> Outcome {
         let state = Arc::clone(self);
         // On the session runtime's threads, which kernel-owned runtimes set to
         // block SIGPIPE, a pipe whose reader exits fails the write instead of
@@ -233,7 +172,7 @@ impl VolumeState {
         let task = self
             .storage
             .runtime
-            .spawn(async move { state.run(instruction, &options).await });
+            .spawn(async move { state.run(instruction, allowed_paths).await });
         async move {
             task.await.unwrap_or_else(|e| {
                 Err(Error::internal().message(format!("Volume transfer failed: {e}")))
@@ -243,7 +182,7 @@ impl VolumeState {
         .shared()
     }
 
-    async fn run(&self, instruction: Instruction, options: &VolumeOptions) -> Result<()> {
+    async fn run(&self, instruction: Instruction, allowed_paths: Vec<PathBuf>) -> Result<()> {
         let input_bytes = self
             .input_bytes
             .lock()
@@ -257,7 +196,7 @@ impl VolumeState {
         let local = tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => return Err(cancelled()),
-            local = self.transfer(instruction, options, input_bytes) => local?,
+            local = self.transfer(instruction, allowed_paths, input_bytes) => local?,
         };
         // Copying a download into an existing file cannot be stopped midway, so
         // it runs to the end and the outcome reports the file it left.
@@ -267,28 +206,21 @@ impl VolumeState {
     async fn transfer(
         &self,
         instruction: Instruction,
-        options: &VolumeOptions,
+        allowed_paths: Vec<PathBuf>,
         input_bytes: Option<Bytes>,
     ) -> Result<Local> {
-        let local = prepare(
-            instruction.operation.clone(),
-            options.allowed_paths.clone(),
-            input_bytes,
-        )
-        .await?;
+        let local = prepare(instruction.operation.clone(), allowed_paths, input_bytes).await?;
         let client = self.storage.client().await?;
         let retry = &self.storage.retry;
         let strategy = RetryStrategy::for_request(RequestType::CloudFetchDownload, retry);
         let mut first_failure = None;
         let mut attempt = 0;
         loop {
-            let (error, retry_after) = match self
-                .attempt(client, &instruction, &local, options, &strategy)
-                .await
-            {
-                Ok(()) => return Ok(local),
-                Err(failure) => failure,
-            };
+            let (error, retry_after) =
+                match self.attempt(client, &instruction, &local, &strategy).await {
+                    Ok(()) => return Ok(local),
+                    Err(failure) => failure,
+                };
             let wait = calculate_backoff(retry, attempt, retry_after.as_deref());
             // The retry budget runs from the first failure, so a long transfer that
             // is still making progress keeps the whole budget for a late failure.
@@ -317,7 +249,6 @@ impl VolumeState {
         client: &Client,
         instruction: &Instruction,
         local: &Local,
-        options: &VolumeOptions,
         strategy: &RetryStrategy,
     ) -> std::result::Result<(), (Error, Option<String>)> {
         let method = local.method();
@@ -343,11 +274,8 @@ impl VolumeState {
             .await
             .map_err(|e| (e, None))?;
         let status = response.status();
-        if status.is_success()
-            || (method == Method::DELETE
-                && status == StatusCode::NOT_FOUND
-                && options.remove_not_found_is_success)
-        {
+        // A REMOVE of an object that does not exist succeeds.
+        if status.is_success() || (method == Method::DELETE && status == StatusCode::NOT_FOUND) {
             return self
                 .receive(response, local, strategy)
                 .await
@@ -1045,6 +973,7 @@ mod tests {
             ..Default::default()
         };
         Arc::new(Storage::new(
+            None,
             HttpClientConfig::default(),
             None,
             retry,
@@ -1054,7 +983,7 @@ mod tests {
     }
 
     fn state(storage: &Arc<Storage>, root: &Path) -> Arc<VolumeState> {
-        storage.transfer_state(Some(VolumeOptions::new(vec![root.to_owned()], false)))
+        storage.transfer_state(Some(vec![root.to_owned()]), None)
     }
 
     async fn run(storage: &Arc<Storage>, batch: RecordBatch, root: &Path) -> Result<()> {
@@ -1187,15 +1116,14 @@ mod tests {
             .await;
         let put = instruction("PUT", &server.uri(), Path::new("__input_stream__"));
         let storage = storage(0, None);
-        let without = storage.transfer_state(Some(VolumeOptions::default()));
+        let without = storage.transfer_state(Some(Vec::new()), None);
         let error = without
             .complete(Ok(Some(put.clone())), true)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         let bytes = Bytes::from(b"caller bytes".to_vec());
-        let options = VolumeOptions::default().with_input_bytes(bytes.clone());
-        let with = storage.transfer_state(Some(options));
+        let with = storage.transfer_state(Some(Vec::new()), Some(bytes.clone()));
         with.complete(Ok(Some(put)), true).await.unwrap();
         // The finished transfer no longer holds the upload.
         assert!(bytes.is_unique());
@@ -1282,21 +1210,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_remove_answered_with_not_found_succeeds_only_when_allowed() {
+    async fn a_remove_answered_with_not_found_succeeds() {
         let server = MockServer::start().await;
         Mock::given(method("DELETE"))
             .respond_with(ResponseTemplate::new(404))
             .mount(&server)
             .await;
-        let storage = storage(0, None);
-        for remove_not_found_is_success in [true, false] {
-            let options = VolumeOptions::new(Vec::new(), remove_not_found_is_success);
-            let result = storage
-                .transfer_state(Some(options))
-                .complete(Ok(Some(remove(&server.uri()))), true)
-                .await;
-            assert_eq!(result.is_ok(), remove_not_found_is_success);
-        }
+        storage(0, None)
+            .transfer_state(Some(Vec::new()), None)
+            .complete(Ok(Some(remove(&server.uri()))), true)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1341,6 +1265,7 @@ mod tests {
     #[tokio::test]
     async fn storage_connections_apply_the_session_revocation_policy() {
         let storage = Storage::new(
+            None,
             HttpClientConfig::default(),
             Some(false),
             RetryConfig::default(),
