@@ -358,25 +358,16 @@ impl FeatureFlagResolver {
     }
 
     async fn fetch(&self, request: reqwest::RequestBuilder) -> Result<FetchResult> {
-        // Sent once, outside the retry loop; `send_once` still gives a
-        // Negotiate proxy 407 its fresh-token retry.
-        let request = request.build().map_err(|error| {
-            Error::invalid_argument().message(format!("feature-flag request is invalid: {error}"))
+        let response = request.send().await.map_err(|error| {
+            let kernel_error = if error.is_timeout() {
+                Error::timeout()
+            } else {
+                Error::network_error()
+            };
+            kernel_error.message(format!(
+                "connector-service feature-flag GET failed: {error}"
+            ))
         })?;
-        let response = self
-            .http_client
-            .send_once(request)
-            .await?
-            .map_err(|error| {
-                let kernel_error = if error.is_timeout() {
-                    Error::timeout()
-                } else {
-                    Error::network_error()
-                };
-                kernel_error.message(format!(
-                    "connector-service feature-flag GET failed: {error}"
-                ))
-            })?;
         let status = response.status();
         if !status.is_success() {
             return Err(Error::from_http_status(status.as_u16()).message(format!(

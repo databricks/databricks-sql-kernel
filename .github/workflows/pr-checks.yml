@@ -102,6 +102,12 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Install MIT Kerberos headers and libclang (proxy-negotiate)
+        # `libgssapi` generates its bindings at build time.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libkrb5-dev libclang-dev
+
       - name: cargo clippy (proxy-negotiate)
         run: cargo clippy --all-targets --features proxy-negotiate -- -D warnings
 
@@ -134,10 +140,13 @@ jobs:
         # a live workspace; `rust-e2e.yml` runs them separately.
         run: cargo test --workspace
 
+      - name: Install MIT Kerberos headers and libclang (proxy-negotiate)
+        # `libgssapi` generates its bindings at build time.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libkrb5-dev libclang-dev
+
       - name: cargo test (proxy-negotiate)
-        # Makes the real-GSSAPI tests fail, not skip, when MIT Kerberos does not load.
-        env:
-          KERNEL_REQUIRE_GSSAPI: "1"
         run: cargo test --lib --features proxy-negotiate
 
   c-abi:

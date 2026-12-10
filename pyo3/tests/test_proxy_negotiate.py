@@ -88,20 +88,29 @@ def negotiate(raw: bytes) -> str:
     return "Negotiate " + base64.b64encode(raw).decode()
 
 
-def test_token_rides_connect_and_regenerates_once_on_407(proxy):
+def test_each_connect_gets_a_fresh_token(proxy):
     calls = []
 
     def token():
         calls.append(1)
         return b"token-%d" % len(calls)
 
-    with pytest.raises(k.KernelError) as exc:
-        open_session(proxy.url, token)
-    assert exc.value.code == "Unauthenticated", str(exc.value)
-    assert "407" in str(exc.value)
-    # Preemptive token, one fresh token after the 407, then fail closed.
-    assert proxy.connects == [negotiate(b"token-1"), negotiate(b"token-2")]
-    assert "dG9rZW4t" not in str(exc.value)
+    for _ in range(2):
+        # Default retries: the 407 must fail without a second CONNECT.
+        with pytest.raises(k.KernelError) as exc:
+            k.Session(
+                host="warehouse.invalid",
+                http_path="/sql/1.0/warehouses/x",
+                access_token="not-a-real-token",
+                proxy_url=proxy.url,
+                proxy_negotiate_token=token,
+            )
+        assert "proxy authorization required" in str(exc.value), str(exc.value)
+        assert "dG9rZW4t" not in str(exc.value)
+    # Each session open checks one token first, then each of the two
+    # connections calls the callable again and sends its own token.
+    assert len(calls) == 4
+    assert proxy.connects == [negotiate(b"token-2"), negotiate(b"token-4")]
 
 
 def test_raising_callable_fails_before_any_connect(proxy):

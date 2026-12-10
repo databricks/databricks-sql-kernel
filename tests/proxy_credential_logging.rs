@@ -79,12 +79,13 @@ async fn proxy_credentials_stay_out_of_errors_and_logs() {
         ("url-user:url-secret@proxy:1080".to_string(), None),
     ];
     for (url, explicit) in cases {
-        let mut proxy = ProxyConfig::default();
-        proxy.url = Some(url.clone());
-        proxy.username = explicit.map(|(user, _)| user.to_string());
-        proxy.password = explicit.map(|(_, password)| password.to_string());
         let config = HttpClientConfig {
-            proxy,
+            proxy: ProxyConfig {
+                url: Some(url.clone()),
+                username: explicit.map(|(user, _)| user.to_string()),
+                password: explicit.map(|(_, password)| password.to_string()),
+                bypass_hosts: None,
+            },
             ..HttpClientConfig::default()
         };
         let error =

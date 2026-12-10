@@ -37,7 +37,11 @@ Project URL: https://github.com/chronotope/chrono-tz
 Copyright: Copyright (c) 2016-2024 Benjamin Sago & the chronotope maintainers
 
 
-Package: cross-krb5 (optional, `proxy-negotiate` feature on non-Linux platforms; links GSS.framework on macOS, SSPI on Windows, or system GSSAPI on other Unix. Linux loads MIT `libgssapi_krb5.so.2` at run time instead)
+Package: libgssapi (optional, `proxy-negotiate` feature on Unix; links MIT Kerberos `libgssapi_krb5` on Linux and GSS.framework on macOS)
+Project URL: https://github.com/estokes/libgssapi
+Copyright: Copyright libgssapi Authors.
+
+Package: cross-krb5 (optional, `proxy-negotiate` feature on Windows; uses SSPI)
 Project URL: https://github.com/estokes/cross-krb5
 Copyright: Copyright cross-krb5 Authors.
 

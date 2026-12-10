@@ -1455,15 +1455,14 @@ pub unsafe extern "C" fn kernel_session_config_set_proxy(
     })
 }
 
-/// Authenticate to the proxy set by `kernel_session_config_set_proxy` with
-/// Kerberos (`Proxy-Authorization: Negotiate`), using the ambient
-/// credential cache / logon session. The target is `service/host[@realm]`:
-/// NULL or empty `service` means `HTTP`, `host` the proxy host and `realm`
-/// the Kerberos default realm. Session open fails if the proxy has Basic
-/// credentials, is not `http(s)://`, or the kernel lacks the
-/// `proxy-negotiate` feature. Maps to `ProxyAuth::Negotiate`. The setting
-/// stays on the config: a later call replaces the target, and no call clears
-/// it, so use a new config for a session without Negotiate.
+/// Authenticate to the `set_proxy` proxy with Kerberos (`Proxy-Authorization:
+/// Negotiate` on each CONNECT), using the ambient credential cache or logon
+/// session. The target is `service@host`, or `service/host@realm` when `realm`
+/// is set. NULL or "" selects `HTTP` and the proxy host. Session open fails
+/// before any request when no token can be created, the proxy has Basic
+/// credentials or is not http://, `set_proxy` was not called, or the kernel was
+/// built without the `proxy-negotiate` feature. A later call replaces the
+/// target, and no call clears it.
 ///
 /// # Safety
 /// `config` must be a live config handle; the args, if non-null, must be

@@ -508,15 +508,13 @@ KernelStatusCode kernel_session_config_set_proxy(KernelSessionConfig* config, co
                                                  const char* bypass_hosts);
 
 /* Authenticate to the `set_proxy` proxy with Kerberos (`Proxy-Authorization:
- * Negotiate` on CONNECT), using the ambient credential cache / logon session.
- * Target name `service/host[@realm]`; NULL or "" selects the default: `HTTP`,
- * the proxy host, the Kerberos default realm. Session open fails before any
- * proxy or server request when no token can be created, the proxy also has
- * Basic credentials or is not http(s)://, `set_proxy` was not called, or the
- * kernel was built without the `proxy-negotiate` feature. Getting a token may
- * contact the KDC; a slow token fails with a timeout error. The setting stays on the
- * config (a later call replaces the target; there is no call that clears it),
- * so use a new config for a session without Negotiate. */
+ * Negotiate` on each CONNECT), using the ambient credential cache or logon
+ * session. The target is `service@host`, or `service/host@realm` when `realm`
+ * is set. NULL or "" selects `HTTP` and the proxy host. Session open fails
+ * before any request when no token can be created, the proxy has Basic
+ * credentials or is not http://, `set_proxy` was not called, or the kernel was
+ * built without the `proxy-negotiate` feature. A later call replaces the
+ * target, and no call clears it. */
 KernelStatusCode kernel_session_config_set_proxy_negotiate(KernelSessionConfig* config,
                                                            const char* service, const char* host,
                                                            const char* realm);

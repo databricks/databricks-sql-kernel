@@ -156,6 +156,11 @@ pub(crate) struct SessionInner {
     /// a Private Preview feature; setting this `false` opts in.
     ignore_transactions: bool,
     storage: Arc<crate::volume::Storage>,
+
+    /// Negotiate proxy relay every client of this session connects through.
+    /// It stops when the session is dropped, after the `DeleteSession` that
+    /// drop cleanup sends.
+    proxy_relay: Option<Arc<crate::client::proxy_relay::ProxyRelay>>,
 }
 
 impl SessionInner {
@@ -247,8 +252,11 @@ impl SessionInner {
             return; // already closed / closing
         }
         let transport = Arc::clone(&self.transport);
+        // The delete still goes through the Negotiate relay.
+        let proxy_relay = self.proxy_relay.clone();
         self.runtime_handle.spawn(async move {
             let _ = transport.delete_session().await;
+            drop(proxy_relay);
         });
     }
 }
@@ -373,7 +381,7 @@ impl Session {
 
         // 1. HTTP client — built before auth so OAuth providers can use
         //    it for OIDC discovery / token endpoint calls.
-        let http_client_config = build_http_client_config(&config, org_id);
+        let mut http_client_config = build_http_client_config(&config, org_id);
         // Checked before the client-construction wrapping below, so the
         // configuration error keeps its InvalidArgument category.
         let revocation = crate::client::http::revocation_mode(
@@ -383,36 +391,18 @@ impl Session {
         crate::client::http::check_revocation_support(&http_client_config.tls, revocation)?;
         validate_revocation_endpoint_scheme(&config, revocation)?;
         let retry_configs = build_retry_configs_for_session(&config);
-        // Invalid or unsupported Negotiate proxy settings keep their own
-        // error code, as does a failed Negotiate token (fail closed, D4).
-        let proxy = &http_client_config.proxy;
-        crate::client::proxy_negotiate::NegotiateSource::resolve(
-            proxy.url.as_deref(),
-            proxy.username.as_deref(),
-            proxy.password.as_deref(),
-            &proxy.auth,
-        )?;
+        // Negotiate: create one token first, then point every client built
+        // from this config at the relay.
+        let proxy_relay =
+            start_negotiate_relay(&config, &mut http_client_config, &runtime_handle).await?;
         // The CloudFetch retry settings disable retries, so Volume transfers
         // use the SQL ones.
         let storage_retry = retry_configs[&RequestCategory::Sea].clone();
         let http_client = Arc::new(
-            DatabricksHttpClient::with_revocation_async(
-                http_client_config,
-                retry_configs,
-                revocation,
-            )
-            .await
-            .map_err(|e| {
-                // A failed or timed-out Negotiate token keeps its own code.
-                if matches!(
-                    e.code,
-                    crate::kernel_error::ErrorCode::Unauthenticated
-                        | crate::kernel_error::ErrorCode::Timeout
-                ) {
-                    return e;
-                }
-                Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
-            })?,
+            DatabricksHttpClient::with_revocation(http_client_config, retry_configs, revocation)
+                .map_err(|e| {
+                    Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
+                })?,
         );
         let storage = Arc::new(crate::volume::Storage::new(
             http_client.config().clone(),
@@ -536,6 +526,7 @@ impl Session {
                 autocommit: std::sync::atomic::AtomicBool::new(true),
                 ignore_transactions: defaults.ignore_transactions,
                 storage,
+                proxy_relay,
             }),
         })
     }
@@ -1178,15 +1169,61 @@ fn build_proxy_config(proxy: Option<&ProxyConfig>) -> HttpProxyConfig {
         username,
         password,
         bypass_hosts,
-        auth,
+        // Negotiate is applied by `start_negotiate_relay`.
+        auth: _,
     } = proxy.clone();
     HttpProxyConfig {
         url,
         username,
         password,
         bypass_hosts,
-        auth,
     }
+}
+
+/// With Negotiate proxy auth, create one token (bounded by the connect
+/// timeout), start the relay and point `http_config` at it. Returns `None`
+/// for [`ProxyAuth::Default`](crate::config::ProxyAuth::Default).
+async fn start_negotiate_relay(
+    config: &SessionConfig,
+    http_config: &mut HttpClientConfig,
+    runtime: &tokio::runtime::Handle,
+) -> Result<Option<Arc<crate::client::proxy_relay::ProxyRelay>>> {
+    let Some(proxy) = config.proxy.as_ref() else {
+        return Ok(None);
+    };
+    let Some(source) = crate::client::proxy_negotiate::NegotiateSource::resolve(
+        proxy.url.as_deref(),
+        proxy.username.as_deref(),
+        proxy.password.as_deref(),
+        &proxy.auth,
+    )?
+    else {
+        return Ok(None);
+    };
+    let preflight = source.clone();
+    let timeout = http_config.connect_timeout;
+    match tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || preflight.header()),
+    )
+    .await
+    {
+        Ok(Ok(token)) => drop(token?),
+        Ok(Err(e)) => {
+            return Err(Error::internal().message(format!("Negotiate proxy token task failed: {e}")))
+        }
+        Err(_) => {
+            return Err(Error::timeout().message(format!(
+                "Negotiate proxy authentication failed: no token within {}s",
+                timeout.as_secs_f64()
+            )))
+        }
+    }
+    // `resolve` accepted the URL, so it is set.
+    let url = proxy.url.as_deref().unwrap_or_default();
+    let relay = crate::client::proxy_relay::ProxyRelay::start(runtime, source, url).await?;
+    http_config.proxy = relay.proxy_config(proxy.bypass_hosts.clone());
+    Ok(Some(relay))
 }
 
 /// End-to-end wall-clock budget for downloading a single CloudFetch

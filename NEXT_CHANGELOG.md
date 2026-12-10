@@ -11,11 +11,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
-- Kerberos (`Proxy-Authorization: Negotiate`) authentication to HTTP proxies via `ProxyConfig::auth` / `ProxyAuth::Negotiate` and the C ABI setter `kernel_session_config_set_proxy_negotiate`, behind the non-default cargo feature `proxy-negotiate`. On Linux it loads MIT Kerberos (`libgssapi_krb5.so.2`) only when used, so builds with the feature still run without it.
+- Kerberos (`Proxy-Authorization: Negotiate`) authentication to HTTP proxies via `ProxyConfig::auth` and the C ABI setter `kernel_session_config_set_proxy_negotiate`, behind the non-default cargo feature `proxy-negotiate`. Each new proxy connection gets a fresh token.
 
 ### Changed
-
-- `client::ProxyConfig`, the advanced HTTP-client proxy settings, has a new `auth` field and is now `#[non_exhaustive]`. Code that builds it with a struct literal must start from `ProxyConfig::default()` and assign fields.
 
 ### Updated
 

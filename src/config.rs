@@ -1159,41 +1159,23 @@ impl std::fmt::Debug for ProxyConfig {
 
 /// How the kernel authenticates to the HTTP proxy in [`ProxyConfig::url`].
 ///
-/// Both Negotiate variants send `Proxy-Authorization: Negotiate <token>` on
-/// the HTTP `CONNECT` to the proxy only, never to the warehouse or storage.
-/// A token is created when each HTTP client is built (at session open, and
-/// lazily for Volume storage); failure stops that operation before network
-/// I/O. A proxy `CONNECT` answered with `407` gets one fresh-token retry per
-/// request hop, including Volume PUT, GET and REMOVE storage requests. A
-/// second `407` fails the request. Negotiate
-/// never falls back to Basic, a direct connection or an environment proxy.
-/// It needs an `http://` or `https://` [`ProxyConfig::url`] and no Basic
-/// credentials. The token is only ever sent on a `CONNECT`, so with
-/// Negotiate every request must be `https://`: a plain-HTTP request, or a
-/// redirect to one, is refused, even to a host on the bypass list.
+/// The Negotiate variants send `Proxy-Authorization: Negotiate <token>` on
+/// each `CONNECT` to the proxy, with a fresh token for every new proxy
+/// connection, and never to the server. They need an `http://` proxy URL and
+/// no Basic credentials. `Session::open` creates one token first and fails
+/// with `Unauthenticated` when it cannot. A proxy 407 fails the request.
+/// Negotiate never falls back to Basic, a direct connection or an
+/// environment proxy.
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub enum ProxyAuth {
     /// Basic credentials from the URL or `username` / `password`, or none.
     #[default]
     Default,
-    /// Kerberos via MIT GSSAPI on Linux (`libgssapi_krb5.so.2`, loaded only
-    /// when a token is needed). Non-Linux platforms link through cross-krb5:
-    /// GSS.framework on macOS, SSPI on Windows, and system GSSAPI on other
-    /// Unix (including BSDs, illumos and Android). Takes no password or
-    /// keytab setting and no delegation; it uses the ambient credentials
-    /// (the credential cache or Windows logon session), which may come from
-    /// a client keytab. The target is
-    /// `<service>/<host>[@<realm>]`, by default `HTTP/<proxy host>` in the
-    /// default realm. The host is not canonicalized, so the proxy host in the
-    /// URL must be the service principal's fully qualified name. Every
-    /// platform sends a raw Kerberos token, which MIT and Heimdal acceptors
-    /// (such as squid's `negotiate_kerberos_auth`) accept under `Negotiate`;
-    /// a proxy that accepts only SPNEGO-wrapped tokens rejects it with 407.
-    /// That includes Windows, which requests Kerberos directly, not SSPI's
-    /// Negotiate package, so it fails closed instead of falling back to NTLM.
-    /// Requires the `proxy-negotiate` cargo feature; without it,
-    /// `Session::open` rejects this variant as unsupported.
+    /// Kerberos with the ambient credentials (the credential cache, or the
+    /// Windows logon session). The target is `<service>@<host>`, by default
+    /// `HTTP@<proxy host>`, or `<service>/<host>@<realm>` when `realm` is set.
+    /// Requires the `proxy-negotiate` cargo feature.
     Negotiate {
         /// Service part of the target name. Default `HTTP`.
         service: Option<String>,
@@ -1202,9 +1184,8 @@ pub enum ProxyAuth {
         /// Realm of the target name. Default: the Kerberos default realm.
         realm: Option<String>,
     },
-    /// Tokens come from a caller-supplied callback (used by the Python
-    /// binding, which creates them with the same libraries as its Thrift
-    /// path). Needs no cargo feature.
+    /// Tokens from a caller callback (the Python binding). Needs no cargo
+    /// feature.
     NegotiateCallback(NegotiateTokenCallback),
 }
 
@@ -1227,11 +1208,11 @@ impl std::fmt::Debug for ProxyAuth {
     }
 }
 
-/// Callback returning one raw (not base64) SPNEGO or Kerberos token for the
-/// proxy. It is called from a blocking thread, at most once per HTTP client
-/// build plus once per proxy `407`, and must return a new token each time
-/// (proxies reject replayed tokens). An `Err` or an empty token fails the
-/// request closed; the message must not contain token bytes.
+/// Callback returning one raw (not base64) Kerberos or SPNEGO token for the
+/// proxy. It is called on a blocking thread for every new proxy connection,
+/// possibly concurrently, and must return a new token each time. An `Err` or
+/// an empty token fails that connection. The message must not contain token
+/// bytes.
 #[derive(Clone)]
 pub struct NegotiateTokenCallback(
     pub(crate) std::sync::Arc<dyn Fn() -> std::result::Result<Vec<u8>, String> + Send + Sync>,

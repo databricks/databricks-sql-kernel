@@ -269,10 +269,9 @@ fn build_http_config(
 /// Explicit proxy from the `proxy_*` kwargs; `None` keeps the kernel's
 /// environment-variable proxy behaviour. `proxy_negotiate_token` is a
 /// zero-argument callable returning one raw SPNEGO/Kerberos token
-/// (`bytes`) for the proxy. The kernel calls it from a worker thread at
-/// session open, once more if the proxy answers a `CONNECT` with 407, and
-/// on every 407 rebuild, possibly concurrently from several threads. If it
-/// raises or returns no token, the request fails closed. The returned link
+/// (`bytes`) for the proxy. The kernel calls it from a worker thread for
+/// every new proxy connection, possibly concurrently. If it raises or
+/// returns no token, that connection fails. The returned link
 /// keeps the callable visible to the cycle collector.
 fn build_proxy_config(
     url: Option<String>,
@@ -436,11 +435,10 @@ impl Session {
     /// list requires `proxy_url`: passing it alone raises `ValueError`.
     /// `proxy_negotiate_token` (requires `proxy_url`) authenticates to it
     /// with `Proxy-Authorization: Negotiate`: a zero-argument callable
-    /// returning one raw SPNEGO/Kerberos token as `bytes`. It is called at
-    /// session open, for the Volume client, and on every proxy 407 rebuild,
-    /// possibly concurrently from several threads. If it raises or returns
-    /// no token, the connection fails; it never falls back to another proxy
-    /// or a direct connection.
+    /// returning one raw SPNEGO/Kerberos token as `bytes`. It is called for
+    /// every new proxy connection, possibly concurrently from several
+    /// threads. If it raises or returns no token, that connection fails. It
+    /// never falls back to another proxy or a direct connection.
     ///
     /// Retry/backoff: all optional, default to the kernel's built-in
     /// policy (1s/60s backoff, 6 total attempts, 900s budget) when
