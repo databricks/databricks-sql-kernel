@@ -198,6 +198,11 @@ impl ExecutedStatement {
         if let Some(task) = self.auto_close.take() {
             await_auto_close(task, &self.closed).await
         } else {
+            // A parent re-execution can claim a detached close before this
+            // handle is closed. Do not report success while that close is
+            // still running (or has failed): stale handles return the same
+            // invalid-handle error as other executed-statement operations.
+            self.valid.check()?;
             self.close_server_statement().await
         }
     }

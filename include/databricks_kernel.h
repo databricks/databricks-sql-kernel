@@ -1065,9 +1065,11 @@ KernelStatusCode kernel_executed_statement_is_volume_operation(
 const char* kernel_executed_statement_query_id(const kernel_executed_statement_t* exec);
 
 KernelStatusCode kernel_executed_statement_close(kernel_executed_statement_t* exec);
-/* Wait for the server-side close and free exec, even on failure. If an
- * automatic close fails after the handle is dropped without waiting, it is
- * logged but is not retried. */
+/* Wait for the server-side close and free exec, even on failure. If the parent
+ * invalidated an undrained handle, returns InvalidStatementHandle instead of
+ * claiming that its detached cleanup has completed. If an automatic close
+ * fails after the handle is dropped without waiting, it is logged but not
+ * retried. */
 KernelStatusCode kernel_executed_statement_close_wait(kernel_executed_statement_t* exec);
 
 /* ─── Executed statement (caller-driven async) ─────────────────── */

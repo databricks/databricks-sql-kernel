@@ -181,7 +181,9 @@ kernel-owned work, including inline cleanup.
 caller's ID. The automatic close after a drain carries the ID of the call that
 reached the end of the stream. `kernel_executed_statement_close_wait` sends the
 DELETE with the caller's ID, or waits for that automatic close, and returns after
-the DELETE completes. `kernel_executed_statement_close` on a statement that was
+the DELETE completes. If the parent invalidated an undrained handle, it returns
+`InvalidStatementHandle` rather than reporting success for detached cleanup.
+`kernel_executed_statement_close` on a statement that was
 not drained, and the drop fallback, use zero. Result-stream prefetch, link fetch and
 refresh carry the ID active when each task was spawned, including one set for a
 later result call.

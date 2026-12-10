@@ -508,6 +508,64 @@ async fn mount_single_batch(server: &MockServer) {
 }
 
 #[test]
+fn stale_undrained_handle_does_not_report_cleanup_success() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let count = Arc::new(AtomicUsize::new(0));
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        mount_single_batch(&server).await;
+        let count = Arc::clone(&count);
+        Mock::given(method("DELETE"))
+            .and(path("/api/2.0/sql/statements/stmt-reader"))
+            .respond_with(move |_: &Request| {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    entered_tx.send(()).unwrap();
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_secs(5))
+                        .set_body_string("{}")
+                } else {
+                    ResponseTemplate::new(200).set_body_string("{}")
+                }
+            })
+            .mount(&server)
+            .await;
+        server
+    });
+    unsafe {
+        let session = open(&server, &Arc::new(Probe::default()), false);
+        let (stmt, exec, stream) = execute(session);
+        let mut replacement: *mut kernel_executed_statement_t = std::ptr::null_mut();
+        assert_eq!(
+            kernel_statement_execute(stmt, &mut replacement),
+            KernelStatusCode::Success
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("parent close started");
+        let started = Instant::now();
+        kernel_set_call_context(555);
+        let status = kernel_executed_statement_close_wait(exec);
+        kernel_set_call_context(0);
+        assert_eq!(status, KernelStatusCode::InvalidStatementHandle);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "parent DELETE was still pending"
+        );
+        assert_eq!(
+            kernel_result_stream_close(stream),
+            KernelStatusCode::Success
+        );
+        assert_eq!(
+            kernel_executed_statement_close(replacement),
+            KernelStatusCode::Success
+        );
+        assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
+        assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+    }
+}
+
+#[test]
 fn failed_finished_automatic_close_is_joined_then_drop_retries() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (sent, received) = mpsc::channel();
