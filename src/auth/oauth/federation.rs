@@ -35,7 +35,10 @@
 //! If the exchange fails for any reason, the original token is used instead of
 //! surfacing an error. This matches the BYOT spec ("in order to not break
 //! existing use cases … if any failure happens we will continue with the
-//! existing JWT token instead of throwing right away").
+//! existing JWT token instead of throwing right away"). Outcomes are cached per
+//! source token until expiry, with failed exchanges retried after 60 seconds.
+//! The cache holds at most 1024 sources and evicts the oldest when full, so an
+//! evicted source may be exchanged again sooner.
 //!
 //! # Wire contract
 //!
@@ -62,6 +65,7 @@ use crate::klog::{debug, warn};
 use crate::util::runtime::block_on_in_runtime;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::runtime::{Handle as RuntimeHandle, RuntimeFlavor};
 
@@ -114,16 +118,20 @@ pub struct FederationProvider {
     runtime_handle: RuntimeHandle,
     /// Exchange results and async single-flight locks, both keyed by source.
     cache: RwLock<HashMap<String, CacheEntry>>,
+    cache_sequence: AtomicU64,
     flights: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 /// Delay before retrying a failed exchange for the same source token.
 const FAILED_EXCHANGE_RETRY_DELAY_SECONDS: i64 = 60;
+/// Bound retained source credentials even when a provider rotates on every call.
+const MAX_CACHED_EXCHANGES: usize = 1024;
 
 /// A cached exchange outcome: the source token it was derived from, and the
 /// resulting in-house token.
 struct CacheEntry {
     exchanged: OAuthToken,
+    sequence: u64,
 }
 
 impl std::fmt::Debug for CacheEntry {
@@ -176,6 +184,7 @@ impl FederationProvider {
             http_client: Arc::downgrade(http_client),
             runtime_handle: RuntimeHandle::current(),
             cache: RwLock::new(HashMap::new()),
+            cache_sequence: AtomicU64::new(0),
             flights: Mutex::new(HashMap::new()),
         })
     }
@@ -298,11 +307,28 @@ impl FederationProvider {
         )
     }
 
-    /// Store this source's outcome and prune expired entries.
+    /// Store this source's outcome, pruning expired entries and bounding retained
+    /// credentials by evicting the oldest cached source when the cache is full.
     fn store(&self, source_token: &str, exchanged: OAuthToken) {
         if let Ok(mut cache) = self.cache.write() {
             cache.retain(|_, entry| !entry.exchanged.is_expired());
-            cache.insert(source_token.to_string(), CacheEntry { exchanged });
+            if cache.len() >= MAX_CACHED_EXCHANGES && !cache.contains_key(source_token) {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.sequence)
+                    .map(|(source, _)| source.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            let sequence = self.cache_sequence.fetch_add(1, Ordering::Relaxed);
+            cache.insert(
+                source_token.to_string(),
+                CacheEntry {
+                    exchanged,
+                    sequence,
+                },
+            );
         }
     }
 }
@@ -516,8 +542,30 @@ mod tests {
             http_client: Arc::downgrade(&http_client),
             runtime_handle: RuntimeHandle::current(),
             cache: RwLock::new(HashMap::new()),
+            cache_sequence: AtomicU64::new(0),
             flights: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[tokio::test]
+    async fn exchange_cache_evicts_oldest_source_at_capacity() {
+        let provider = provider_for("https://ws.cloud.databricks.com", "Bearer x");
+        for n in 0..MAX_CACHED_EXCHANGES {
+            let source = format!("fake-source-{n}");
+            provider.store(&source, FederationProvider::fallback_token(&source));
+        }
+        // Replacing an existing source does not evict another entry, and makes
+        // the replacement newer than the remaining entries.
+        provider.store(
+            "fake-source-0",
+            FederationProvider::fallback_token("fake-source-0"),
+        );
+        assert_eq!(provider.cache.read().unwrap().len(), MAX_CACHED_EXCHANGES);
+        provider.store("fake-new", FederationProvider::fallback_token("fake-new"));
+        assert_eq!(provider.cache.read().unwrap().len(), MAX_CACHED_EXCHANGES);
+        assert!(provider.cached_for("fake-source-0").is_some());
+        assert!(provider.cached_for("fake-source-1").is_none());
+        assert!(provider.cached_for("fake-new").is_some());
     }
 
     // These use `provider_for`, which calls `RuntimeHandle::current()`, so

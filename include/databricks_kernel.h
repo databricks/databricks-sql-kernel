@@ -385,9 +385,11 @@ KernelStatusCode kernel_session_config_set_auth_external_with_context(
 /* Enable native JWT-bearer federation for a previously registered external
  * callback. The optional client ID selects SP-wide federation; NULL or empty
  * selects account-wide federation. Foreign bearer JWTs are exchanged through
- * the session HTTP client; successes are cached until expiry, and failures
- * use the original token for 60 seconds. Other headers pass through. Returns
- * InvalidArgument if external auth has not been registered. */
+ * the session HTTP client; successes are cached until expiry, and failures use
+ * the original token for up to 60 seconds. The cache holds at most 1024 source
+ * tokens, evicting the oldest when full, so either can be retried sooner.
+ * Other headers pass through. Returns InvalidArgument if external auth has not
+ * been registered. */
 KernelStatusCode kernel_session_config_set_auth_external_federation(
     KernelSessionConfig* config, const char* identity_federation_client_id);
 KernelStatusCode kernel_auth_headers_add(KernelAuthHeaders* headers, const char* name,

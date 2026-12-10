@@ -168,7 +168,9 @@ exchange does not run for this variant. The Rust `ExternalFederation` variant or
 C `kernel_session_config_set_auth_external_federation` opts into native
 federation of foreign-issuer bearer JWTs through the session's HTTP client.
 It uses the JWT-bearer grant, caches exchanged tokens until expiry, and falls
-back to the source token for 60 seconds after an exchange failure. Its optional
+back to the source token for up to 60 seconds after an exchange failure. The
+cache holds at most 1024 source tokens; adding another evicts the oldest cached
+entry, so an evicted source may be exchanged again sooner. Its optional
 identity-federation client ID selects SP-wide federation; without it the request
 uses account-wide federation. This opt-in is available only to Rust and C;
 Python and Node external providers do not expose it.
