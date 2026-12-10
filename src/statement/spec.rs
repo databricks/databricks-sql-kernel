@@ -247,7 +247,8 @@ pub struct StatementSpec {
     /// With directories from either place, executing a statement the server
     /// marks as a Volume PUT, GET or REMOVE also runs its storage transfer, and
     /// the execution fails if the transfer does. Without them, it moves no file.
-    /// Either way the instruction row stays readable. `[]` allows only REMOVE.
+    /// Either way the instruction row stays readable. `[]` allows no local file,
+    /// so only REMOVE and `PUT '__input_stream__'` run.
     ///
     /// The local path, with symlinks resolved, must be inside one of the
     /// directories when the file is opened or created. The check assumes
