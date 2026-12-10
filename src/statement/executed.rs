@@ -28,7 +28,8 @@
 //! caller finishes iterating rows and then closes the statement
 //! separately.
 
-use crate::kernel_error::Result;
+use crate::auth::call_context::spawn_in_call_context;
+use crate::kernel_error::{Error, Result};
 use crate::klog::warn;
 use crate::result_stream::{ResultBatch, ResultStream, SchemaRef};
 use crate::session::SessionInner;
@@ -59,6 +60,8 @@ pub struct ExecutedStatement {
     /// skip its fire-and-forget cleanup so an explicit close
     /// doesn't trigger a redundant background spawn.
     closed: Arc<AtomicBool>,
+    /// Retained even after completion so an awaited close can observe its result.
+    auto_close: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
 impl ExecutedStatement {
@@ -84,6 +87,7 @@ impl ExecutedStatement {
             valid,
             result_stream,
             closed,
+            auto_close: None,
             status,
         }
     }
@@ -147,7 +151,7 @@ impl ExecutedStatement {
         }
         // End-of-stream: every lazy link fetch has completed, so the
         // server statement is safe to close.
-        self.spawn_close_if_open();
+        self.spawn_auto_close_if_open();
         Ok(None)
     }
 
@@ -172,7 +176,7 @@ impl ExecutedStatement {
             )),
             State::Pending => Ok(crate::result_stream::TryNextBatch::Pending),
             State::End => {
-                self.spawn_close_if_open();
+                self.spawn_auto_close_if_open();
                 Ok(crate::result_stream::TryNextBatch::End)
             }
         }
@@ -186,6 +190,35 @@ impl ExecutedStatement {
     pub async fn close(&mut self) -> Result<()> {
         self.result_stream.finish_telemetry();
         self.close_server_statement().await
+    }
+
+    /// Wait for a drain-triggered close, or close the server statement directly.
+    pub(crate) async fn close_wait(&mut self) -> Result<()> {
+        self.result_stream.finish_telemetry();
+        if let Some(task) = self.auto_close.take() {
+            await_auto_close(task, &self.closed).await
+        } else {
+            self.close_server_statement().await
+        }
+    }
+
+    fn spawn_auto_close_if_open(&mut self) {
+        if self.auto_close.is_some() || self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let transport = Arc::clone(self.session.transport());
+        let runtime = self.session.runtime_handle().clone();
+        let statement_id = self.statement_id.clone();
+        let closed = Arc::clone(&self.closed);
+        self.auto_close = Some(spawn_in_call_context(&runtime, async move {
+            let result = transport.close_statement(&statement_id).await;
+            if let Err(error) = &result {
+                closed.store(false, Ordering::Release);
+                warn!(statement_id = %statement_id, error = %error,
+                    "automatic close_statement failed");
+            }
+            result
+        }));
     }
 
     async fn close_server_statement(&self) -> Result<()> {
@@ -218,10 +251,8 @@ impl ExecutedStatement {
         .await
     }
 
-    /// Spawn a fire-and-forget `CloseStatement` unless the statement is
-    /// already closed (`closed` flag). Shared by [`Self::next_batch`]'s
-    /// auto-close-on-drain and `Drop`. The `swap` makes whichever fires
-    /// first win; the other observes `closed=true` and skips.
+    /// Spawn the `Drop` fallback unless the statement is already closed.
+    /// The `swap` prevents a duplicate while another close is in progress.
     fn spawn_close_if_open(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
@@ -341,6 +372,19 @@ impl ExecutedStatement {
     }
 }
 
+async fn await_auto_close(
+    task: tokio::task::JoinHandle<Result<()>>,
+    closed: &AtomicBool,
+) -> Result<()> {
+    match task.await {
+        Ok(result) => result,
+        Err(_) => {
+            closed.store(false, Ordering::Release);
+            Err(Error::internal().message("automatic statement close task failed"))
+        }
+    }
+}
+
 #[async_trait]
 impl ExecutedStatementHandle for ExecutedStatement {
     fn statement_id(&self) -> &str {
@@ -377,5 +421,39 @@ impl Drop for ExecutedStatement {
         // Drop must not panic and can't surface failure — fire-and-
         // forget; the runtime keeps the task alive until completion.
         self.spawn_close_if_open();
+    }
+}
+
+#[cfg(test)]
+mod close_task_tests {
+    use super::*;
+    use crate::kernel_error::ErrorCode;
+
+    #[tokio::test]
+    async fn completed_auto_close_result_is_joined() {
+        let closed = AtomicBool::new(false);
+        let task = tokio::spawn(async { Err(Error::internal().message("close failed")) });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let error = await_auto_close(task, &closed).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(!closed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn panicked_and_cancelled_auto_close_are_internal_and_retriable() {
+        let closed = AtomicBool::new(true);
+        let task = tokio::spawn(async { panic!("test close task panic") });
+        let error = await_auto_close(task, &closed).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(!closed.load(Ordering::Acquire));
+
+        closed.store(true, Ordering::Release);
+        let task = tokio::spawn(std::future::pending());
+        task.abort();
+        let error = await_auto_close(task, &closed).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(!closed.load(Ordering::Acquire));
     }
 }

@@ -170,6 +170,10 @@ static int32_t probe_headers(void* user_data, uint64_t call_context, KernelAuthH
   return 0;
 }
 
+static int32_t probe_headers_legacy(void* user_data, KernelAuthHeaders* headers) {
+  return probe_headers(user_data, 0, headers);
+}
+
 static void probe_release(void* user_data) { ((ExternalProbe*)user_data)->releases++; }
 
 static void test_auth_external_setter(void) {
@@ -177,7 +181,7 @@ static void test_auth_external_setter(void) {
   ExternalProbe probe = {0, 0, "fail", 0};
 
   /* Rejected calls never take ownership of user_data. */
-  KernelStatusCode rc = kernel_session_config_set_auth_external(NULL, probe_headers,
+  KernelStatusCode rc = kernel_session_config_set_auth_external(NULL, probe_headers_legacy,
                                                                 probe_release, &probe);
   CHECK(rc == KernelStatusCode_InvalidArgument, "set_auth_external(NULL cfg) → InvalidArgument");
   (void)kernel_session_config_new(&config);
@@ -187,19 +191,34 @@ static void test_auth_external_setter(void) {
   CHECK(probe.releases == 0, "rejected set_auth_external does not release user_data");
 
   /* Replacing the callback releases it exactly once. */
-  rc = kernel_session_config_set_auth_external(config, probe_headers, probe_release, &probe);
+  rc = kernel_session_config_set_auth_external(config, probe_headers_legacy, probe_release, &probe);
   CHECK(rc == KernelStatusCode_Success, "set_auth_external succeeds");
   rc = kernel_session_config_set_auth_pat(config, "dapi-not-a-real-token");
   CHECK(probe.releases == 1, "a later set_auth_* releases the callback once");
   kernel_session_config_free(config);
   CHECK(probe.releases == 1 && probe.calls == 0, "replaced callback is never called");
 
+  /* The context-aware setter has the same ownership rules. */
+  probe.releases = 0;
+  rc = kernel_session_config_set_auth_external_with_context(NULL, probe_headers, probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "context setter rejects NULL config");
+  (void)kernel_session_config_new(&config);
+  rc = kernel_session_config_set_auth_external_with_context(config, NULL, probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "context setter rejects NULL callback");
+  CHECK(probe.releases == 0, "rejected context registrations retain user_data");
+  rc = kernel_session_config_set_auth_external_with_context(config, probe_headers, probe_release, &probe);
+  CHECK(rc == KernelStatusCode_Success, "context setter succeeds");
+  rc = kernel_session_config_set_auth_pat(config, "dapi-not-a-real-token");
+  CHECK(probe.releases == 1, "replacing context callback releases once");
+  kernel_session_config_free(config);
+  CHECK(probe.releases == 1, "replaced context callback is not released again");
+
   /* A failing callback fails open with its message, once, without retry. */
   config = NULL;
   probe.releases = 0;
   (void)kernel_session_config_new(&config);
   (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
-  (void)kernel_session_config_set_auth_external(config, probe_headers, probe_release, &probe);
+  (void)kernel_session_config_set_auth_external_with_context(config, probe_headers, probe_release, &probe);
   kernel_session_t* session = NULL;
   kernel_set_call_context(42);
   rc = kernel_session_open(config, &session);
@@ -220,7 +239,7 @@ static void test_auth_external_setter(void) {
   probe = (ExternalProbe){0, 0, "crlf", 999};
   (void)kernel_session_config_new(&config);
   (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
-  (void)kernel_session_config_set_auth_external(config, probe_headers, probe_release, &probe);
+  (void)kernel_session_config_set_auth_external_with_context(config, probe_headers, probe_release, &probe);
   rc = kernel_session_open(config, &session);
   CHECK(rc == KernelStatusCode_Unauthenticated, "CR/LF header value → Unauthenticated");
   CHECK(probe.call_context == 0, "reset call context defaults to zero");
@@ -229,6 +248,22 @@ static void test_auth_external_setter(void) {
             strstr(err.message, "X-Injected") == NULL,
         "CR/LF rejection does not echo the value");
   CHECK(probe.releases == 1, "CR/LF failure releases user_data once");
+
+  /* A host built against the released two-argument ABI still receives headers. */
+  config = NULL;
+  probe = (ExternalProbe){0, 0, "fail", 999};
+  (void)kernel_session_config_new(&config);
+  (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
+  (void)kernel_session_config_set_auth_external(config, probe_headers_legacy, probe_release, &probe);
+  kernel_set_call_context(43);
+  rc = kernel_session_open(config, &session);
+  kernel_set_call_context(0);
+  CHECK(rc == KernelStatusCode_Unauthenticated, "legacy callback failure propagates");
+  memset(&err, 0, sizeof(err));
+  CHECK(kernel_get_last_error(&err) && err.message != NULL &&
+            strstr(err.message, "probe provider says no") != NULL,
+        "legacy callback receives a valid headers pointer");
+  CHECK(probe.calls == 1 && probe.releases == 1, "legacy callback runs and releases once");
 
   rc = kernel_auth_headers_add(NULL, "Authorization", "Bearer x");
   CHECK(rc == KernelStatusCode_InvalidArgument, "auth_headers_add(NULL) → InvalidArgument");

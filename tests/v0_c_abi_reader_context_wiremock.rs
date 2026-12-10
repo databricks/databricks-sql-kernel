@@ -30,14 +30,14 @@ use databricks_sql_kernel::c_abi::result::{
 };
 use databricks_sql_kernel::c_abi::session::{
     kernel_auth_headers_add, kernel_session_close, kernel_session_config_new,
-    kernel_session_config_set_auth_external, kernel_session_config_set_client_conf,
+    kernel_session_config_set_auth_external_with_context, kernel_session_config_set_client_conf,
     kernel_session_config_set_http_path, kernel_session_new_statement, kernel_session_open,
     kernel_session_t, KernelAuthHeaders, KernelSessionConfig,
 };
 use databricks_sql_kernel::c_abi::statement::{
-    kernel_executed_statement_close, kernel_executed_statement_get_result_stream,
-    kernel_executed_statement_t, kernel_statement_close, kernel_statement_execute,
-    kernel_statement_set_sql, kernel_statement_t,
+    kernel_executed_statement_close, kernel_executed_statement_close_wait,
+    kernel_executed_statement_get_result_stream, kernel_executed_statement_t,
+    kernel_statement_close, kernel_statement_execute, kernel_statement_set_sql, kernel_statement_t,
 };
 use databricks_sql_kernel::c_abi::{kernel_set_call_context, KernelStatusCode};
 use serde_json::{json, Value};
@@ -141,7 +141,7 @@ unsafe fn open(server: &MockServer, probe: &Arc<Probe>, cloud: bool) -> *mut ker
         );
     }
     assert_eq!(
-        kernel_session_config_set_auth_external(
+        kernel_session_config_set_auth_external_with_context(
             config,
             Some(headers),
             Some(release),
@@ -288,8 +288,8 @@ fn inline_prefetch_keeps_execute_context_and_cleanup_has_none() {
     assert!(
         requests.iter().any(|r| r.method.as_str() == "DELETE"
             && r.url.path() == "/api/2.0/sql/statements/stmt-reader"
-            && context(r) == Some("0")),
-        "automatic close must have no caller"
+            && context(r) == Some("444")),
+        "automatic close retains the draining caller"
     );
 }
 
@@ -377,6 +377,267 @@ fn run_cloudfetch_refresh(try_first: bool) -> Vec<Request> {
     rt.block_on(wait_for_statement_close(&server))
 }
 
+#[test]
+fn close_wait_preserves_context_and_waits_for_delete() {
+    for drain in ["none", "next", "try"] {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let server =
+            rt.block_on(async {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .and(path(SESSIONS))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(
+                        r#"{"session_id":"sess-reader","warehouse_id":"test_wh"}"#,
+                    ))
+                    .mount(&server)
+                    .await;
+                let first = arrow_bytes(1);
+                let mut body = response(json!({"chunk_index": 0, "row_offset": 0, "row_count": 1,
+                "byte_count": first.len(), "attachment": STANDARD.encode(first)}));
+                body["manifest"]["total_chunk_count"] = json!(1);
+                body["manifest"]["total_row_count"] = json!(1);
+                Mock::given(method("POST"))
+                    .and(path(STATEMENTS))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .mount(&server)
+                    .await;
+                Mock::given(method("DELETE"))
+                    .and(path("/api/2.0/sql/statements/stmt-reader"))
+                    .respond_with(move |_: &Request| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10));
+                        ResponseTemplate::new(200).set_body_string("{}")
+                    })
+                    .mount(&server)
+                    .await;
+                Mock::given(method("DELETE"))
+                    .and(path("/api/2.0/sql/warehouses/test_wh/sessions/sess-reader"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                    .mount(&server)
+                    .await;
+                server
+            });
+        let probe = Arc::new(Probe::default());
+        unsafe {
+            let session = open(&server, &probe, false);
+            let (stmt, exec, stream) = execute(session);
+            if drain != "none" {
+                next(stream, 333, true);
+                if drain == "next" {
+                    next(stream, 444, false);
+                } else {
+                    assert!(try_next(stream, 444), "try_next must observe end");
+                }
+            }
+            let (done_tx, done_rx) = mpsc::channel();
+            let address = exec as usize;
+            let worker = std::thread::spawn(move || {
+                kernel_set_call_context(555);
+                let status = kernel_executed_statement_close_wait(
+                    address as *mut kernel_executed_statement_t,
+                );
+                kernel_set_call_context(0);
+                done_tx.send(status).unwrap();
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("close reached server");
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "close returned before response"
+            );
+            release_tx.send(()).unwrap();
+            assert_eq!(
+                done_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                KernelStatusCode::Success
+            );
+            worker.join().unwrap();
+            assert_eq!(
+                kernel_result_stream_close(stream),
+                KernelStatusCode::Success
+            );
+            assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
+            assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+        }
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        let deletes: Vec<_> = requests
+            .iter()
+            .filter(|r| {
+                r.method.as_str() == "DELETE"
+                    && r.url.path() == "/api/2.0/sql/statements/stmt-reader"
+            })
+            .collect();
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(
+            context(deletes[0]),
+            Some(if drain == "none" { "555" } else { "444" })
+        );
+    }
+}
+
+async fn mount_single_batch(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path(SESSIONS))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"session_id":"sess-reader","warehouse_id":"test_wh"}"#),
+        )
+        .mount(server)
+        .await;
+    let first = arrow_bytes(1);
+    let mut body = response(json!({"chunk_index": 0, "row_offset": 0, "row_count": 1,
+        "byte_count": first.len(), "attachment": STANDARD.encode(first)}));
+    body["manifest"]["total_chunk_count"] = json!(1);
+    body["manifest"]["total_row_count"] = json!(1);
+    Mock::given(method("POST"))
+        .and(path(STATEMENTS))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/2.0/sql/warehouses/test_wh/sessions/sess-reader"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(server)
+        .await;
+}
+
+#[test]
+fn failed_finished_automatic_close_is_joined_then_drop_retries() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (sent, received) = mpsc::channel();
+    let count = Arc::new(AtomicUsize::new(0));
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        mount_single_batch(&server).await;
+        let count = Arc::clone(&count);
+        Mock::given(method("DELETE"))
+            .and(path("/api/2.0/sql/statements/stmt-reader"))
+            .respond_with(move |_: &Request| {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                sent.send(n).unwrap();
+                if n == 0 {
+                    ResponseTemplate::new(400).set_body_string("{}")
+                } else {
+                    ResponseTemplate::new(200).set_body_string("{}")
+                }
+            })
+            .mount(&server)
+            .await;
+        server
+    });
+    let probe = Arc::new(Probe::default());
+    unsafe {
+        let session = open(&server, &probe, false);
+        let (stmt, exec, stream) = execute(session);
+        next(stream, 333, true);
+        next(stream, 444, false);
+        assert_eq!(received.recv_timeout(Duration::from_secs(10)).unwrap(), 0);
+        // Allow the mock response to be processed before calling close_wait.
+        std::thread::sleep(Duration::from_millis(300));
+        kernel_set_call_context(555);
+        let status = kernel_executed_statement_close_wait(exec);
+        kernel_set_call_context(0);
+        assert_ne!(
+            status,
+            KernelStatusCode::Success,
+            "completed failed close must be joined"
+        );
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(10)).unwrap(),
+            1,
+            "Drop retries failed close"
+        );
+        assert_eq!(
+            kernel_result_stream_close(stream),
+            KernelStatusCode::Success
+        );
+        assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
+        assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+    }
+    let requests = rt.block_on(wait_for_statement_close(&server));
+    let ids: Vec<_> = requests
+        .iter()
+        .filter(|r| {
+            r.method.as_str() == "DELETE" && r.url.path() == "/api/2.0/sql/statements/stmt-reader"
+        })
+        .map(context)
+        .collect();
+    assert_eq!(ids, vec![Some("444"), Some("0")]);
+}
+
+#[test]
+fn undrained_close_is_nonblocking_and_uses_zero() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        mount_single_batch(&server).await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/2.0/sql/statements/stmt-reader"))
+            .respond_with(move |_: &Request| {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10));
+                ResponseTemplate::new(200).set_body_string("{}")
+            })
+            .mount(&server)
+            .await;
+        server
+    });
+    let probe = Arc::new(Probe::default());
+    unsafe {
+        let session = open(&server, &probe, false);
+        let (stmt, exec, stream) = execute(session);
+        let (done_tx, done_rx) = mpsc::channel();
+        let address = exec as usize;
+        let worker = std::thread::spawn(move || {
+            kernel_set_call_context(555);
+            let status =
+                kernel_executed_statement_close(address as *mut kernel_executed_statement_t);
+            kernel_set_call_context(0);
+            done_tx.send(status).unwrap();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("DELETE started");
+        let result = done_rx.recv_timeout(Duration::from_secs(2));
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            result.expect("close must not wait for DELETE"),
+            KernelStatusCode::Success
+        );
+        worker.join().unwrap();
+        assert_eq!(
+            kernel_result_stream_close(stream),
+            KernelStatusCode::Success
+        );
+        assert_eq!(kernel_statement_close(stmt), KernelStatusCode::Success);
+        assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+    }
+    let requests = rt.block_on(wait_for_statement_close(&server));
+    assert!(requests.iter().any(|r| r.method.as_str() == "DELETE"
+        && r.url.path() == "/api/2.0/sql/statements/stmt-reader"
+        && context(r) == Some("0")));
+}
+
+#[test]
+fn close_wait_rejects_null() {
+    assert_eq!(
+        unsafe { kernel_executed_statement_close_wait(std::ptr::null_mut()) },
+        KernelStatusCode::InvalidArgument
+    );
+}
+
 fn assert_cloudfetch_refresh_contexts(requests: &[Request], refresh_context: &str) {
     let link_gets: Vec<_> = requests
         .iter()
@@ -407,7 +668,7 @@ fn assert_cloudfetch_refresh_contexts(requests: &[Request], refresh_context: &st
     assert!(
         requests.iter().any(|r| r.method.as_str() == "DELETE"
             && r.url.path() == "/api/2.0/sql/statements/stmt-reader"
-            && context(r) == Some("0")),
-        "automatic close must have no caller"
+            && context(r) == Some("444")),
+        "automatic close retains the draining caller"
     );
 }

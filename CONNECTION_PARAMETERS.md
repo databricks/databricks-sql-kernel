@@ -169,13 +169,20 @@ Bindings: pyo3
 `auth_type="external"` + `header_provider` (a callable returning a
 `dict[str, str]`); napi `authMode: External` + an async `headerProvider`
 (second `openSession` argument) returning `HeaderEntry[]`; C ABI
-`kernel_session_config_set_auth_external` with a `KernelAuthHeadersCallback`.
-For the C ABI, set `kernel_set_call_context` before each blocking call and reset
-it afterwards on the same OS thread. The callback receives that ID, or zero for
-kernel-owned work, including automatic closes and inline cleanup.
+`kernel_session_config_set_auth_external` with a `KernelAuthHeadersCallback`,
+or `kernel_session_config_set_auth_external_with_context` with a
+`KernelAuthHeadersContextCallback`.
+For the C ABI, set `kernel_set_call_context` before kernel calls on this OS
+thread that can authenticate or start result work, including
+`kernel_result_stream_try_next_batch`, and reset it afterwards on the same OS
+thread. Only the context-aware callback receives that ID, or zero for
+kernel-owned work, including inline cleanup.
 `kernel_session_close` and `kernel_executed_async_statement_close` keep the
-caller's ID; `kernel_executed_statement_close` and the automatic close after a
-drain send their DELETE with ID zero. Result-stream prefetch, link fetch and
+caller's ID. The automatic close after a drain carries the ID of the call that
+reached the end of the stream. `kernel_executed_statement_close_wait` sends the
+DELETE with the caller's ID, or waits for that automatic close, and returns after
+the DELETE completes. `kernel_executed_statement_close` on a statement that was
+not drained, and the drop fallback, use zero. Result-stream prefetch, link fetch and
 refresh carry the ID active when each task was spawned, including one set for a
 later result call.
 Keep IDs registered for the life of a result stream; work may outlive stream

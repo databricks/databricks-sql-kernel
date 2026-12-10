@@ -88,9 +88,11 @@ thread_local! {
     static CALL_CONTEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Set the context ID for subsequent blocking C calls on this OS thread.
-/// Zero means no caller. The host must reset it to zero after the call and
-/// keep all three operations on the same OS thread.
+/// Set an opaque ID for kernel calls on this OS thread that can authenticate
+/// or start result work, including `kernel_result_stream_try_next_batch`.
+/// Only callbacks registered with `kernel_session_config_set_auth_external_with_context`
+/// receive the ID. Zero means no caller. The host must reset it to zero after
+/// the call and keep all three operations on the same OS thread.
 #[no_mangle]
 pub extern "C" fn kernel_set_call_context(id: u64) {
     CALL_CONTEXT.set(id);

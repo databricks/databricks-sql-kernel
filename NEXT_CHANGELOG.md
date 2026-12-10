@@ -11,9 +11,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
-- **Breaking (C ABI):** The C auth-headers callback receives the call-context ID set with
-  `kernel_set_call_context`, including on result fetches. This adds an argument to
-  `KernelAuthHeadersCallback`, so hosts must rebuild against the new header.
+- **C ABI:** Added `kernel_set_call_context` and the context-aware
+  `KernelAuthHeadersContextCallback` and `kernel_session_config_set_auth_external_with_context`
+  so external authentication can receive per-call IDs, including on result fetches.
+- **C ABI:** Added `kernel_executed_statement_close_wait` to wait for the server
+  statement to close while preserving the relevant call context.
 
 ### Changed
 

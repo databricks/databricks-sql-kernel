@@ -589,7 +589,8 @@ mod c_abi {
     use super::*;
     use databricks_sql_kernel::c_abi::session::{
         kernel_auth_headers_add, kernel_session_close, kernel_session_config_new,
-        kernel_session_config_set_auth_external, kernel_session_config_set_http_path,
+        kernel_session_config_set_auth_external,
+        kernel_session_config_set_auth_external_with_context, kernel_session_config_set_http_path,
         kernel_session_open, kernel_session_t, KernelAuthHeaders, KernelSessionConfig,
     };
     use databricks_sql_kernel::c_abi::session::{
@@ -609,11 +610,7 @@ mod c_abi {
         releases: AtomicUsize,
     }
 
-    unsafe extern "C" fn headers(
-        user_data: *mut c_void,
-        _call_context: u64,
-        out: *mut KernelAuthHeaders,
-    ) -> i32 {
+    unsafe extern "C" fn headers(user_data: *mut c_void, out: *mut KernelAuthHeaders) -> i32 {
         let probe = &*(user_data as *const Probe);
         let n = probe.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let value = CString::new(format!("Bearer c-tok-{n}")).unwrap();
@@ -754,7 +751,7 @@ mod c_abi {
                 KernelStatusCode::Success
             );
             assert_eq!(
-                kernel_session_config_set_auth_external(
+                kernel_session_config_set_auth_external_with_context(
                     config,
                     Some(context_headers),
                     Some(release_context_probe),
@@ -975,7 +972,7 @@ mod c_abi {
                 KernelStatusCode::Success
             );
             assert_eq!(
-                kernel_session_config_set_auth_external(
+                kernel_session_config_set_auth_external_with_context(
                     config,
                     Some(provide),
                     Some(release_probe),

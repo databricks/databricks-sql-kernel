@@ -142,10 +142,15 @@ pub struct KernelAuthHeaders {
 /// with [`kernel_auth_headers_set_error`]. The kernel copies every string before
 /// the callback returns. The callback runs on kernel threads, possibly
 /// concurrently, and must not call kernel entry points other than
-/// `kernel_auth_headers_*`. `call_context` is the calling thread's ID, or
-/// zero for calls without an ID and kernel-owned cleanup. Spawned result work
-/// retains the ID active at spawn and may outlive the call or result stream.
-pub type KernelAuthHeadersCallback = unsafe extern "C" fn(
+/// `kernel_auth_headers_*`.
+pub type KernelAuthHeadersCallback =
+    unsafe extern "C" fn(user_data: *mut c_void, headers: *mut KernelAuthHeaders) -> i32;
+
+/// Context-aware callback with the same contract as [`KernelAuthHeadersCallback`].
+/// `call_context` is the calling thread's ID, or zero for calls without an ID
+/// and kernel-owned cleanup. Spawned result work retains the ID active at spawn
+/// and may outlive the call or result stream.
+pub type KernelAuthHeadersContextCallback = unsafe extern "C" fn(
     user_data: *mut c_void,
     call_context: u64,
     headers: *mut KernelAuthHeaders,
@@ -156,9 +161,14 @@ pub type KernelAuthHeadersCallback = unsafe extern "C" fn(
 /// without opening, or when a later `set_auth_*` call replaces it.
 pub type KernelAuthReleaseCallback = unsafe extern "C" fn(user_data: *mut c_void);
 
-/// The callback registered by [`kernel_session_config_set_auth_external`].
+enum ExternalAuthCallbackKind {
+    Legacy(KernelAuthHeadersCallback),
+    Context(KernelAuthHeadersContextCallback),
+}
+
+/// The callback registered by an external authentication setter.
 pub(crate) struct ExternalAuthCallback {
-    callback: KernelAuthHeadersCallback,
+    callback: ExternalAuthCallbackKind,
     release: Option<KernelAuthReleaseCallback>,
     user_data: *mut c_void,
 }
@@ -184,7 +194,14 @@ impl ExternalAuthCallback {
             error: None,
         };
         // SAFETY: the host's callback contract; `out` outlives the call.
-        let status = unsafe { (self.callback)(self.user_data, call_context, &mut out) };
+        let status = unsafe {
+            match self.callback {
+                ExternalAuthCallbackKind::Legacy(callback) => callback(self.user_data, &mut out),
+                ExternalAuthCallbackKind::Context(callback) => {
+                    callback(self.user_data, call_context, &mut out)
+                }
+            }
+        };
         if status != 0 {
             let detail = out
                 .error
@@ -772,7 +789,32 @@ pub unsafe extern "C" fn kernel_session_config_set_auth_external(
         let callback = callback
             .ok_or_else(|| Error::invalid_argument().message("callback must not be null"))?;
         c.auth = Some(AuthSpec::External(ExternalAuthCallback {
-            callback,
+            callback: ExternalAuthCallbackKind::Legacy(callback),
+            release,
+            user_data,
+        }));
+        Ok(())
+    })
+}
+
+/// Register a context-aware host callback, with the same ownership and
+/// behavior as [`kernel_session_config_set_auth_external`].
+///
+/// # Safety
+/// `config` must be a live config handle. `callback` and `release` must be
+/// safe to call from any thread with `user_data` until `release` runs.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_auth_external_with_context(
+    config: *mut KernelSessionConfig,
+    callback: Option<KernelAuthHeadersContextCallback>,
+    release: Option<KernelAuthReleaseCallback>,
+    user_data: *mut c_void,
+) -> KernelStatusCode {
+    set_on_config(config, |c| {
+        let callback = callback
+            .ok_or_else(|| Error::invalid_argument().message("callback must not be null"))?;
+        c.auth = Some(AuthSpec::External(ExternalAuthCallback {
+            callback: ExternalAuthCallbackKind::Context(callback),
             release,
             user_data,
         }));
@@ -2847,7 +2889,7 @@ mod tests {
         });
         let auth = auth_spec_to_config(
             AuthSpec::External(ExternalAuthCallback {
-                callback: slow,
+                callback: ExternalAuthCallbackKind::Context(slow),
                 release: None,
                 user_data: &*gate as *const Gate as *mut c_void,
             }),

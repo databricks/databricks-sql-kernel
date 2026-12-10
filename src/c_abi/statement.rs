@@ -955,6 +955,37 @@ pub unsafe extern "C" fn kernel_executed_statement_close(
     KernelStatusCode::Success
 }
 
+/// Close the sync statement, waiting for its server-side close, and free the
+/// handle. A drain-triggered automatic close is joined if one was started.
+///
+/// # Safety
+/// `exec` must have been returned by [`kernel_statement_execute`] and not
+/// previously closed.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_executed_statement_close_wait(
+    exec: *mut kernel_executed_statement_t,
+) -> KernelStatusCode {
+    catch_ffi(|| {
+        if exec.is_null() {
+            return store_invalid_arg(
+                "kernel_executed_statement_close_wait: exec must not be null",
+            );
+        }
+        let mut handle = Box::from_raw(exec as *mut ExecutedHandle);
+        handle.alive.invalidate();
+        let exec_ptr: *mut ExecutedStatement = &mut handle.exec;
+        let result = block_on_ffi(move || {
+            let exec = unsafe { &mut *exec_ptr };
+            Box::pin(async move { exec.close_wait().await })
+        });
+        drop(handle);
+        match result {
+            Ok(()) => KernelStatusCode::Success,
+            Err(code) => code,
+        }
+    })
+}
+
 // ─── ExecutedAsyncStatement (async) ──────────────────────────────────────────
 //
 // The async submit path exposes caller-driven polling over the C ABI,
