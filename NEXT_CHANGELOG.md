@@ -21,9 +21,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
   `PUT '__input_stream__'`. `VolumeOptions` and `StatementSpec::volume` are
   removed, and a `REMOVE` of a missing object always succeeds.
 - **Breaking (C ABI):** `kernel_statement_set_volume_allowed_paths` replaces
-  `kernel_statement_set_volume_options` and takes no `REMOVE` flag;
-  `kernel_session_config_set_volume_allowed_paths` sets the session's
-  directories.
+  `kernel_statement_set_volume_options` and takes no `REMOVE` flag.
 
 ### Updated
 

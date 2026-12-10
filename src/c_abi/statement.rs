@@ -447,10 +447,12 @@ pub unsafe extern "C" fn kernel_statement_set_query_tags(
 }
 
 /// Set the local directories Volume transfers of `stmt` may use; see
-/// `StatementSpec::volume_allowed_paths`. `allowed_paths_json` is a JSON array
-/// of directories, or NULL to use the session's. The setting survives
-/// [`kernel_statement_set_sql`]. This API takes no upload bytes, so
-/// `PUT '__input_stream__'` fails.
+/// `StatementSpec::volume_allowed_paths`. With them, executing a Volume PUT, GET
+/// or REMOVE also runs its file transfer, and the execution fails if the
+/// transfer does. `allowed_paths_json` is a JSON array of directories; NULL
+/// clears them, so a Volume statement returns its instruction row without
+/// transferring. The setting survives [`kernel_statement_set_sql`]. This API
+/// takes no upload bytes, so `PUT '__input_stream__'` fails.
 ///
 /// # Safety
 /// `stmt` must be a live statement handle; `allowed_paths_json` must be NULL or
@@ -461,10 +463,27 @@ pub unsafe extern "C" fn kernel_statement_set_volume_allowed_paths(
     allowed_paths_json: *const c_char,
 ) -> KernelStatusCode {
     with_statement(stmt, |stmt| {
-        let paths = crate::c_abi::volume_allowed_paths(allowed_paths_json)?;
-        stmt.spec().volume_allowed_paths(paths);
+        let json = (!allowed_paths_json.is_null()).then(|| CStr::from_ptr(allowed_paths_json));
+        stmt.spec()
+            .volume_allowed_paths(volume_allowed_paths(json)?);
         Ok(())
     })
+}
+
+fn volume_allowed_paths(
+    allowed_paths_json: Option<&CStr>,
+) -> Result<Option<Vec<std::path::PathBuf>>, Error> {
+    let Some(json) = allowed_paths_json else {
+        return Ok(None);
+    };
+    let roots = json
+        .to_str()
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<std::path::PathBuf>>(text).ok())
+        .ok_or_else(|| {
+            Error::invalid_argument().message("allowed_paths_json must be a JSON array of strings")
+        })?;
+    Ok(Some(roots))
 }
 
 // ─── Execute (sync) ──────────────────────────────────────────────────────────
@@ -1361,15 +1380,14 @@ mod tests {
 
     #[test]
     fn volume_allowed_paths_parse_a_json_array_of_directories() {
-        let parse = |json: *const c_char| unsafe { crate::c_abi::volume_allowed_paths(json) };
         assert_eq!(
-            parse(cr#"["/data","/tmp"]"#.as_ptr()).unwrap(),
+            volume_allowed_paths(Some(cr#"["/data","/tmp"]"#)).unwrap(),
             Some(["/data", "/tmp"].map(std::path::PathBuf::from).to_vec())
         );
-        assert!(parse(std::ptr::null()).unwrap().is_none());
+        assert!(volume_allowed_paths(None).unwrap().is_none());
         for invalid in [c"/data", cr#"{"path":"/data"}"#] {
             assert_eq!(
-                parse(invalid.as_ptr()).unwrap_err().code,
+                volume_allowed_paths(Some(invalid)).unwrap_err().code,
                 crate::ErrorCode::InvalidArgument
             );
         }

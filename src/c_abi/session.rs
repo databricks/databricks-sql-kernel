@@ -299,7 +299,6 @@ pub struct KernelSessionConfig {
     /// real transactions via `kernel_session_config_set_ignore_transactions`
     /// with `false`. Maps to [`DefaultOpts::ignore_transactions`].
     ignore_transactions: bool,
-    volume_allowed_paths: Option<Vec<std::path::PathBuf>>,
     /// SP-wide WIF client id applied to the selected auth mode.
     identity_federation_client_id: Option<String>,
     /// OAuth token-endpoint override (populated by
@@ -423,7 +422,6 @@ pub unsafe extern "C" fn kernel_session_config_new(
         retry: None,
         // Default to ignoring transactions, matching IgnoreTransactions=1.
         ignore_transactions: true,
-        volume_allowed_paths: None,
         identity_federation_client_id: None,
         oauth_token_endpoint: None,
         oauth_scopes: None,
@@ -1588,24 +1586,6 @@ pub unsafe extern "C" fn kernel_session_config_set_ignore_transactions(
     })
 }
 
-/// Set [`DefaultOpts::volume_allowed_paths`](crate::DefaultOpts::volume_allowed_paths).
-/// `allowed_paths_json` is a JSON array of directories, or NULL (the default)
-/// for no transfer.
-///
-/// # Safety
-/// `config` must be a live config handle; `allowed_paths_json` must be NULL or a
-/// NUL-terminated UTF-8 C string.
-#[no_mangle]
-pub unsafe extern "C" fn kernel_session_config_set_volume_allowed_paths(
-    config: *mut KernelSessionConfig,
-    allowed_paths_json: *const c_char,
-) -> KernelStatusCode {
-    set_on_config(config, |c| {
-        c.volume_allowed_paths = crate::c_abi::volume_allowed_paths(allowed_paths_json)?;
-        Ok(())
-    })
-}
-
 /// Configure the on-disk OAuth token cache for U2M (browser) auth.
 ///
 /// Mirrors the `EnableTokenCache` / `TokenCachePassPhrase` pair exposed by
@@ -1963,7 +1943,6 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
         max_connections,
         retry,
         ignore_transactions,
-        volume_allowed_paths,
         identity_federation_client_id,
         oauth_token_endpoint,
         oauth_scopes,
@@ -2006,7 +1985,6 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                 .telemetry(telemetry)
                 .defaults(crate::config::DefaultOpts {
                     ignore_transactions,
-                    volume_allowed_paths,
                     ..Default::default()
                 });
             if let Some(system_configuration) = driver_system_configuration {

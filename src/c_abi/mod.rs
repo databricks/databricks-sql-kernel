@@ -89,25 +89,6 @@ use crate::util::runtime::{
     ambient_rust_min_stack, block_sigpipe_on_current_thread, runtime_thread_stack_size,
 };
 
-/// # Safety
-/// `json` must be NULL or a NUL-terminated C string.
-pub(crate) unsafe fn volume_allowed_paths(
-    json: *const c_char,
-) -> crate::kernel_error::Result<Option<Vec<std::path::PathBuf>>> {
-    if json.is_null() {
-        return Ok(None);
-    }
-    std::ffi::CStr::from_ptr(json)
-        .to_str()
-        .ok()
-        .and_then(|text| serde_json::from_str(text).ok())
-        .map(Some)
-        .ok_or_else(|| {
-            crate::kernel_error::Error::invalid_argument()
-                .message("allowed_paths_json must be a JSON array of strings")
-        })
-}
-
 /// Fetch (initialising on first use) the process-wide C-ABI runtime.
 ///
 /// A multi-thread runtime so concurrent FFI calls from different host

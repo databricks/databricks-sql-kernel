@@ -641,14 +641,6 @@ KernelStatusCode kernel_session_config_set_driver_system_configuration(
 KernelStatusCode kernel_session_config_set_ignore_transactions(KernelSessionConfig* config,
                                                                bool ignore);
 
-/*
- * Set the local directories Volume transfers may use, for statements that set
- * none with kernel_statement_set_volume_allowed_paths. `allowed_paths_json`:
- * JSON array of directories, or NULL (the default) for no transfer.
- */
-KernelStatusCode kernel_session_config_set_volume_allowed_paths(KernelSessionConfig* config,
-                                                                const char* allowed_paths_json);
-
 /* Configure the on-disk OAuth token cache for U2M (browser) auth. Mirrors
  * the EnableTokenCache / TokenCachePassPhrase pair exposed by the reference
  * ODBC driver and JDBC.
@@ -858,13 +850,14 @@ KernelStatusCode kernel_statement_set_query_tags(kernel_statement_t* stmt,
                                                  const char* query_tags);
 
 /*
- * Set the local directories Volume transfers of `stmt` may use, in place of the
- * session's. `allowed_paths_json`: JSON array of directories, or NULL to use
- * the session's. With directories, a Volume PUT, GET or REMOVE runs its file
- * transfer and fails if the transfer does; without them, it returns its
- * instruction row. Local paths, with symlinks resolved, must be inside one of
- * the directories. The setting survives kernel_statement_set_sql. This API
- * takes no upload bytes, so `PUT '__input_stream__'` fails.
+ * Set the local directories Volume transfers of `stmt` may use. With them,
+ * executing a Volume PUT, GET or REMOVE also runs its file transfer, and the
+ * execution fails if the transfer does. `allowed_paths_json`: JSON array of
+ * local directories a transfer may use; the local path, with symlinks
+ * resolved, must be inside one of them. NULL clears them, so a Volume
+ * statement returns its instruction row without transferring. The setting
+ * survives kernel_statement_set_sql. This API takes no upload bytes, so
+ * `PUT '__input_stream__'` fails.
  */
 KernelStatusCode kernel_statement_set_volume_allowed_paths(kernel_statement_t* stmt,
                                                            const char* allowed_paths_json);
