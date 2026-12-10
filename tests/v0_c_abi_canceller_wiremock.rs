@@ -1210,8 +1210,6 @@ unsafe fn open_session_c_abi(uri: &str) -> *mut kernel_session_t {
     open_session_with_volume_paths(uri, std::ptr::null())
 }
 
-/// [`open_session_c_abi`] with the session's Volume directories set to
-/// `volume_allowed_paths`, a JSON array or NULL.
 unsafe fn open_session_with_volume_paths(
     uri: &str,
     volume_allowed_paths: *const std::ffi::c_char,

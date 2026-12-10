@@ -446,14 +446,11 @@ pub unsafe extern "C" fn kernel_statement_set_query_tags(
     })
 }
 
-/// Set the local directories Volume transfers of `stmt` may use, in place of
-/// the session's; see `StatementSpec::volume_allowed_paths`.
-/// `allowed_paths_json` is a JSON array of directories, or NULL to use the
-/// session's. With directories from either place, executing a Volume PUT, GET
-/// or REMOVE also runs its file transfer, and the execution fails if the
-/// transfer does; without them, the statement returns its instruction row.
-/// The setting survives [`kernel_statement_set_sql`]. This API takes no upload
-/// bytes, so `PUT '__input_stream__'` fails.
+/// Set the local directories Volume transfers of `stmt` may use; see
+/// `StatementSpec::volume_allowed_paths`. `allowed_paths_json` is a JSON array
+/// of directories, or NULL to use the session's. The setting survives
+/// [`kernel_statement_set_sql`]. This API takes no upload bytes, so
+/// `PUT '__input_stream__'` fails.
 ///
 /// # Safety
 /// `stmt` must be a live statement handle; `allowed_paths_json` must be NULL or

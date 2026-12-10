@@ -299,8 +299,6 @@ pub struct KernelSessionConfig {
     /// real transactions via `kernel_session_config_set_ignore_transactions`
     /// with `false`. Maps to [`DefaultOpts::ignore_transactions`].
     ignore_transactions: bool,
-    /// Set by `kernel_session_config_set_volume_allowed_paths`. Maps to
-    /// [`DefaultOpts::volume_allowed_paths`].
     volume_allowed_paths: Option<Vec<std::path::PathBuf>>,
     /// SP-wide WIF client id applied to the selected auth mode.
     identity_federation_client_id: Option<String>,
@@ -1590,10 +1588,9 @@ pub unsafe extern "C" fn kernel_session_config_set_ignore_transactions(
     })
 }
 
-/// Set the local directories Volume transfers may use for statements that set
-/// none with `kernel_statement_set_volume_allowed_paths`. Maps to
-/// [`DefaultOpts::volume_allowed_paths`]. `allowed_paths_json` is a JSON array of
-/// directories, or NULL (the default) to run no transfer.
+/// Set [`DefaultOpts::volume_allowed_paths`](crate::DefaultOpts::volume_allowed_paths).
+/// `allowed_paths_json` is a JSON array of directories, or NULL (the default)
+/// for no transfer.
 ///
 /// # Safety
 /// `config` must be a live config handle; `allowed_paths_json` must be NULL or a

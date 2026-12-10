@@ -239,17 +239,15 @@ pub struct StatementSpec {
     /// Result wire format.
     pub result_format: ResultFormat,
 
-    /// Local directories a Volume PUT may read from and a GET may write to,
-    /// in place of the session's
-    /// [`DefaultOpts::volume_allowed_paths`](crate::DefaultOpts::volume_allowed_paths).
+    /// Local directories a Volume PUT may read from and a GET may write to, in
+    /// place of the session's
+    /// [`DefaultOpts::volume_allowed_paths`](crate::DefaultOpts::volume_allowed_paths);
     /// `None` uses the session's.
     ///
-    /// With allowed directories from either place, executing a statement whose
-    /// result the server marks as a Volume PUT, GET or REMOVE also runs its
-    /// storage transfer, and the execution fails if the transfer does. Without
-    /// them, the execution returns the instruction row and moves no file.
-    /// Either way the instruction row stays readable. An empty list allows no
-    /// local file, so a PUT or GET fails and a REMOVE still runs.
+    /// With directories from either place, executing a statement the server
+    /// marks as a Volume PUT, GET or REMOVE also runs its storage transfer, and
+    /// the execution fails if the transfer does. Without them, it moves no file.
+    /// Either way the instruction row stays readable. `[]` allows only REMOVE.
     ///
     /// The local path, with symlinks resolved, must be inside one of the
     /// directories when the file is opened or created. The check assumes
@@ -280,7 +278,6 @@ pub struct StatementSpec {
     /// existing file finishes that copy.
     pub volume_allowed_paths: Option<Vec<PathBuf>>,
 
-    /// Set with [`Self::volume_input`].
     pub(crate) volume_input: Option<InputBytes>,
 }
 

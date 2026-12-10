@@ -85,7 +85,6 @@ impl Storage {
         }
     }
 
-    /// One execution's transfer state. `allowed_paths` overrides the session's.
     pub(crate) fn transfer_state(
         self: &Arc<Self>,
         allowed_paths: Option<Vec<PathBuf>>,
@@ -119,7 +118,6 @@ type Outcome = Shared<BoxFuture<'static, Result<()>>>;
 /// so the transfer runs at most once.
 pub(crate) struct VolumeState {
     storage: Arc<Storage>,
-    /// `None` runs no transfer.
     allowed_paths: Option<Vec<PathBuf>>,
     /// Taken when the transfer starts, so the upload does not outlive it.
     input_bytes: std::sync::Mutex<Option<Bytes>>,
@@ -274,7 +272,6 @@ impl VolumeState {
             .await
             .map_err(|e| (e, None))?;
         let status = response.status();
-        // A REMOVE of an object that does not exist succeeds.
         if status.is_success() || (method == Method::DELETE && status == StatusCode::NOT_FOUND) {
             return self
                 .receive(response, local, strategy)
@@ -1207,6 +1204,29 @@ mod tests {
         }
         assert_eq!(std::fs::read(&existing).unwrap(), b"old");
         assert!(!missing.exists());
+    }
+
+    #[tokio::test]
+    async fn statement_directories_replace_the_session_directories() {
+        let session = vec![PathBuf::from("/session")];
+        let storage = Arc::new(Storage::new(
+            Some(session.clone()),
+            HttpClientConfig::default(),
+            None,
+            RetryConfig::default(),
+            None,
+            tokio::runtime::Handle::current(),
+        ));
+        let paths = |statement| {
+            storage
+                .transfer_state(statement, None)
+                .allowed_paths
+                .clone()
+        };
+        assert_eq!(paths(None), Some(session));
+        let statement = vec![PathBuf::from("/statement")];
+        assert_eq!(paths(Some(statement.clone())), Some(statement));
+        assert_eq!(paths(Some(Vec::new())), Some(Vec::new()));
     }
 
     #[tokio::test]

@@ -89,9 +89,6 @@ use crate::util::runtime::{
     ambient_rust_min_stack, block_sigpipe_on_current_thread, runtime_thread_stack_size,
 };
 
-/// Parses the JSON array of local directories the Volume setters take; NULL is
-/// `None`.
-///
 /// # Safety
 /// `json` must be NULL or a NUL-terminated C string.
 pub(crate) unsafe fn volume_allowed_paths(

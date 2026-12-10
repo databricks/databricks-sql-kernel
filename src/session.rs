@@ -742,7 +742,8 @@ impl Session {
     ///
     /// Reading the result of a Volume PUT, GET or REMOVE runs its transfer with
     /// [`DefaultOpts::volume_allowed_paths`](crate::DefaultOpts::volume_allowed_paths).
-    /// Only closing the session stops that transfer.
+    /// Each attached handle runs its own transfer, and only closing the session
+    /// stops it.
     ///
     /// [`status`]: ExecutedAsyncStatement::status
     /// [`close`]: ExecutedAsyncStatement::close

@@ -390,11 +390,10 @@ impl Session {
     /// rejects unknown ones with a `KernelError(code='SqlError')`
     /// when it picks them up.
     ///
-    /// `volume_allowed_paths` lists the local directories a Volume PUT may
-    /// read from and a GET may write to. With it set, executing a Volume PUT,
-    /// GET or REMOVE, or reading one through `attach_async_statement`, also
-    /// runs its file transfer, and `[]` allows only REMOVE. `None` (the
-    /// default) returns the instruction row and moves no file.
+    /// `volume_allowed_paths` lists the local directories Volume transfers may
+    /// use, including for statements read through `attach_async_statement`.
+    /// `None` (the default) returns a Volume statement's instruction row and
+    /// moves no file.
     ///
     /// `enable_geospatial_support` selects whether `GEOMETRY` / `GEOGRAPHY`
     /// results use their native Arrow representation. `True` (the default)
