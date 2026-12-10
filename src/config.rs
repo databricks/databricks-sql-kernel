@@ -636,6 +636,14 @@ pub enum AuthConfig {
     /// the result. The kernel's token-federation exchange does not wrap this
     /// variant: a host that federates does so inside its own provider.
     External(Box<dyn TokenProvider>),
+
+    /// Caller-supplied headers with native federation of foreign bearer JWTs.
+    ExternalFederation {
+        /// The source of the per-request headers.
+        provider: Box<dyn TokenProvider>,
+        /// Optional SP-wide identity-federation client ID.
+        identity_federation_client_id: Option<String>,
+    },
 }
 
 impl AuthConfig {
@@ -769,6 +777,10 @@ impl AuthConfig {
                 ..
             }
             | Self::AzureServicePrincipal {
+                identity_federation_client_id,
+                ..
+            }
+            | Self::ExternalFederation {
                 identity_federation_client_id,
                 ..
             } => identity_federation_client_id.as_deref(),
@@ -975,6 +987,17 @@ impl std::fmt::Debug for AuthConfig {
                 .field("audience", audience)
                 .finish(),
             Self::External(_) => f.write_str("External(<token provider>)"),
+            Self::ExternalFederation {
+                identity_federation_client_id,
+                ..
+            } => f
+                .debug_struct("ExternalFederation")
+                .field("provider", &"<token provider>")
+                .field(
+                    "identity_federation_client_id",
+                    identity_federation_client_id,
+                )
+                .finish(),
         }
     }
 }

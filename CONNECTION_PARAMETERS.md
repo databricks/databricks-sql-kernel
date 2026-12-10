@@ -164,7 +164,13 @@ and `x-databricks-require-thrift-native-metadata` are ignored. A provider error
 fails the request with `Unauthenticated`, without a retry. Calls can overlap, and
 the kernel puts no timeout on a provider call; a provider that needs one should
 enforce it. External authentication is async-only; the kernel's token-federation
-exchange does not run for this variant.
+exchange does not run for this variant. The Rust `ExternalFederation` variant or
+C `kernel_session_config_set_auth_external_federation` opts into native
+federation of foreign-issuer bearer JWTs through the session's HTTP client.
+It uses the JWT-bearer grant, caches exchanged tokens until expiry, and falls
+back to the source token for 60 seconds after an exchange failure. Its optional
+identity-federation client ID selects SP-wide federation; without it the request
+uses account-wide federation.
 Bindings: pyo3
 `auth_type="external"` + `header_provider` (a callable returning a
 `dict[str, str]`); napi `authMode: External` + an async `headerProvider`

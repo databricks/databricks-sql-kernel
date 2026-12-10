@@ -213,6 +213,26 @@ static void test_auth_external_setter(void) {
   kernel_session_config_free(config);
   CHECK(probe.releases == 1, "replaced context callback is not released again");
 
+  /* Federation can be enabled with either setter without taking ownership twice. */
+  for (int context = 0; context < 2; context++) {
+    probe.releases = 0;
+    (void)kernel_session_config_new(&config);
+    rc = kernel_session_config_set_auth_external_federation(config, NULL);
+    CHECK(rc == KernelStatusCode_InvalidArgument, "federation requires external auth");
+    rc = context ? kernel_session_config_set_auth_external_with_context(config, probe_headers, probe_release, &probe)
+                 : kernel_session_config_set_auth_external(config, probe_headers_legacy, probe_release, &probe);
+    CHECK(rc == KernelStatusCode_Success, "external registration succeeds");
+    rc = kernel_session_config_set_auth_external_federation(config, NULL);
+    CHECK(rc == KernelStatusCode_Success, "federation accepts NULL client ID");
+    rc = kernel_session_config_set_auth_external_federation(config, "");
+    CHECK(rc == KernelStatusCode_Success, "federation accepts empty client ID");
+    rc = kernel_session_config_set_auth_external_federation(config, "client-id");
+    CHECK(rc == KernelStatusCode_Success, "federation accepts client ID");
+    CHECK(probe.releases == 0, "enabling federation retains callback ownership");
+    kernel_session_config_free(config);
+    CHECK(probe.releases == 1, "federated callback is released exactly once");
+  }
+
   /* A failing callback fails open with its message, once, without retry. */
   config = NULL;
   probe.releases = 0;

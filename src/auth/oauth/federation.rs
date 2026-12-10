@@ -61,9 +61,8 @@ use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
 use crate::util::runtime::block_on_in_runtime;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, Weak};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::runtime::{Handle as RuntimeHandle, RuntimeFlavor};
 
 const TOKEN_EXCHANGE_PATH: &str = "/oidc/v1/token";
@@ -91,6 +90,10 @@ fn default_expires_in() -> i64 {
 
 /// An [`AuthProvider`] decorator that performs mandatory token exchange for
 /// foreign-issuer JWTs. See the [module docs](self).
+///
+/// Async request headers exchange directly on any Tokio runtime. The legacy
+/// synchronous `get_auth_header` cannot drive an exchange from inside a
+/// current-thread runtime and returns an error there; use the async method.
 pub struct FederationProvider {
     /// The wrapped provider that yields the source token.
     inner: Arc<dyn AuthProvider>,
@@ -109,25 +112,10 @@ pub struct FederationProvider {
     /// Runtime handle captured at construction so the sync `get_auth_header`
     /// can drive the async exchange (see [`block_on_in_runtime`]).
     runtime_handle: RuntimeHandle,
-    /// The most recent exchange result, as `(source_token, exchanged)`. A
-    /// provider tracks exactly one active source token at a time, so a single
-    /// slot suffices: when the upstream credential rotates the slot is replaced
-    /// (keyed on the source token), and an expired exchanged token is
-    /// re-exchanged. Holding the source token lets a cache-hit compare directly
-    /// without hashing on the hot path.
-    cache: RwLock<Option<CacheEntry>>,
-    /// Single-flight leader-election flag. When a cache miss needs an exchange,
-    /// exactly one caller flips this `false → true` and performs the network
-    /// call; the others poll [`Self::cache`] until it clears (see
-    /// `exchanged_or_original`). Mirrors the kernel's `TokenStore` refresh
-    /// coordination so concurrent callers on a rotated / expired token don't
-    /// each mint a distinct server token (which SP-wide WIF would otherwise do).
-    exchanging: AtomicBool,
+    /// Exchange results and async single-flight locks, both keyed by source.
+    cache: RwLock<HashMap<String, CacheEntry>>,
+    flights: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
-
-/// How long a follower sleeps between polls while the leader runs the exchange.
-/// Matches `TokenStore`'s 1ms refresh-wait cadence.
-const FOLLOWER_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Delay before retrying a failed exchange for the same source token.
 const FAILED_EXCHANGE_RETRY_DELAY_SECONDS: i64 = 60;
@@ -135,7 +123,6 @@ const FAILED_EXCHANGE_RETRY_DELAY_SECONDS: i64 = 60;
 /// A cached exchange outcome: the source token it was derived from, and the
 /// resulting in-house token.
 struct CacheEntry {
-    source_token: String,
     exchanged: OAuthToken,
 }
 
@@ -160,7 +147,6 @@ impl std::fmt::Debug for FederationProvider {
             )
             .field("http_client", &"<weak>")
             .field("cache", &"<redacted>")
-            .field("exchanging", &self.exchanging.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -189,8 +175,8 @@ impl FederationProvider {
             identity_federation_client_id,
             http_client: Arc::downgrade(http_client),
             runtime_handle: RuntimeHandle::current(),
-            cache: RwLock::new(None),
-            exchanging: AtomicBool::new(false),
+            cache: RwLock::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
         })
     }
 
@@ -254,135 +240,49 @@ impl FederationProvider {
         ))
     }
 
-    /// Resolves the token to use: the cached/exchanged in-house token on
-    /// success, or `source_token` unchanged on any failure.
-    ///
-    /// **No lock is ever held across the network call.** A cache hit returns
-    /// under a short read lock. On a miss, callers coalesce single-flight
-    /// (mirroring the kernel's `TokenStore`): exactly one *leader* wins a
-    /// lock-free `AtomicBool` election and runs the exchange, publishing the
-    /// outcome to the cache slot; *followers* sleep-poll the slot until the
-    /// leader clears the flag, then read the published result. This matters
-    /// because on a rotated / expired token a busy session can miss on many
-    /// threads at once, and for SP-wide WIF each redundant exchange would mint a
-    /// *distinct* server token — coalescing keeps it to one. The Auth-category
-    /// retry budget (see `build_retry_configs_for_session`: 30s / 3 retries, not
-    /// the global ladder) bounds the leader's latency.
-    fn exchanged_or_original(&self, source_token: &str) -> String {
-        // Fast path: a fresh cached exchange for this exact source token.
+    /// Coalesce async exchanges by source token. Dropping a cancelled leader's
+    /// mutex guard lets a waiter retry rather than leaving it blocked.
+    async fn exchanged_or_original_async(&self, source_token: &str) -> String {
         if let Some(hit) = self.cached_for(source_token) {
             return hit;
         }
-
-        // The exchange bridges sync→async via `block_on_in_runtime`, which uses
-        // `block_in_place` when a runtime is current — that panics on a
-        // *current-thread* runtime. Every shipped consumer (pyo3, napi, the C
-        // ABI) drives the kernel on a multi-thread runtime, but a caller on a
-        // current-thread runtime would otherwise crash here. Detect that case
-        // and fall back to the original token rather than panicking — the same
-        // non-breaking posture as an exchange failure.
-        if matches!(
-            self.runtime_handle.runtime_flavor(),
-            RuntimeFlavor::CurrentThread
-        ) {
-            warn!(
-                "Token federation: skipping exchange on a current-thread runtime \
-                 (cannot block safely); using original token"
-            );
-            return source_token.to_string();
-        }
-
-        // Single-flight election. Winner performs the exchange; losers wait.
-        if self
-            .exchanging
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            // Leader. RAII guard clears the flag even if the exchange panics,
-            // so followers can never spin forever.
-            let _guard = ExchangeGuard {
-                exchanging: &self.exchanging,
-            };
-            self.lead_exchange(source_token)
-        } else {
-            // Follower: the wait is synchronous, so tell tokio to move other
-            // tasks off this worker while the leader publishes its result.
-            match RuntimeHandle::try_current() {
-                Ok(handle) if matches!(handle.runtime_flavor(), RuntimeFlavor::MultiThread) => {
-                    tokio::task::block_in_place(|| self.follow_exchange(source_token))
+        let flight = {
+            let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+            flights.retain(|_, lock| lock.strong_count() > 0);
+            match flights.get(source_token).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    flights.insert(source_token.to_string(), Arc::downgrade(&lock));
+                    lock
                 }
-                _ => self.follow_exchange(source_token),
             }
-        }
-    }
-
-    /// Leader path: run the exchange (no lock held) and publish the outcome.
-    /// On failure, publish the original token so followers read the same
-    /// non-breaking fallback (spec: continue with the existing token rather
-    /// than throwing).
-    fn lead_exchange(&self, source_token: &str) -> String {
-        // Re-check under the flag: a leader that just cleared the flag may have
-        // published a result for this exact source token between our miss and
-        // our election win.
+        };
+        let _leader = flight.lock().await;
         if let Some(hit) = self.cached_for(source_token) {
             return hit;
         }
-
-        match block_on_in_runtime(&self.runtime_handle, self.exchange(source_token)) {
+        match self.exchange(source_token).await {
             Ok(token) => {
-                let access_token = token.access_token.clone();
+                let result = token.access_token.clone();
                 self.store(source_token, token);
-                debug!("Token federation: exchanged foreign-issuer token for in-house token");
-                access_token
+                debug!("Token federation: exchanged foreign-issuer token");
+                result
             }
-            Err(e) => {
-                warn!(
-                    "Token federation: exchange failed, falling back to original token: {}",
-                    e
-                );
-                // Publish the original (short-lived) so a burst with the same
-                // source doesn't hammer the endpoint, and so followers read the
-                // same fallback rather than spinning to their timeout.
+            Err(_) => {
+                // Do not include the error: an upstream response could echo credentials.
+                warn!("Token federation: exchange failed; using the original token");
                 self.store(source_token, Self::fallback_token(source_token));
                 source_token.to_string()
             }
         }
     }
 
-    /// Follower path: poll until the leader clears the flag, then return the
-    /// published result for our source token. If the slot ends up holding a
-    /// *different* source token (the upstream credential rotated while we
-    /// waited) or nothing usable, fall back to the original token rather than
-    /// returning someone else's — correctness over a marginal extra exchange.
-    fn follow_exchange(&self, source_token: &str) -> String {
-        // Bound the wait so a wedged leader can't hang a follower indefinitely;
-        // the leader's own latency is capped by the Auth retry budget (~30s),
-        // so a comfortably larger ceiling only trips on a genuine stall.
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        while self.exchanging.load(Ordering::SeqCst) {
-            if std::time::Instant::now() >= deadline {
-                warn!(
-                    "Token federation: timed out waiting for in-flight exchange; \
-                     using original token"
-                );
-                return source_token.to_string();
-            }
-            std::thread::sleep(FOLLOWER_POLL_INTERVAL);
-        }
-        // Leader has finished. Use its published result if it is for our source
-        // token; otherwise fall back (don't start a fresh exchange from a
-        // follower — keeps this path simple and still non-breaking).
-        self.cached_for(source_token)
-            .unwrap_or_else(|| source_token.to_string())
-    }
-
-    /// Returns the cached access token if the slot holds a non-expired entry
-    /// for `source_token`, else `None`. A brief read lock, no network.
+    /// Returns a non-expired cached token for this source, if present.
     fn cached_for(&self, source_token: &str) -> Option<String> {
         let cache = self.cache.read().ok()?;
-        let entry = cache.as_ref()?;
-        (entry.source_token == source_token && !entry.exchanged.is_expired())
-            .then(|| entry.exchanged.access_token.clone())
+        let entry = cache.get(source_token)?;
+        (!entry.exchanged.is_expired()).then(|| entry.exchanged.access_token.clone())
     }
 
     /// Cache the original token until the next failed-exchange retry. Add the
@@ -397,32 +297,49 @@ impl FederationProvider {
         )
     }
 
-    /// Replace the single cache slot with the outcome for `source_token`.
-    /// A brief write lock; never held across a network call.
+    /// Store this source's outcome and prune expired entries.
     fn store(&self, source_token: &str, exchanged: OAuthToken) {
         if let Ok(mut cache) = self.cache.write() {
-            *cache = Some(CacheEntry {
-                source_token: source_token.to_string(),
-                exchanged,
-            });
+            cache.retain(|_, entry| !entry.exchanged.is_expired());
+            cache.insert(source_token.to_string(), CacheEntry { exchanged });
         }
     }
 }
 
-/// RAII guard that clears the single-flight flag on drop, so a leader that
-/// panics or early-returns can't leave followers polling forever. Mirrors
-/// `TokenStore`'s `RefreshGuard`.
-struct ExchangeGuard<'a> {
-    exchanging: &'a AtomicBool,
-}
-
-impl Drop for ExchangeGuard<'_> {
-    fn drop(&mut self) {
-        self.exchanging.store(false, Ordering::SeqCst);
-    }
-}
-
+#[async_trait::async_trait]
 impl AuthProvider for FederationProvider {
+    async fn preflight(&self) -> Result<()> {
+        self.inner.preflight().await
+    }
+
+    async fn request_headers_async(&self) -> Result<Vec<(String, String)>> {
+        let mut headers = self.inner.request_headers_async().await?;
+        for (name, value) in &mut headers {
+            if !name.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
+            let Some((scheme, source)) = value.split_once(' ') else {
+                continue;
+            };
+            if !scheme.eq_ignore_ascii_case("bearer") {
+                continue;
+            }
+            if !jwt::issuer(source).is_some_and(|issuer| self.issuer_is_foreign(&issuer)) {
+                continue;
+            }
+            let token = self.exchanged_or_original_async(source).await;
+            let replacement = format!("{scheme} {token}");
+            if replacement.contains(['\r', '\n', '\0'])
+                || reqwest::header::HeaderValue::from_str(&replacement).is_err()
+            {
+                return Err(Error::unauthenticated()
+                    .message("Token federation returned an invalid authorization header"));
+            }
+            *value = replacement;
+        }
+        Ok(headers)
+    }
+
     /// Delegate extra headers (e.g. the Azure SP management-token pair) to the
     /// wrapped provider — the federation exchange only rewrites the bearer, not
     /// the accompanying headers.
@@ -444,8 +361,27 @@ impl AuthProvider for FederationProvider {
         // never shadowed by a stale exchange.
         match jwt::issuer(source_token) {
             Some(iss) if self.issuer_is_foreign(&iss) => {
-                let token = self.exchanged_or_original(source_token);
-                Ok(format!("Bearer {token}"))
+                // This synchronous compatibility method cannot drive a current-thread
+                // runtime from inside itself. Async callers use request_headers_async.
+                if RuntimeHandle::try_current().is_ok_and(|handle| {
+                    matches!(handle.runtime_flavor(), RuntimeFlavor::CurrentThread)
+                }) {
+                    return Err(Error::invalid_state().message(
+                        "synchronous federation cannot run inside a current-thread runtime; use request_headers_async",
+                    ));
+                }
+                let token = block_on_in_runtime(
+                    &self.runtime_handle,
+                    self.exchanged_or_original_async(source_token),
+                );
+                let value = format!("Bearer {token}");
+                if value.contains(['\r', '\n', '\0'])
+                    || reqwest::header::HeaderValue::from_str(&value).is_err()
+                {
+                    return Err(Error::unauthenticated()
+                        .message("Token federation returned an invalid authorization header"));
+                }
+                Ok(value)
             }
             // Not a JWT, or issued by this workspace: use as-is.
             _ => Ok(header),
@@ -555,8 +491,8 @@ mod tests {
             identity_federation_client_id: None,
             http_client: Arc::downgrade(&http_client),
             runtime_handle: RuntimeHandle::current(),
-            cache: RwLock::new(None),
-            exchanging: AtomicBool::new(false),
+            cache: RwLock::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
@@ -647,7 +583,10 @@ mod tests {
         );
 
         let provider_debug = format!("{provider:?}");
-        let cache_debug = format!("{:?}", provider.cache.read().unwrap().as_ref().unwrap());
+        let cache_debug = format!(
+            "{:?}",
+            provider.cache.read().unwrap().values().next().unwrap()
+        );
         for secret in [
             "inner-provider-secret",
             "source-jwt-secret",

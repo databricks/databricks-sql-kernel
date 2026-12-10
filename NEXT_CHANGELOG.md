@@ -17,6 +17,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - **C ABI:** Added `kernel_executed_statement_close_wait` to wait for the server
   statement to close while preserving the relevant call context.
 
+- **C ABI:** External authentication can opt into native token federation with
+  `kernel_session_config_set_auth_external_federation`.
+
 ### Changed
 
 ### Updated
