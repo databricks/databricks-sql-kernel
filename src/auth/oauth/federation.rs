@@ -92,8 +92,8 @@ fn default_expires_in() -> i64 {
 /// foreign-issuer JWTs. See the [module docs](self).
 ///
 /// Async request headers exchange directly on any Tokio runtime. The legacy
-/// synchronous `get_auth_header` cannot drive an exchange from inside a
-/// current-thread runtime and returns an error there; use the async method.
+/// synchronous `get_auth_header` requires a multi-thread captured runtime and
+/// cannot run inside a current-thread runtime; use the async method there.
 pub struct FederationProvider {
     /// The wrapped provider that yields the source token.
     inner: Arc<dyn AuthProvider>,
@@ -231,6 +231,7 @@ impl FederationProvider {
                 .message(format!("Failed to parse token-exchange response: {e}"))
         })?;
 
+        validate_exchange_token(&body.access_token)?;
         Ok(OAuthToken::new(
             body.access_token,
             body.token_type,
@@ -306,6 +307,19 @@ impl FederationProvider {
     }
 }
 
+fn validate_exchange_token(token: &str) -> Result<()> {
+    let value = format!("Bearer {token}");
+    if token.is_empty()
+        || token.contains(['\r', '\n', '\0'])
+        || reqwest::header::HeaderValue::from_str(&value).is_err()
+    {
+        return Err(
+            Error::unauthenticated().message("Token federation returned an invalid access token")
+        );
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl AuthProvider for FederationProvider {
     async fn preflight(&self) -> Result<()> {
@@ -361,13 +375,16 @@ impl AuthProvider for FederationProvider {
         // never shadowed by a stale exchange.
         match jwt::issuer(source_token) {
             Some(iss) if self.issuer_is_foreign(&iss) => {
-                // This synchronous compatibility method cannot drive a current-thread
-                // runtime from inside itself. Async callers use request_headers_async.
-                if RuntimeHandle::try_current().is_ok_and(|handle| {
+                // Neither an ambient nor a captured current-thread runtime can
+                // safely drive this synchronous bridge. Use the async API there.
+                if matches!(
+                    self.runtime_handle.runtime_flavor(),
+                    RuntimeFlavor::CurrentThread
+                ) || RuntimeHandle::try_current().is_ok_and(|handle| {
                     matches!(handle.runtime_flavor(), RuntimeFlavor::CurrentThread)
                 }) {
                     return Err(Error::invalid_state().message(
-                        "synchronous federation cannot run inside a current-thread runtime; use request_headers_async",
+                        "synchronous federation requires a multi-thread runtime; use request_headers_async",
                     ));
                 }
                 let token = block_on_in_runtime(
@@ -411,6 +428,13 @@ pub(super) fn host_of(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_exchange_token_error_redacts_credential() {
+        let error = validate_exchange_token("fake-secret\r\n").unwrap_err();
+        assert!(!format!("{error:?} {error}").contains("fake-secret"));
+        assert!(validate_exchange_token("").is_err());
+    }
 
     #[test]
     fn host_of_handles_scheme_and_path() {

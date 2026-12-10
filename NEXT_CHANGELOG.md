@@ -22,6 +22,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
+- Federation exchange now occurs on the first authenticated request rather than
+  during preflight.
+
 ### Updated
 
 ### Fixed

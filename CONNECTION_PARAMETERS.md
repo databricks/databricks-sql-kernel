@@ -170,7 +170,12 @@ federation of foreign-issuer bearer JWTs through the session's HTTP client.
 It uses the JWT-bearer grant, caches exchanged tokens until expiry, and falls
 back to the source token for 60 seconds after an exchange failure. Its optional
 identity-federation client ID selects SP-wide federation; without it the request
-uses account-wide federation.
+uses account-wide federation. This opt-in is available only to Rust and C;
+Python and Node external providers do not expose it.
+
+Federation preflight validates the underlying provider; token exchange takes
+place on the first authenticated request, not during preflight, for all auth
+modes.
 Bindings: pyo3
 `auth_type="external"` + `header_provider` (a callable returning a
 `dict[str, str]`); napi `authMode: External` + an async `headerProvider`

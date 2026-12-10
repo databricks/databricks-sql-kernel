@@ -214,6 +214,61 @@ impl AuthProvider for Sequence {
     }
 }
 
+#[test]
+fn synchronous_call_rejects_a_captured_current_thread_runtime() {
+    use databricks_sql_kernel::auth::PersonalAccessToken;
+    use databricks_sql_kernel::ErrorCode;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = client();
+    let inner = Arc::new(PersonalAccessToken::new(jwt("https://idp.invalid", "sync")));
+    let provider = rt
+        .block_on(FederationProvider::new(
+            inner,
+            "http://127.0.0.1:9",
+            None,
+            &http,
+        ))
+        .unwrap();
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        done.send(provider.get_auth_header()).unwrap();
+    });
+    let error = result
+        .recv_timeout(Duration::from_secs(2))
+        .expect("sync call must not hang")
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn legacy_federation_defers_exchange_until_first_request() {
+    use databricks_sql_kernel::auth::PersonalAccessToken;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oidc/v1/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(exchange_response("deferred")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let source = jwt("https://idp.invalid", "legacy");
+    let inner = Arc::new(PersonalAccessToken::new(&source));
+    let http = client();
+    let provider = FederationProvider::new(inner, &server.uri(), None, &http)
+        .await
+        .unwrap();
+    provider.preflight().await.unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        provider.request_headers_async().await.unwrap()[0].1,
+        "Bearer deferred"
+    );
+}
+
 #[tokio::test]
 async fn concurrent_distinct_sources_never_share_an_exchange() {
     let server = MockServer::start().await;
@@ -628,24 +683,29 @@ fn c_external_setters_enable_federation() {
 }
 
 #[tokio::test]
-async fn invalid_exchanged_header_does_not_expose_token() {
+async fn invalid_exchange_response_uses_cached_fallback_without_exposing_secret() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oidc/v1/token"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(exchange_response("fake-secret\r\n")),
         )
+        .expect(1)
         .mount(&server)
         .await;
+    let token = jwt("https://idp.invalid", "invalid");
     let inner = Arc::new(Sequence {
         calls: AtomicUsize::new(0),
-        tokens: vec![jwt("https://idp.invalid", "invalid")],
+        tokens: vec![token.clone()],
         fail: false,
     });
     let http = client();
     let provider = FederationProvider::new(inner, &server.uri(), None, &http)
         .await
         .unwrap();
-    let error = provider.request_headers_async().await.unwrap_err();
-    assert!(!format!("{error:?} {error}").contains("fake-secret"));
+    for _ in 0..2 {
+        let headers = provider.request_headers_async().await.unwrap();
+        assert_eq!(headers[0].1, format!("bearer {token}"));
+        assert!(!format!("{headers:?} {provider:?}").contains("fake-secret"));
+    }
 }
