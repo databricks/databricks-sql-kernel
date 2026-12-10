@@ -492,8 +492,8 @@ impl StatementSpec {
     }
 
     /// Set the content `PUT '__input_stream__'` uploads. Without it, that PUT
-    /// fails. The next execution takes it, even one that fails or is not a
-    /// Volume PUT.
+    /// fails, and so does a Volume statement given it without directories. The
+    /// next execution takes it, even one that fails or is not a Volume PUT.
     pub fn volume_input(&mut self, input: Option<Bytes>) -> &mut Self {
         self.volume_input = input.map(InputBytes);
         self

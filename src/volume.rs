@@ -139,6 +139,11 @@ impl VolumeState {
         owner: bool,
     ) -> Result<()> {
         let Some(allowed_paths) = &self.allowed_paths else {
+            let input_bytes = self.input_bytes.lock().unwrap_or_else(|e| e.into_inner());
+            if input_bytes.is_some() {
+                return Err(Error::invalid_argument()
+                    .message("Volume input bytes need volume_allowed_paths"));
+            }
             return Ok(());
         };
         let outcome = match self.outcome.get() {
@@ -1121,9 +1126,15 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         let bytes = Bytes::from(b"caller bytes".to_vec());
         let with = storage.transfer_state(Some(Vec::new()), Some(bytes.clone()));
-        with.complete(Ok(Some(put)), true).await.unwrap();
+        with.complete(Ok(Some(put.clone())), true).await.unwrap();
         // The finished transfer no longer holds the upload.
         assert!(bytes.is_unique());
+        let without_directories = storage.transfer_state(None, Some(bytes));
+        let error = without_directories
+            .complete(Ok(Some(put)), true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
     }
 
     #[tokio::test]

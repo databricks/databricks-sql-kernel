@@ -103,7 +103,8 @@ impl Statement {
     }
 
     /// Set the content ``PUT '__input_stream__'`` uploads, or ``None``. The
-    /// next execution takes it.
+    /// next execution takes it, and a Volume statement given it fails if the
+    /// session has no ``volume_allowed_paths``.
     fn set_volume_input(&mut self, data: Option<PyBackedBytes>) -> PyResult<()> {
         let inner = alive_mut!(self, "Statement");
         // The kernel reads the Python buffer in place instead of copying it.
