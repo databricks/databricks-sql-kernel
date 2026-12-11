@@ -11,6 +11,12 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- **C ABI:** Added `kernel_set_call_context` and the context-aware
+  `KernelAuthHeadersContextCallback` and `kernel_session_config_set_auth_external_with_context`
+  so external authentication can receive per-call IDs, including on result fetches.
+- **C ABI:** Added `kernel_executed_statement_close_wait` to wait for the server
+  statement to close while preserving the relevant call context.
+
 ### Changed
 
 - **Breaking (Rust API):** Volume `PUT`, `GET` and `REMOVE`: the allowed local

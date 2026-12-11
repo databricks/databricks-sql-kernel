@@ -40,6 +40,7 @@
 
 use super::error::{store_and_code, store_invalid_arg};
 use super::{block_on_ffi, catch_ffi, KernelStatusCode};
+use crate::auth::call_context::TASK_CALL_CONTEXT;
 use crate::kernel_error::{Error, ErrorCode};
 use crate::result_stream::{ResultBatch, SchemaRef};
 use crate::statement::executed::ExecutedStatement;
@@ -470,15 +471,19 @@ pub unsafe extern "C" fn kernel_result_stream_try_next_batch(
             );
         }
         let shape = &mut *std::ptr::addr_of_mut!((*inner).shape);
-        let outcome = match shape {
-            ResultStreamShape::Owned { stream, .. } => stream.try_next_batch(),
-            ResultStreamShape::Executed { exec, valid } => {
-                let exec = match executed_ref(*exec, valid) {
-                    Ok(exec) => exec,
-                    Err(code) => return code,
-                };
-                exec.try_next_batch()
-            }
+        // Run the try-next call inside the caller's call-context scope so a
+        // CloudFetch refill it spawns carries the caller's ID to the auth callback.
+        let id = super::CALL_CONTEXT.get();
+        let outcome = TASK_CALL_CONTEXT.sync_scope(id, move || match shape {
+            ResultStreamShape::Owned { stream, .. } => Ok(stream.try_next_batch()),
+            ResultStreamShape::Executed { exec, valid } => match executed_ref(*exec, valid) {
+                Ok(exec) => Ok(exec.try_next_batch()),
+                Err(code) => Err(code),
+            },
+        });
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(code) => return code,
         };
         match outcome {
             Ok(crate::result_stream::TryNextBatch::Pending) => KernelStatusCode::Success,

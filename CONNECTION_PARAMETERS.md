@@ -161,13 +161,34 @@ and `User-Agent`, `Content-Type`, `Content-Length`, `Host`, `Transfer-Encoding`,
 `Connection`, `Accept-Encoding`, `x-databricks-org-id` and the per-request
 `x-databricks-metadata-operation-type`, `x-databricks-sea-can-run-fully-sync`,
 and `x-databricks-require-thrift-native-metadata` are ignored. A provider error
-fails the request with `Unauthenticated`, without a retry. External authentication
-is async-only; the kernel's token-federation exchange does not run for this variant.
+fails the request with `Unauthenticated`, without a retry. Calls can overlap, and
+the kernel puts no timeout on a provider call; a provider that needs one should
+enforce it. External authentication is async-only; the kernel's token-federation
+exchange does not run for this variant.
 Bindings: pyo3
 `auth_type="external"` + `header_provider` (a callable returning a
 `dict[str, str]`); napi `authMode: External` + an async `headerProvider`
 (second `openSession` argument) returning `HeaderEntry[]`; C ABI
-`kernel_session_config_set_auth_external` with a `KernelAuthHeadersCallback`.
+`kernel_session_config_set_auth_external` with a `KernelAuthHeadersCallback`,
+or `kernel_session_config_set_auth_external_with_context` with a
+`KernelAuthHeadersContextCallback`.
+For the C ABI, set `kernel_set_call_context` before kernel calls on this OS
+thread that can authenticate or start result work, including
+`kernel_result_stream_try_next_batch`, and reset it afterwards on the same OS
+thread. Only the context-aware callback receives that ID, or zero for
+kernel-owned work, including inline cleanup.
+`kernel_session_close` and `kernel_executed_async_statement_close` keep the
+caller's ID. The automatic close after a drain carries the ID of the call that
+reached the end of the stream. `kernel_executed_statement_close_wait` sends the
+DELETE with the caller's ID, or waits for that automatic close, and returns after
+the DELETE completes. If the parent invalidated an undrained handle, it returns
+`InvalidStatementHandle` rather than reporting success for detached cleanup.
+`kernel_executed_statement_close` on a statement that was
+not drained, and the drop fallback, use zero. Result-stream prefetch, link fetch and
+refresh carry the ID active when each task was spawned, including one set for a
+later result call.
+Keep IDs registered for the life of a result stream; work may outlive stream
+closure or a timed-out call, so expired IDs must be handled safely.
 The Python and Node bindings reject conflicting token, OAuth, JWT, Azure,
 federation and token-cache options with External authentication.
 
