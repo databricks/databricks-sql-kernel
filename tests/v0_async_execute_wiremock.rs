@@ -619,6 +619,40 @@ async fn fetch_result_after_succeeded_returns_stream() {
 }
 
 #[tokio::test]
+async fn cancel_after_observed_success_sends_no_request() {
+    let server = MockServer::start().await;
+    mount_create_session(&server).await;
+    mount_delete_session(&server).await;
+    mount_close_any_statement(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements/stmt-finished/cancel"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let batch = int64_batch("n", vec![1]);
+    mount_submit(&server, pending_body("stmt-finished")).await;
+    mount_status_sequence(
+        &server,
+        "stmt-finished",
+        vec![succeeded_inline_body("stmt-finished", &batch)],
+    )
+    .await;
+
+    let session = open_session(&server).await;
+    let mut stmt = session.statement();
+    stmt.spec().sql("SELECT 1");
+    let async_exec = stmt.submit().await.expect("submit");
+    assert!(matches!(
+        async_exec.status().await.expect("status"),
+        StatementStatus::Succeeded
+    ));
+    // The server already finished the statement, so there is nothing to cancel.
+    async_exec.cancel().await.expect("cancel");
+}
+
+#[tokio::test]
 async fn re_submit_invalidates_prior_async_handle() {
     let server = MockServer::start().await;
     mount_create_session(&server).await;
