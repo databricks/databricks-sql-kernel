@@ -571,6 +571,11 @@ impl StatementCloseGuard {
         })
     }
 
+    /// Give up ownership without closing, once another handle owns the statement.
+    pub(crate) fn disarm(mut self) {
+        self.statement_id.clear();
+    }
+
     pub(crate) async fn close(mut self) {
         let _ = crate::auth::call_context::without_call_context(
             self.session.transport().close_statement(&self.statement_id),

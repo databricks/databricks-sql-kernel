@@ -58,7 +58,7 @@ use crate::client::transport::ExecutionParams;
 use crate::client::{DirectOutcome, ExecutionTimeout};
 use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
-use crate::result_stream::ResultStream;
+use crate::result_stream::{ResultStream, StatementCloseGuard};
 use crate::session::SessionInner;
 use crate::statement::executed::ExecutedStatement;
 use crate::statement::executed_async::ExecutedAsyncStatement;
@@ -430,6 +430,9 @@ impl Statement {
         let volume = self.begin_volume();
         let telemetry = self.statement_telemetry(OperationType::ExecuteStatement);
         let telemetry_for_body = telemetry.clone();
+        // With abort cleanup on, this owns the statement from the transport's
+        // return until its handle exists, so a dropped execution still closes it.
+        let mut abort_close: Option<StatementCloseGuard> = None;
         let mut result = async {
             self.invalidate_prior().await;
             let (sql, mut exec_params) = self.prepare_for_dispatch(None)?;
@@ -497,6 +500,12 @@ impl Statement {
             self.last_statement_id = Some(result.statement_id.clone());
             self.last_valid = Some(valid.clone());
             self.last_closed = Some(Arc::clone(&closed));
+            if self.abort_cleanup && !already_closed {
+                abort_close = StatementCloseGuard::new(
+                    Arc::clone(&self.session),
+                    result.statement_id.clone(),
+                );
+            }
 
             let mut result_stream = ResultStream::from_reader(result.reader).await?;
             result_stream.attach_telemetry(telemetry_for_body.clone());
@@ -528,11 +537,18 @@ impl Statement {
                 closed,
                 status,
             );
+            if let Some(guard) = abort_close.take() {
+                guard.disarm();
+            }
             Ok(executed)
         }
         .instrument(span)
         .await;
         if let Err(error) = &mut result {
+            // The failed-execute cleanup below closes the statement instead.
+            if let Some(guard) = abort_close.take() {
+                guard.disarm();
+            }
             self.finish_failed_batch(error).await;
             // A failed execute returns no handle, so close a statement it already ran.
             self.invalidate_prior().await;

@@ -1269,7 +1269,8 @@ impl SeaRestTransport {
         match self.materialise_response(reader_factory, response).await {
             Ok(result) => {
                 // Metadata callers attach a StatementCloseGuard in the same
-                // poll before awaiting schema or batches.
+                // poll before awaiting schema or batches, and an abort-cleanup
+                // Statement::execute holds one until its handle exists.
                 if let Some(guard) = &metadata_abort {
                     guard.disarm();
                 }
