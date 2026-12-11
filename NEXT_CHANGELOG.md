@@ -33,6 +33,8 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Fixed
 
+- Cancelling an asynchronous statement after it observed the server finish it
+  no longer sends a cancel request; it only stops a running Volume transfer.
 
 ---
 *Note: When making changes, please add your change under the appropriate

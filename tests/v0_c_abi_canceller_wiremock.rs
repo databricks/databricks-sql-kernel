@@ -104,9 +104,11 @@ fn async_c_abi_submit_poll_and_materialise() {
             )
             .mount(&server)
             .await;
+        // The status poll below observes Succeeded, so the cancel sends nothing.
         Mock::given(method("POST"))
             .and(path("/api/2.0/sql/statements/stmt-async/cancel"))
             .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(0)
             .mount(&server)
             .await;
         server
