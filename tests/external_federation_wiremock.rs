@@ -548,7 +548,7 @@ async fn federation_exchange_uses_configured_custom_ca() {
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
+    let mut task = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut stream = TlsAcceptor::from(Arc::new(tls))
             .accept(socket)
@@ -579,8 +579,25 @@ async fn federation_exchange_uses_configured_custom_ca() {
     let provider = FederationProvider::new(inner, &format!("https://{address}"), None, &http)
         .await
         .unwrap();
-    let result = provider.request_headers_async().await.unwrap();
-    task.await.unwrap();
+    let result = match tokio::time::timeout(
+        Duration::from_secs(5),
+        provider.request_headers_async(),
+    )
+    .await
+    {
+        Ok(result) => result.unwrap(),
+        Err(_) => {
+            task.abort();
+            panic!("federation exchange did not complete");
+        }
+    };
+    let served = tokio::time::timeout(Duration::from_secs(5), &mut task).await;
+    if served.is_err() {
+        task.abort();
+    }
+    served
+        .expect("TLS server did not receive an exchange")
+        .unwrap();
     assert_eq!(result[0].1, "bearer via-ca");
 }
 
