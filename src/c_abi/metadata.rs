@@ -252,7 +252,7 @@ where
                     };
                     let mut discarded = None;
                     {
-                        let mut guard = task_state.lock().expect("metadata state lock poisoned");
+                        let mut guard = task_state.lock().unwrap_or_else(|e| e.into_inner());
                         if matches!(*guard, MetadataState::Pending) {
                             *guard = outcome;
                         } else {
@@ -292,7 +292,7 @@ pub unsafe extern "C" fn kernel_metadata_operation_status(
         let Some(op) = op.cast::<MetadataOperation>().as_ref() else {
             return store_invalid_arg("metadata operation must not be null");
         };
-        let state = op.state.lock().expect("metadata state lock poisoned");
+        let state = op.state.lock().unwrap_or_else(|e| e.into_inner());
         let (kind, code) = match &*state {
             MetadataState::Pending => (
                 KernelStatementStatusKind::Pending,
@@ -337,7 +337,7 @@ pub unsafe extern "C" fn kernel_metadata_operation_get_result_stream(
             return store_invalid_arg("metadata operation must not be null");
         };
         let stream = {
-            let mut state = op.state.lock().expect("metadata state lock poisoned");
+            let mut state = op.state.lock().unwrap_or_else(|e| e.into_inner());
             match &mut *state {
                 MetadataState::Pending => {
                     return store_invalid_arg(
@@ -375,7 +375,7 @@ pub unsafe extern "C" fn kernel_metadata_operation_cancel(
         let Some(op) = op.cast::<MetadataOperation>().as_ref() else {
             return store_invalid_arg("metadata operation must not be null");
         };
-        let mut state = op.state.lock().expect("metadata state lock poisoned");
+        let mut state = op.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*state, MetadataState::Pending) {
             *state = MetadataState::Cancelled;
             op.task.abort();
