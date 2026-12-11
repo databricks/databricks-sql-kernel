@@ -566,7 +566,7 @@ fn stale_undrained_handle_does_not_report_cleanup_success() {
 }
 
 #[test]
-fn failed_finished_automatic_close_is_joined_then_drop_retries() {
+fn failed_automatic_close_is_joined_then_drop_retries() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (sent, received) = mpsc::channel();
     let count = Arc::new(AtomicUsize::new(0));
@@ -596,15 +596,13 @@ fn failed_finished_automatic_close_is_joined_then_drop_retries() {
         next(stream, 333, true);
         next(stream, 444, false);
         assert_eq!(received.recv_timeout(Duration::from_secs(10)).unwrap(), 0);
-        // Allow the mock response to be processed before calling close_wait.
-        std::thread::sleep(Duration::from_millis(300));
         kernel_set_call_context(555);
         let status = kernel_executed_statement_close_wait(exec);
         kernel_set_call_context(0);
         assert_ne!(
             status,
             KernelStatusCode::Success,
-            "completed failed close must be joined"
+            "failed automatic close must be joined"
         );
         assert_eq!(
             received.recv_timeout(Duration::from_secs(10)).unwrap(),

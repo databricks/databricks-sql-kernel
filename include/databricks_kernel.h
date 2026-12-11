@@ -358,8 +358,10 @@ void kernel_set_call_context(uint64_t id);
  * caller's ID. The automatic close after a drain carries the ID of the call
  * that reached the end of the stream. kernel_executed_statement_close_wait sends
  * the DELETE with the caller's ID, or waits for that automatic close, and returns
- * after the DELETE completes. kernel_executed_statement_close on a statement
- * that was not drained, and the drop fallback, use zero. Result-stream work the kernel spawns
+ * after the DELETE completes. If it fails, freeing the handle retries the close
+ * once in the background with ID zero. kernel_executed_statement_close on a
+ * statement that was not drained, and the drop fallback, use zero. Result-stream
+ * work the kernel spawns
  * (prefetch, link fetch and refresh) carries the ID active when it was spawned,
  * and may outlive the call or the stream. Keep IDs registered for the life of
  * a result stream and handle expired IDs safely, including after stream close
