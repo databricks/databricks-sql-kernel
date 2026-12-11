@@ -158,8 +158,10 @@ pub(crate) struct SessionInner {
     storage: Arc<crate::volume::Storage>,
 
     /// Negotiate proxy relay every client of this session connects through.
-    /// It stops when the session is dropped, after the `DeleteSession` that
-    /// drop cleanup sends.
+    /// A successful [`Session::close`] stops it after `DeleteSession` and the
+    /// telemetry flush, even while child handles still hold the session;
+    /// otherwise it stops when the session is dropped, after the
+    /// `DeleteSession` and telemetry flush that drop cleanup sends.
     proxy_relay: Option<Arc<crate::client::proxy_relay::ProxyRelay>>,
 }
 
@@ -252,10 +254,15 @@ impl SessionInner {
             return; // already closed / closing
         }
         let transport = Arc::clone(&self.transport);
-        // The delete still goes through the Negotiate relay.
+        // The delete and the telemetry flush still go through the Negotiate
+        // relay.
         let proxy_relay = self.proxy_relay.clone();
+        let telemetry = proxy_relay.as_ref().map(|_| self.telemetry.connection());
         self.runtime_handle.spawn(async move {
             let _ = transport.delete_session().await;
+            if let Some(telemetry) = telemetry {
+                telemetry.finish().await;
+            }
             drop(proxy_relay);
         });
     }
@@ -495,6 +502,7 @@ impl Session {
             config.driver_system_configuration.clone(),
             http_client,
             session_info.session_id.clone(),
+            proxy_relay.is_some(),
         ));
         telemetry
             .connection()
@@ -845,6 +853,10 @@ impl Session {
             self.inner
                 .closed
                 .store(true, std::sync::atomic::Ordering::Release);
+            // Child handles may still hold the session; the relay stops now.
+            if let Some(relay) = &self.inner.proxy_relay {
+                relay.stop();
+            }
             Ok(())
         }
         .instrument(span)
@@ -2417,6 +2429,75 @@ mod is_open_tests {
             transport.upgrade().is_none(),
             "transport must be dropped once the session is closed"
         );
+    }
+
+    /// An explicit close stops the Negotiate relay after `DeleteSession`,
+    /// even while a child handle still holds the session (K1).
+    #[tokio::test]
+    async fn close_stops_the_proxy_relay_while_a_child_handle_is_alive() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/warehouses/test_wh/sessions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"session_id":"sess-relay","warehouse_id":"test_wh"}"#),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/2.0/sql/sessions/sess-relay"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let callback = crate::config::NegotiateTokenCallback::new(|| Ok(b"token".to_vec()));
+        let session = Session::builder()
+            .http_path(server.uri(), "/sql/1.0/warehouses/test_wh")
+            .auth(AuthConfig::Pat {
+                token: "dapi_test_token".into(),
+                identity_federation_client_id: None,
+            })
+            .proxy(ProxyConfig {
+                url: Some("http://127.0.0.1:9".to_string()),
+                // The mock server speaks plain HTTP, which the relay does
+                // not tunnel; only the relay's lifetime is under test.
+                bypass_hosts: Some("127.0.0.1".to_string()),
+                auth: crate::config::ProxyAuth::NegotiateCallback(callback),
+                ..ProxyConfig::default()
+            })
+            .open()
+            .await
+            .expect("session must open");
+        let port = session
+            .inner
+            .proxy_relay
+            .as_ref()
+            .expect("Negotiate starts a relay")
+            .port();
+        let statement = session.statement();
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok(),
+            "the relay listens while the session is open"
+        );
+
+        session.close().await.expect("session must close");
+
+        let mut stopped = false;
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+            {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(stopped, "the relay still accepts connections after close");
+        drop(statement);
     }
 
     /// `Session::test_connection` round-trips a `SELECT 1` and returns
