@@ -25,6 +25,15 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - Federation exchange now occurs on the first authenticated request rather than
   during preflight. Synchronous federation returns an error rather than skipping
   exchange when a current-thread runtime cannot drive it; use async headers there.
+- **Breaking (Rust API):** Volume `PUT`, `GET` and `REMOVE`: the allowed local
+  directories are a session default, `DefaultOpts::volume_allowed_paths`, that
+  `StatementSpec::volume_allowed_paths` overrides. A statement read through
+  `Session::attach_async_statement` runs its transfer with the session's
+  directories. `StatementSpec::volume_input` sets the upload for
+  `PUT '__input_stream__'`. `VolumeOptions` and `StatementSpec::volume` are
+  removed, and a `REMOVE` of a missing object always succeeds.
+- **Breaking (C ABI):** `kernel_statement_set_volume_allowed_paths` replaces
+  `kernel_statement_set_volume_options` and takes no `REMOVE` flag.
 
 ### Updated
 
