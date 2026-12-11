@@ -156,7 +156,9 @@ impl Drop for MetadataAbortGuard<'_> {
 }
 
 /// Cleans up a statement if a spawned POST landed in the oneshot right before
-/// the caller future was dropped and never polled the receiver again.
+/// the caller future was dropped and never polled the receiver again. Closing
+/// the receiver first makes a send that races the drop fail, so the spawned
+/// task cleans up that statement itself.
 struct InflightPostGuard<'a> {
     rx: Option<tokio::sync::oneshot::Receiver<Result<ExecuteResponse>>>,
     transport: &'a SeaRestTransport,
@@ -165,6 +167,7 @@ struct InflightPostGuard<'a> {
 impl Drop for InflightPostGuard<'_> {
     fn drop(&mut self) {
         if let Some(mut rx) = self.rx.take() {
+            rx.close();
             if let Ok(Ok(response)) = rx.try_recv() {
                 self.transport
                     .spawn_statement_cleanup(response.statement_id, response.status.state);
