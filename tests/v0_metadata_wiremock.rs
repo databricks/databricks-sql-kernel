@@ -2640,20 +2640,12 @@ mod c_abi_operation {
         unsafe {
             // Invalid arguments fail at submit with the same code and message as sync.
             let (mut stream, mut op) = (ptr::dangling_mut(), ptr::dangling_mut());
-            let (m, d, t) = (c"main".as_ptr(), c"d".as_ptr(), c"t".as_ptr());
+            let (m, d) = (c"main".as_ptr(), c"d".as_ptr());
             let pk = kernel_metadata_primary_keys(s, m, d, NULL, &mut stream);
             let pk_err = last_error();
             let rc = kernel_metadata_submit_primary_keys(s, m, d, NULL, &mut op);
             assert!(
                 rc == pk && pk == Code::InvalidArgument && op.is_null() && last_error() == pk_err
-            );
-            let fk = kernel_metadata_foreign_keys(s, NULL, NULL, NULL, NULL, NULL, t, &mut stream);
-            let fk_err = last_error();
-            op = ptr::dangling_mut();
-            let rc =
-                kernel_metadata_submit_foreign_keys(s, NULL, NULL, NULL, NULL, NULL, t, &mut op);
-            assert!(
-                rc == fk && fk == Code::InvalidArgument && op.is_null() && last_error() == fk_err
             );
 
             // Submit copies inputs before returning; status transitions Pending -> Succeeded.
@@ -2888,6 +2880,48 @@ mod c_abi_operation {
                 )),
                 1
             );
+        }
+    }
+
+    #[test]
+    fn foreign_table_without_its_catalog_fails_in_the_operation_like_the_blocking_call() {
+        let (_rt, _server, session) = start_c_abi();
+        unsafe {
+            let table = c"orders".as_ptr();
+            let mut stream = ptr::dangling_mut();
+            assert_eq!(
+                kernel_metadata_foreign_keys(
+                    session.0,
+                    NULL,
+                    NULL,
+                    NULL,
+                    NULL,
+                    NULL,
+                    table,
+                    &mut stream
+                ),
+                Code::InvalidArgument
+            );
+            assert!(stream.is_null());
+            let blocking = last_error();
+
+            // Submit accepts the call; the operation reports the same error, inside
+            // the call's telemetry scope.
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_foreign_keys(
+                    session.0, NULL, NULL, NULL, NULL, NULL, table, &mut op
+                ),
+                Code::Success
+            );
+            assert_eq!(await_terminal(op), (Status::Failed, Code::InvalidArgument));
+            assert_eq!(last_error(), blocking);
+            assert!(
+                blocking.2.contains("requires foreign_catalog"),
+                "{}",
+                blocking.2
+            );
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
         }
     }
 
