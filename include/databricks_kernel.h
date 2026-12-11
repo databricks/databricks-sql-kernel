@@ -1280,9 +1280,12 @@ KernelStatusCode kernel_metadata_procedure_columns(kernel_session_t* session, co
                                                    kernel_result_stream_t** out);
 
 /* Submit pollable versions of the eight remote metadata calls above. Inputs are
- * copied and validated before submit returns; argument errors fail submit with
- * the same status code and last error as the synchronous call. Both the
- * blocking and submit metadata calls set `*out` to NULL on error when writable.
+ * copied and validated before submit returns; a NULL, invalid UTF-8 or invalid
+ * identifier argument fails submit with the same status code and last error as
+ * the synchronous call. The foreign-keys rule that a foreign_table needs
+ * foreign_catalog and foreign_schema is reported by the operation's terminal
+ * status instead, with that same code and last error. Both the blocking and
+ * submit metadata calls set `*out` to NULL on error when writable.
  *
  * Ownership and teardown order: `session` must remain valid throughout submit.
  * Close every successfully submitted operation (including after failure or

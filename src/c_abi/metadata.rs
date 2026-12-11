@@ -649,14 +649,6 @@ metadata_entry_points!(
         let foreign_catalog = OwnedIdent::opt(foreign_catalog, "foreign_catalog")?;
         let foreign_schema = OwnedIdent::opt(foreign_schema, "foreign_schema")?;
         let foreign_table = OwnedIdent::opt(foreign_table, "foreign_table")?;
-        if foreign_table.is_some() {
-            if foreign_catalog.is_none() {
-                return Err(Error::invalid_argument().message("foreign_keys requires foreign_catalog"));
-            }
-            if foreign_schema.is_none() {
-                return Err(Error::invalid_argument().message("foreign_keys requires foreign_schema"));
-            }
-        }
         Ok((
             parent_catalog,
             parent_schema,
