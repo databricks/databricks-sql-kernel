@@ -2892,6 +2892,53 @@ mod c_abi_operation {
     }
 
     #[test]
+    fn null_handles_and_outputs_fail_with_invalid_argument() {
+        let invalid = Code::InvalidArgument as i32;
+        unsafe {
+            let null_op: *mut kernel_metadata_operation_t = ptr::null_mut();
+            let mut op = ptr::dangling_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(ptr::null_mut(), &mut op),
+                Code::InvalidArgument
+            );
+            assert!(op.is_null(), "submit clears *out on error");
+            assert_eq!(last_error().0, invalid);
+
+            let mut status = Status::Succeeded;
+            assert_eq!(
+                kernel_metadata_operation_status(null_op, &mut status),
+                Code::InvalidArgument
+            );
+            assert_eq!(status, Status::Pending);
+            assert_eq!(
+                kernel_metadata_operation_status(null_op, ptr::null_mut()),
+                Code::InvalidArgument
+            );
+            assert_eq!(last_error().0, invalid);
+
+            assert_eq!(
+                assert_get_stream_err(null_op, Code::InvalidArgument).0,
+                invalid
+            );
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(null_op, ptr::null_mut()),
+                Code::InvalidArgument
+            );
+
+            assert_eq!(
+                kernel_metadata_operation_cancel(null_op),
+                Code::InvalidArgument
+            );
+            assert_eq!(last_error().0, invalid);
+            assert_eq!(
+                kernel_metadata_operation_close(null_op),
+                Code::InvalidArgument
+            );
+            assert_eq!(last_error().0, invalid);
+        }
+    }
+
+    #[test]
     fn submit_list_tables_applies_the_table_types_filter() {
         let raw = string_batch(vec![
             ("namespace", vec![Some("d"), Some("d")]),
