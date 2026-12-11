@@ -935,16 +935,23 @@ impl SeaRestTransport {
             .and_then(ResultReaderFactory::transport)
             .ok();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        runtime.spawn(tracing::Instrument::in_current_span(async move {
+        // The POST keeps the caller's call context; cleanup after an abandoned
+        // POST is kernel-owned and runs without one.
+        let post = tracing::Instrument::in_current_span(async move {
             let result = Self::send_execute_request(http_client, built, request.request_type).await;
             let Err(Ok(response)) = tx.send(result) else {
                 return;
             };
             if let Some(transport) = transport {
-                cleanup_aborted_statement(transport, response.statement_id, response.status.state)
-                    .await;
+                crate::auth::call_context::without_call_context(cleanup_aborted_statement(
+                    transport,
+                    response.statement_id,
+                    response.status.state,
+                ))
+                .await;
             }
-        }));
+        });
+        crate::auth::call_context::spawn_in_call_context(runtime, post);
         let mut inflight = InflightPostGuard {
             rx: Some(rx),
             transport: self,
