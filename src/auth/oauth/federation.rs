@@ -93,6 +93,8 @@ fn default_expires_in() -> i64 {
     3600
 }
 
+type FlightMap = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+
 /// An [`AuthProvider`] decorator that performs mandatory token exchange for
 /// foreign-issuer JWTs. See the [module docs](self).
 ///
@@ -120,7 +122,7 @@ pub struct FederationProvider {
     /// Exchange results and async single-flight locks, both keyed by source.
     cache: RwLock<HashMap<String, CacheEntry>>,
     cache_sequence: AtomicU64,
-    flights: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    flights: FlightMap,
 }
 
 /// Delay before retrying a failed exchange for the same source token.
@@ -257,18 +259,7 @@ impl FederationProvider {
         if let Some(hit) = self.cached_for(source_token) {
             return hit;
         }
-        let flight = {
-            let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
-            flights.retain(|_, lock| lock.strong_count() > 0);
-            match flights.get(source_token).and_then(Weak::upgrade) {
-                Some(lock) => lock,
-                None => {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
-                    flights.insert(source_token.to_string(), Arc::downgrade(&lock));
-                    lock
-                }
-            }
-        };
+        let flight = FlightLease::new(&self.flights, source_token);
         let _leader = flight.lock().await;
         if let Some(hit) = self.cached_for(source_token) {
             return hit;
@@ -331,6 +322,54 @@ impl FederationProvider {
                 },
             );
         }
+    }
+}
+
+/// Owns one participant's reference to a per-source single flight. The last
+/// participant removes the source key even on cancellation or panic.
+struct FlightLease<'a> {
+    flights: &'a FlightMap,
+    source: &'a str,
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl<'a> FlightLease<'a> {
+    fn new(flights: &'a FlightMap, source: &'a str) -> Self {
+        let mut entries = flights.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = match entries.get(source).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                entries.insert(source.to_string(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        Self {
+            flights,
+            source,
+            lock: Some(lock),
+        }
+    }
+
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock.as_ref().expect("live flight").lock().await
+    }
+}
+
+impl Drop for FlightLease<'_> {
+    fn drop(&mut self) {
+        let lock = self.lock.take().expect("live flight");
+        let mut entries = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(&lock) == 1
+            && entries
+                .get(self.source)
+                .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&lock)))
+        {
+            entries.remove(self.source);
+        }
+        // Release the strong reference while holding the map lock, so two
+        // simultaneous final drops cannot both observe another owner.
+        drop(lock);
     }
 }
 
@@ -548,6 +587,76 @@ mod tests {
             cache: RwLock::new(HashMap::new()),
             cache_sequence: AtomicU64::new(0),
             flights: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn flight_keys_are_removed_after_failure_cancellation_and_panic() {
+        let provider = provider_for("https://ws.cloud.databricks.com", "Bearer x");
+        // The helper has a dead weak HTTP client, making the exchange fail.
+        assert_eq!(
+            provider
+                .exchanged_or_original_async("fake-source-secret")
+                .await,
+            "fake-source-secret"
+        );
+        assert!(provider.flights.lock().unwrap().is_empty());
+
+        let flights = Arc::new(FlightMap::new(HashMap::new()));
+        let first = FlightLease::new(&flights, "fake-source-secret");
+        let second = FlightLease::new(&flights, "fake-source-secret");
+        drop(first);
+        assert_eq!(flights.lock().unwrap().len(), 1, "retain the active waiter");
+        drop(second);
+        assert!(flights.lock().unwrap().is_empty());
+
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn({
+            let flights = Arc::clone(&flights);
+            async move {
+                let flight = FlightLease::new(&flights, "fake-source-secret");
+                let _guard = flight.lock().await;
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        ready.await.unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert!(flights.lock().unwrap().is_empty());
+
+        let worker = tokio::spawn({
+            let flights = Arc::clone(&flights);
+            async move {
+                let _flight = FlightLease::new(&flights, "fake-source-secret");
+                panic!("test flight panic");
+            }
+        });
+        assert!(worker.await.unwrap_err().is_panic());
+        let entries = flights.lock().unwrap();
+        assert!(entries.is_empty());
+        assert!(!format!("{entries:?}").contains("fake-source-secret"));
+    }
+
+    #[test]
+    fn simultaneous_last_flight_drops_remove_key() {
+        let flights = FlightMap::new(HashMap::new());
+        for _ in 0..50 {
+            let first = FlightLease::new(&flights, "fake-source-secret");
+            let second = FlightLease::new(&flights, "fake-source-secret");
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|scope| {
+                let barrier2 = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier2.wait();
+                    drop(first);
+                });
+                scope.spawn(move || {
+                    barrier.wait();
+                    drop(second);
+                });
+            });
+            assert!(flights.lock().unwrap().is_empty());
         }
     }
 
