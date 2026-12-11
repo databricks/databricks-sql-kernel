@@ -19,11 +19,11 @@ use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_ipc::writer::StreamWriter;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use databricks_sql_kernel::{
-    AuthConfig, ConnectionConfig, DirectStatement, ErrorCode, ExecutedStatementHandle, HttpConfig,
-    ResultStream, Session, VolumeOptions,
+    AuthConfig, ConnectionConfig, DefaultOpts, DirectStatement, ErrorCode, ExecutedStatementHandle,
+    HttpConfig, ResultStream, Session,
 };
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::bytes::Bytes;
@@ -31,6 +31,14 @@ use wiremock::matchers::{body_bytes, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn session(server: &MockServer, http: HttpConfig) -> Session {
+    session_with_paths(server, http, None).await
+}
+
+async fn session_with_paths(
+    server: &MockServer,
+    http: HttpConfig,
+    volume_allowed_paths: Option<Vec<PathBuf>>,
+) -> Session {
     Mock::given(method("POST"))
         .and(path("/api/2.0/sql/warehouses/test_wh/sessions"))
         .respond_with(
@@ -57,6 +65,11 @@ async fn session(server: &MockServer, http: HttpConfig) -> Session {
             identity_federation_client_id: None,
         })
         .http(http)
+        .defaults({
+            let mut defaults = DefaultOpts::default();
+            defaults.volume_allowed_paths = volume_allowed_paths;
+            defaults
+        })
         .open()
         .await
         .unwrap()
@@ -155,8 +168,8 @@ async fn object_requested(server: &MockServer) {
     }
 }
 
-fn options(root: &Path) -> Option<VolumeOptions> {
-    Some(VolumeOptions::new(vec![root.to_owned()], false))
+fn paths(root: &Path) -> Option<Vec<PathBuf>> {
+    Some(vec![root.to_owned()])
 }
 
 async fn instruction_rows(stream: &mut ResultStream) -> usize {
@@ -176,7 +189,10 @@ async fn execution_with_options_transfers_and_keeps_the_instruction_row() {
         mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
         let session = session(&server, HttpConfig::default()).await;
         let mut statement = session.statement();
-        statement.spec().sql("GET").volume(options(dir.path()));
+        statement
+            .spec()
+            .sql("GET")
+            .volume_allowed_paths(paths(dir.path()));
         let mut executed = if direct {
             match statement.execute_direct().await.unwrap() {
                 DirectStatement::Completed(executed) => executed,
@@ -209,7 +225,7 @@ async fn only_a_marked_result_with_options_transfers() {
         statement
             .spec()
             .sql("GET")
-            .volume(options(dir.path()).filter(|_| with_options));
+            .volume_allowed_paths(paths(dir.path()).filter(|_| with_options));
         let mut executed = statement.execute().await.unwrap();
         let stream = executed.result_stream_mut();
         assert_eq!(stream.is_volume_operation(), marked);
@@ -231,8 +247,11 @@ async fn input_bytes_apply_to_one_execution() {
     mount_volume_result(&server, "PUT", "__input_stream__", true).await;
     let session = session(&server, HttpConfig::default()).await;
     let mut statement = session.statement();
-    let options = VolumeOptions::default().with_input_bytes(Bytes::from_static(b"caller bytes"));
-    statement.spec().sql("PUT").volume(Some(options));
+    statement
+        .spec()
+        .sql("PUT")
+        .volume_allowed_paths(Some(Vec::new()))
+        .volume_input(Some(Bytes::from_static(b"caller bytes")));
     statement.execute().await.unwrap();
     let error = statement.execute().await.err().unwrap();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
@@ -247,7 +266,10 @@ async fn async_results_of_one_execution_share_one_transfer() {
     mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
     let session = session(&server, HttpConfig::default()).await;
     let mut statement = session.statement();
-    statement.spec().sql("GET").volume(options(dir.path()));
+    statement
+        .spec()
+        .sql("GET")
+        .volume_allowed_paths(paths(dir.path()));
     let executed = statement.submit().await.unwrap();
     let reader = executed.reader().unwrap();
     executed.await_result().await.unwrap();
@@ -264,7 +286,10 @@ async fn a_dropped_reader_call_leaves_the_transfer_to_the_owner() {
     mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
     let session = session(&server, HttpConfig::default()).await;
     let mut statement = session.statement();
-    statement.spec().sql("GET").volume(options(dir.path()));
+    statement
+        .spec()
+        .sql("GET")
+        .volume_allowed_paths(paths(dir.path()));
     let executed = statement.submit().await.unwrap();
     let reader = executed.reader().unwrap();
     tokio::select! {
@@ -284,7 +309,10 @@ async fn a_failed_transfer_closes_the_server_statement() {
         mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
         let session = session(&server, HttpConfig::default()).await;
         let mut statement = session.statement();
-        statement.spec().sql("GET").volume(options(root.path()));
+        statement
+            .spec()
+            .sql("GET")
+            .volume_allowed_paths(paths(root.path()));
         let failed = if direct {
             statement.execute_direct().await.is_err()
         } else {
@@ -312,22 +340,21 @@ async fn a_failed_transfer_closes_the_server_statement() {
 }
 
 #[tokio::test]
-async fn an_attached_handle_returns_the_instruction_row_without_transferring() {
-    let server = MockServer::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    mount_object(&server, Duration::ZERO, 0).await;
-    mount_volume_result(
-        &server,
-        "GET",
-        dir.path().join("download").to_str().unwrap(),
-        true,
-    )
-    .await;
-    let session = session(&server, HttpConfig::default()).await;
-    let attached = session.attach_async_statement("stmt-volume").await.unwrap();
-    let mut observed = attached.fetch_result().await.unwrap();
-    assert!(observed.is_volume_operation());
-    assert_eq!(instruction_rows(&mut observed).await, 1);
+async fn an_attached_handle_transfers_with_the_session_paths() {
+    for with_session_paths in [false, true] {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("download");
+        mount_object(&server, Duration::ZERO, u64::from(with_session_paths)).await;
+        mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
+        let session_paths = paths(dir.path()).filter(|_| with_session_paths);
+        let session = session_with_paths(&server, HttpConfig::default(), session_paths).await;
+        let attached = session.attach_async_statement("stmt-volume").await.unwrap();
+        let mut observed = attached.fetch_result().await.unwrap();
+        assert!(observed.is_volume_operation());
+        assert_eq!(instruction_rows(&mut observed).await, 1);
+        assert_eq!(destination.exists(), with_session_paths);
+    }
 }
 
 #[tokio::test]
@@ -350,7 +377,10 @@ async fn cancellers_and_session_close_stop_a_running_transfer() {
         mount_volume_result(&server, "GET", destination.to_str().unwrap(), true).await;
         let session = session(&server, HttpConfig::default()).await;
         let mut statement = session.statement();
-        statement.spec().sql("GET").volume(options(dir.path()));
+        statement
+            .spec()
+            .sql("GET")
+            .volume_allowed_paths(paths(dir.path()));
         let execution = async {
             match case {
                 "statement canceller" => {
@@ -392,7 +422,7 @@ async fn cancellers_and_session_close_stop_a_running_transfer() {
                             "statement close" => statement.close().await.unwrap(),
                             "statement dropped" => drop(statement),
                             _ => {
-                                statement.spec().volume(None);
+                                statement.spec().volume_allowed_paths(None);
                                 statement.execute().await.unwrap();
                             }
                         }
@@ -428,7 +458,10 @@ async fn the_sql_request_timeout_is_the_transfer_idle_limit() {
     http.retry_max_retries = 0;
     let session = session(&server, http).await;
     let mut statement = session.statement();
-    statement.spec().sql("GET").volume(options(dir.path()));
+    statement
+        .spec()
+        .sql("GET")
+        .volume_allowed_paths(paths(dir.path()));
     let Err(error) = statement.execute().await else {
         panic!("a stalled transfer succeeded");
     };

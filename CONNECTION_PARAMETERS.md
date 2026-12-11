@@ -10,7 +10,7 @@ by the struct it lives on. `ConnectionConfig` and `AuthConfig` are
 |-------|--------|
 | [`ConnectionConfig`](#connectionconfig--connection-identity-required) | host, warehouse, org id *(required)* |
 | [`AuthConfig`](#authconfig--authentication-required) | PAT / OAuth M2M / OAuth U2M *(required)* |
-| [`DefaultOpts`](#defaultopts--session-defaults-optional) | default catalog / schema, transactions |
+| [`DefaultOpts`](#defaultopts--session-defaults-optional) | default catalog / schema, transactions, Volume directories |
 | [`HttpConfig`](#httpconfig--http-client-optional) | timeouts, connection pool, retries, headers |
 | [`ProxyConfig`](#proxyconfig--httphttps-proxy-optional) | HTTP/HTTPS/SOCKS proxy |
 | [`TlsConfig`](#tlsconfig--tls--ssl-optional) | cert validation, custom CA, mTLS |
@@ -182,6 +182,7 @@ until implemented).
 | `catalog` | Default catalog for statements on this session. | `None` (server default) |
 | `schema` | Default schema for statements on this session. | `None` (server default) |
 | `ignore_transactions` | When `true`, transaction-control calls (`set_autocommit(false)`, `commit()`, `rollback()`) are silently no-oped. Mirrors JDBC `IgnoreTransactions=1`. Set `false` to opt into real multi-statement transactions (Private Preview; requires catalog-managed tables). | `true` |
+| `volume_allowed_paths` | Local directories a Volume `PUT` may read from and `GET` may write to, for statements that set no `StatementSpec::volume_allowed_paths` and for statements read through `attach_async_statement`. With them, a Volume statement also runs its file transfer; `[]` allows no local file, so only `REMOVE` and `PUT '__input_stream__'` run. | `None` (no transfer) |
 
 ## `HttpConfig` — HTTP client (optional)
 
