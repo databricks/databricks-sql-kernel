@@ -23,16 +23,20 @@ use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use databricks_sql_kernel::c_abi::result::{
     kernel_result_stream_close, kernel_result_stream_next_batch, kernel_result_stream_t,
     kernel_result_stream_try_next_batch,
 };
 use databricks_sql_kernel::c_abi::session::{
     kernel_auth_headers_add, kernel_session_close, kernel_session_config_new,
+    kernel_session_config_set_auth_external_federation,
     kernel_session_config_set_auth_external_with_context, kernel_session_config_set_client_conf,
     kernel_session_config_set_http_path, kernel_session_new_statement, kernel_session_open,
-    kernel_session_t, KernelAuthHeaders, KernelSessionConfig,
+    kernel_session_t, KernelAuthHeaders, KernelAuthHeadersContextCallback, KernelSessionConfig,
 };
 use databricks_sql_kernel::c_abi::statement::{
     kernel_executed_statement_close, kernel_executed_statement_close_wait,
@@ -56,6 +60,24 @@ unsafe extern "C" fn headers(user_data: *mut c_void, id: u64, out: *mut KernelAu
     probe.0.lock().unwrap().push(id);
     let name = CString::new("X-Call-Context").unwrap();
     let value = CString::new(id.to_string()).unwrap();
+    if kernel_auth_headers_add(out, name.as_ptr(), value.as_ptr()) == KernelStatusCode::Success {
+        0
+    } else {
+        1
+    }
+}
+
+unsafe extern "C" fn federated_headers(
+    user_data: *mut c_void,
+    id: u64,
+    out: *mut KernelAuthHeaders,
+) -> i32 {
+    if headers(user_data, id, out) != 0 {
+        return 1;
+    }
+    let payload = URL_SAFE_NO_PAD.encode(br#"{"iss":"https://idp.invalid"}"#);
+    let name = CString::new("Authorization").unwrap();
+    let value = CString::new(format!("Bearer e30.{payload}.fake")).unwrap();
     if kernel_auth_headers_add(out, name.as_ptr(), value.as_ptr()) == KernelStatusCode::Success {
         0
     } else {
@@ -114,6 +136,15 @@ async fn mount_session(server: &MockServer) {
 }
 
 unsafe fn open(server: &MockServer, probe: &Arc<Probe>, cloud: bool) -> *mut kernel_session_t {
+    open_with_federation(server, probe, cloud, false)
+}
+
+unsafe fn open_with_federation(
+    server: &MockServer,
+    probe: &Arc<Probe>,
+    cloud: bool,
+    federated: bool,
+) -> *mut kernel_session_t {
     let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
     assert_eq!(
         kernel_session_config_new(&mut config),
@@ -140,15 +171,26 @@ unsafe fn open(server: &MockServer, probe: &Arc<Probe>, cloud: bool) -> *mut ker
             KernelStatusCode::Success
         );
     }
+    let callback: KernelAuthHeadersContextCallback = if federated {
+        federated_headers
+    } else {
+        headers
+    };
     assert_eq!(
         kernel_session_config_set_auth_external_with_context(
             config,
-            Some(headers),
+            Some(callback),
             Some(release),
             Arc::into_raw(Arc::clone(probe)) as *mut c_void
         ),
         KernelStatusCode::Success
     );
+    if federated {
+        assert_eq!(
+            kernel_session_config_set_auth_external_federation(config, std::ptr::null()),
+            KernelStatusCode::Success
+        );
+    }
     let mut session: *mut kernel_session_t = std::ptr::null_mut();
     kernel_set_call_context(11);
     let status = kernel_session_open(config, &mut session);
@@ -508,6 +550,52 @@ async fn mount_single_batch(server: &MockServer) {
 }
 
 #[test]
+fn federated_external_callback_keeps_call_context() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        mount_single_batch(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/oidc/v1/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "exchanged-context-test", "token_type": "Bearer", "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/2.0/sql/statements/stmt-reader"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        server
+    });
+    let probe = Arc::new(Probe::default());
+    unsafe {
+        let session = open_with_federation(&server, &probe, false, true);
+        let (stmt, exec, stream) = execute(session);
+        let seen = probe.0.lock().unwrap();
+        assert!(seen.contains(&11), "session open callback must receive 11");
+        assert!(seen.contains(&111), "execute callback must receive 111");
+        drop(seen);
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        let statement = requests
+            .iter()
+            .find(|r| r.method.as_str() == "POST" && r.url.path() == STATEMENTS)
+            .expect("workspace statement request");
+        assert_eq!(context(statement), Some("111"));
+        assert_eq!(
+            statement
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer exchanged-context-test")
+        );
+        finish(session, stmt, exec, stream);
+    }
+}
+
+#[test]
 fn stale_undrained_handle_does_not_report_cleanup_success() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -566,7 +654,7 @@ fn stale_undrained_handle_does_not_report_cleanup_success() {
 }
 
 #[test]
-fn failed_finished_automatic_close_is_joined_then_drop_retries() {
+fn failed_automatic_close_is_joined_then_drop_retries() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (sent, received) = mpsc::channel();
     let count = Arc::new(AtomicUsize::new(0));
@@ -596,15 +684,13 @@ fn failed_finished_automatic_close_is_joined_then_drop_retries() {
         next(stream, 333, true);
         next(stream, 444, false);
         assert_eq!(received.recv_timeout(Duration::from_secs(10)).unwrap(), 0);
-        // Allow the mock response to be processed before calling close_wait.
-        std::thread::sleep(Duration::from_millis(300));
         kernel_set_call_context(555);
         let status = kernel_executed_statement_close_wait(exec);
         kernel_set_call_context(0);
         assert_ne!(
             status,
             KernelStatusCode::Success,
-            "completed failed close must be joined"
+            "failed automatic close must be joined"
         );
         assert_eq!(
             received.recv_timeout(Duration::from_secs(10)).unwrap(),

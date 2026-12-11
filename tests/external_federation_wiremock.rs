@@ -454,17 +454,96 @@ async fn short_lived_exchanges_are_used_but_not_reused() {
 
 #[tokio::test]
 async fn cancelled_leader_releases_waiter() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
+
+    async fn read_body(socket: &mut TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut buffer = [0; 2048];
+        loop {
+            let n = socket.read(&mut buffer).await.unwrap();
+            assert!(n > 0, "connection ended before the request");
+            request.extend_from_slice(&buffer[..n]);
+            assert!(request.len() < 65536, "request exceeds test limit");
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&request[..end]).unwrap();
+                assert!(head.starts_with("POST /oidc/v1/token "));
+                let length: usize = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .unwrap()
+                    .1
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let start = end + 4;
+                if request.len() >= start + length {
+                    return request[start..start + length].to_vec();
+                }
+            }
+        }
+    }
+
+    struct ReleaseGate(Option<oneshot::Sender<()>>);
+    impl Drop for ReleaseGate {
+        fn drop(&mut self) {
+            if let Some(release) = self.0.take() {
+                let _ = release.send(());
+            }
+        }
+    }
+
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oidc/v1/token"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(Duration::from_millis(700))
-                .set_body_json(exchange_response("exchanged")),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(exchange_response("exchanged")))
         .expect(2)
         .mount(&server)
         .await;
+    // The local relay forwards both requests to wiremock, but holds the first
+    // response until the test releases it. The second response is immediate.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (started, first_request) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let endpoint = format!("{}/oidc/v1/token", server.uri());
+    let relay = tokio::spawn(async move {
+        let upstream = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut started = Some(started);
+        let mut gate = Some(release_rx);
+        let mut handlers = Vec::new();
+        for index in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let upstream = upstream.clone();
+            let endpoint = endpoint.clone();
+            let first = if index == 0 {
+                started.take().zip(gate.take())
+            } else {
+                None
+            };
+            handlers.push(tokio::spawn(async move {
+                let body = read_body(&mut socket).await;
+                let response = upstream.post(endpoint)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(body).send().await.unwrap();
+                assert!(response.status().is_success());
+                let body = response.bytes().await.unwrap();
+                if let Some((started, gate)) = first {
+                    let _ = started.send(());
+                    let _ = gate.await;
+                }
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            }));
+        }
+        for handler in handlers {
+            handler.await.unwrap();
+        }
+    });
+    let release = ReleaseGate(Some(release_tx));
     let inner = Arc::new(Sequence {
         calls: AtomicUsize::new(0),
         tokens: vec![jwt("https://idp.invalid", "one")],
@@ -472,7 +551,7 @@ async fn cancelled_leader_releases_waiter() {
     });
     let http = client();
     let provider = Arc::new(
-        FederationProvider::new(inner.clone(), &server.uri(), None, &http)
+        FederationProvider::new(inner.clone(), &format!("http://{address}"), None, &http)
             .await
             .unwrap(),
     );
@@ -480,16 +559,10 @@ async fn cancelled_leader_releases_waiter() {
         let provider = provider.clone();
         async move { provider.request_headers_async().await }
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if !server.received_requests().await.unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), first_request)
+        .await
+        .unwrap()
+        .unwrap();
     let waiter = tokio::spawn({
         let provider = provider.clone();
         async move { provider.request_headers_async().await }
@@ -501,13 +574,22 @@ async fn cancelled_leader_releases_waiter() {
     })
     .await
     .unwrap();
+    assert!(!leader.is_finished(), "leader response is still gated");
+    let aborted_at = std::time::Instant::now();
     leader.abort();
-    let headers = tokio::time::timeout(Duration::from_secs(5), waiter)
-        .await
-        .unwrap()
+    let outcome = tokio::time::timeout(Duration::from_secs(1), waiter).await;
+    let elapsed = aborted_at.elapsed();
+    drop(release);
+    let headers = outcome
+        .expect("waiter must finish promptly")
         .unwrap()
         .unwrap();
+    assert!(elapsed < Duration::from_secs(1));
     assert_eq!(headers[0].1, "bearer exchanged");
+    tokio::time::timeout(Duration::from_secs(5), relay)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
