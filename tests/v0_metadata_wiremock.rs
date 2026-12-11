@@ -363,17 +363,18 @@ fn col_names(schema: &arrow_schema::Schema) -> Vec<String> {
     schema.fields().iter().map(|f| f.name().clone()).collect()
 }
 
-/// Poll `server.received_requests()` until `expected` `DELETE`s to the
-/// `stmt-test` statement endpoint are observed, or `timeout` elapses;
-/// returns the final observed count. This replaces a bare `sleep` when
-/// asserting on the fire-and-forget `StatementCloseGuard`: for a positive
-/// expectation it waits only as long as needed (so a close delayed past a
-/// fixed window can't flake the test), and for a negative expectation
-/// (`expected == 0`) it still gives an erroneously-spawned close the full
-/// `timeout` to reach the wire but breaks early the instant one appears, so
-/// the negative assertion stays reliably able to fail under CI load.
-async fn wait_for_close_delete(
+/// Poll `server.received_requests()` until `expected` requests matching
+/// `verb` and `route` are observed, or `timeout` elapses; returns the final
+/// observed count. This replaces a bare `sleep` when asserting on async
+/// requests or fire-and-forget cleanup: for a positive expectation it waits
+/// only as long as needed (so a delayed request cannot flake the test), and
+/// for a negative expectation (`expected == 0`) it still gives an
+/// erroneously-spawned request the full `timeout` to reach the wire while
+/// breaking early the instant one appears.
+async fn wait_for_requests(
     server: &MockServer,
+    verb: &str,
+    route: &str,
     expected: usize,
     timeout: std::time::Duration,
 ) -> usize {
@@ -384,12 +385,10 @@ async fn wait_for_close_delete(
             .await
             .unwrap_or_default()
             .iter()
-            .filter(|r| {
-                r.method.as_str() == "DELETE" && r.url.path() == "/api/2.0/sql/statements/stmt-test"
-            })
+            .filter(|r| r.method.as_str() == verb && r.url.path() == route)
             .count();
-        // Positive expectation met, or a spurious DELETE already appeared for a
-        // negative expectation — either way there is nothing more to wait for.
+        // Positive expectation met, or a spurious request already appeared for a
+        // negative expectation; either way there is nothing more to wait for.
         if count >= expected.max(1) || tokio::time::Instant::now() >= deadline {
             return count;
         }
@@ -2195,7 +2194,14 @@ async fn metadata_closed_response_skips_close_statement() {
     // Give any (erroneously) spawned fire-and-forget close the full window to
     // reach the wire, but break early the instant one appears so the negative
     // assertion stays reliably able to fail under CI load.
-    let closes = wait_for_close_delete(&server, 0, std::time::Duration::from_millis(500)).await;
+    let closes = wait_for_requests(
+        &server,
+        "DELETE",
+        "/api/2.0/sql/statements/stmt-test",
+        0,
+        std::time::Duration::from_millis(500),
+    )
+    .await;
     assert_eq!(closes, 0, "CLOSED response must not trigger CloseStatement");
     // `_no_close` also verifies expect(0) when it drops at end of scope.
 }
@@ -2237,7 +2243,14 @@ async fn metadata_succeeded_response_still_closes_statement() {
     // Poll until the fire-and-forget close hits the wire (bounded by a
     // timeout) rather than assuming it lands within a fixed sleep — a close
     // delayed under CI load must not flake this positive assertion.
-    let closes = wait_for_close_delete(&server, 1, std::time::Duration::from_millis(2000)).await;
+    let closes = wait_for_requests(
+        &server,
+        "DELETE",
+        "/api/2.0/sql/statements/stmt-test",
+        1,
+        std::time::Duration::from_millis(2000),
+    )
+    .await;
     assert_eq!(
         closes, 1,
         "SUCCEEDED response must trigger exactly one CloseStatement"
@@ -2291,7 +2304,14 @@ async fn metadata_closed_response_skips_close_statement_on_match_branch() {
     // Give any (erroneously) spawned fire-and-forget close the full window to
     // reach the wire, but break early the instant one appears so the negative
     // assertion stays reliably able to fail under CI load.
-    let closes = wait_for_close_delete(&server, 0, std::time::Duration::from_millis(500)).await;
+    let closes = wait_for_requests(
+        &server,
+        "DELETE",
+        "/api/2.0/sql/statements/stmt-test",
+        0,
+        std::time::Duration::from_millis(500),
+    )
+    .await;
     assert_eq!(closes, 0, "CLOSED response must not trigger CloseStatement");
     // `_no_close` also verifies expect(0) when it drops at end of scope.
 }
@@ -2388,4 +2408,627 @@ async fn metadata_closed_response_skips_close_on_wildcard_fanout() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     // `_no_close` also verifies expect(0) when it drops at end of scope.
+}
+
+#[tokio::test]
+async fn metadata_schema_read_failure_closes_statement() {
+    const STMT: &str = "/api/2.0/sql/statements/stmt-schema-fail";
+    const CHUNK: &str = "/cloud/schema-fail.arrow";
+    let server = MockServer::start().await;
+    mount_create_session(&server).await;
+    mount_delete_session(&server).await;
+
+    let batch = string_batch(vec![("catalog", vec![Some("main")])]);
+    let mut response: serde_json::Value = serde_json::from_str(&inline_response_body_with(
+        &batch,
+        "stmt-schema-fail",
+        "SUCCEEDED",
+    ))
+    .unwrap();
+    response["result"] = json!({"external_links": [{
+        "external_link": format!("{}{CHUNK}", server.uri()),
+        "expiration": "2099-01-01T00:00:00.000Z",
+        "chunk_index": 0, "row_offset": 0, "row_count": 1, "byte_count": 16,
+    }]});
+    mount_execute_expecting_sql(&server, "SHOW CATALOGS", response.to_string()).await;
+    Mock::given(method("GET"))
+        .and(path(CHUNK))
+        .respond_with(ResponseTemplate::new(403).set_body_string("expired link"))
+        .expect(1..)
+        .mount(&server)
+        .await;
+    let _close = Mock::given(method("DELETE"))
+        .and(path(STMT))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+
+    let session = open_session(&server).await;
+    assert!(session.metadata().list_catalogs().await.is_err());
+    assert_eq!(
+        wait_for_requests(
+            &server,
+            "DELETE",
+            STMT,
+            1,
+            std::time::Duration::from_secs(5)
+        )
+        .await,
+        1
+    );
+}
+
+mod c_abi_operation {
+    use super::*;
+    use arrow_array::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+    use arrow_array::StructArray;
+    use databricks_sql_kernel::c_abi::{
+        error::{kernel_get_last_error, KernelError},
+        metadata::*,
+        result::{
+            kernel_result_stream_close, kernel_result_stream_next_batch, kernel_result_stream_t,
+        },
+        session::{
+            kernel_session_close, kernel_session_config_new, kernel_session_config_set_auth_pat,
+            kernel_session_config_set_http_path, kernel_session_open, kernel_session_t,
+        },
+        statement::KernelStatementStatusKind as Status,
+        KernelStatusCode as Code,
+    };
+    use std::ffi::{c_char, CStr, CString};
+    use std::ptr;
+    use std::sync::{mpsc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const NULL: *const c_char = ptr::null();
+    const STATEMENT: &str = "/api/2.0/sql/statements/stmt-test";
+    const CANCEL: &str = "/api/2.0/sql/statements/stmt-test/cancel";
+
+    struct SessionGuard(*mut kernel_session_t);
+    impl Drop for SessionGuard {
+        fn drop(&mut self) {
+            assert_eq!(unsafe { kernel_session_close(self.0) }, Code::Success);
+        }
+    }
+
+    fn start_c_abi() -> (tokio::runtime::Runtime, MockServer, SessionGuard) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            mount_create_session(&server).await;
+            mount_delete_session(&server).await;
+            server
+        });
+        let host = CString::new(server.uri()).unwrap();
+        let session = unsafe {
+            let (mut cfg, mut session) = (ptr::null_mut(), ptr::null_mut());
+            assert_eq!(kernel_session_config_new(&mut cfg), Code::Success);
+            let hp = c"/sql/1.0/warehouses/test_wh".as_ptr();
+            assert_eq!(
+                kernel_session_config_set_http_path(cfg, host.as_ptr(), hp),
+                Code::Success
+            );
+            let tok = c"dapi_test_token".as_ptr();
+            assert_eq!(kernel_session_config_set_auth_pat(cfg, tok), Code::Success);
+            assert_eq!(kernel_session_open(cfg, &mut session), Code::Success);
+            session
+        };
+        (rt, server, SessionGuard(session))
+    }
+
+    unsafe fn poll(op: *mut kernel_metadata_operation_t) -> (Status, Code) {
+        let mut status = Status::Pending;
+        let code = kernel_metadata_operation_status(op, &mut status);
+        (status, code)
+    }
+
+    unsafe fn await_terminal(op: *mut kernel_metadata_operation_t) -> (Status, Code) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            let result = poll(op);
+            if result != (Status::Pending, Code::Success) {
+                return result;
+            }
+            assert!(Instant::now() < limit, "metadata operation never completed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    unsafe fn take_single_batch_and_close(stream: *mut kernel_result_stream_t) -> RecordBatch {
+        let (mut array, mut schema) = (FFI_ArrowArray::empty(), FFI_ArrowSchema::empty());
+        assert_eq!(
+            kernel_result_stream_next_batch(stream, &mut array, &mut schema),
+            Code::Success
+        );
+        let batch = RecordBatch::from(StructArray::from(from_ffi(array, &schema).unwrap()));
+        let (mut eos, mut eos_schema) = (FFI_ArrowArray::empty(), FFI_ArrowSchema::empty());
+        assert_eq!(
+            kernel_result_stream_next_batch(stream, &mut eos, &mut eos_schema),
+            Code::Success
+        );
+        assert!(eos.is_released());
+        assert_eq!(kernel_result_stream_close(stream), Code::Success);
+        batch
+    }
+
+    fn assert_row0(batch: &RecordBatch, expected: &[(&str, &str)]) {
+        assert_eq!(batch.num_rows(), 1);
+        for &(col, value) in expected {
+            let values = batch.column_by_name(col).unwrap().as_string::<i32>();
+            assert!(!values.is_null(0) && values.value(0) == value, "{col}");
+        }
+    }
+
+    unsafe fn last_error() -> (i32, Option<String>, String) {
+        let mut error = std::mem::MaybeUninit::<KernelError>::uninit();
+        assert!(kernel_get_last_error(error.as_mut_ptr()));
+        let error = error.assume_init();
+        (
+            error.code,
+            (!error.sql_state.is_null())
+                .then(|| CStr::from_ptr(error.sql_state).to_str().unwrap().to_owned()),
+            CStr::from_ptr(error.message).to_str().unwrap().to_owned(),
+        )
+    }
+
+    unsafe fn assert_get_stream_err(
+        op: *mut kernel_metadata_operation_t,
+        expected: Code,
+    ) -> (i32, Option<String>, String) {
+        let mut stream = ptr::dangling_mut();
+        assert_eq!(
+            kernel_metadata_operation_get_result_stream(op, &mut stream),
+            expected
+        );
+        assert!(stream.is_null());
+        last_error()
+    }
+
+    async fn mount_cleanup(server: &MockServer, stmt_id: &str, cancel_count: u64) {
+        let stmt = format!("/api/2.0/sql/statements/{stmt_id}");
+        for (verb, route, count) in [
+            ("POST", format!("{stmt}/cancel"), cancel_count),
+            ("DELETE", stmt, 1),
+        ] {
+            Mock::given(method(verb))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .expect(count)
+                .mount(server)
+                .await;
+        }
+    }
+
+    async fn mount_running(server: &MockServer, sql: &str, stmt_id: &str) {
+        let running = ResponseTemplate::new(200)
+            .set_body_json(json!({"statement_id": stmt_id, "status": {"state": "RUNNING"}}));
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .and(body_string_contains(sql))
+            .respond_with(running.clone())
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/2.0/sql/statements/{stmt_id}")))
+            .respond_with(running)
+            .mount(server)
+            .await;
+        mount_cleanup(server, stmt_id, 1).await;
+    }
+
+    #[test]
+    fn submit_snapshots_inputs_and_returns_an_owned_take_once_stream() {
+        let batch = string_batch(vec![("databaseName", vec![Some("expected_schema")])]);
+        let reply = ResponseTemplate::new(200).set_body_string(closed_inline_response_body(&batch));
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let release = Mutex::new(Some(release_rx));
+        let (rt, server, session) = start_c_abi();
+        rt.block_on(
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .and(body_string_contains("SHOW SCHEMAS IN `main`"))
+                .respond_with(move |_: &wiremock::Request| {
+                    if let Some(rx) = release.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    reply.clone()
+                })
+                .mount(&server),
+        );
+        let s = session.0;
+        unsafe {
+            // Invalid arguments fail at submit with the same code and message as sync.
+            let (mut stream, mut op) = (ptr::dangling_mut(), ptr::dangling_mut());
+            let (m, d, t) = (c"main".as_ptr(), c"d".as_ptr(), c"t".as_ptr());
+            let pk = kernel_metadata_primary_keys(s, m, d, NULL, &mut stream);
+            let pk_err = last_error();
+            let rc = kernel_metadata_submit_primary_keys(s, m, d, NULL, &mut op);
+            assert!(
+                rc == pk && pk == Code::InvalidArgument && op.is_null() && last_error() == pk_err
+            );
+            let fk = kernel_metadata_foreign_keys(s, NULL, NULL, NULL, NULL, NULL, t, &mut stream);
+            let fk_err = last_error();
+            op = ptr::dangling_mut();
+            let rc =
+                kernel_metadata_submit_foreign_keys(s, NULL, NULL, NULL, NULL, NULL, t, &mut op);
+            assert!(
+                rc == fk && fk == Code::InvalidArgument && op.is_null() && last_error() == fk_err
+            );
+
+            // Submit copies inputs before returning; status transitions Pending -> Succeeded.
+            let mut arg = b"main\0".to_vec();
+            let rc = kernel_metadata_submit_list_schemas(s, arg.as_ptr().cast(), NULL, &mut op);
+            assert_eq!(rc, Code::Success);
+            arg[0] = b'x';
+            drop(arg);
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            assert_get_stream_err(op, Code::InvalidArgument);
+            release_tx.send(()).unwrap();
+            assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::Success
+            );
+            assert_get_stream_err(op, Code::InvalidArgument);
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            let got = take_single_batch_and_close(stream);
+            assert_row0(
+                &got,
+                &[
+                    ("TABLE_SCHEM", "expected_schema"),
+                    ("TABLE_CATALOG", "main"),
+                ],
+            );
+        }
+        assert_eq!(
+            rt.block_on(server.received_requests())
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST" && r.url.path() == "/api/2.0/sql/statements")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn terminal_failure_republishes_the_server_error_on_each_polling_thread() {
+        let (rt, server, session) = start_c_abi();
+        rt.block_on(mount_execute_expecting_sql(
+            &server,
+            "SHOW CATALOGS",
+            failed_response_body("42501", "metadata denied"),
+        ));
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session.0, &mut op),
+                Code::Success
+            );
+            let addr = op as usize;
+            let first = std::thread::spawn(move || {
+                let op = addr as *mut kernel_metadata_operation_t;
+                let status = await_terminal(op);
+                let error = last_error();
+                assert!(status.0 == Status::Failed && status.1 != Code::Success);
+                assert_eq!(assert_get_stream_err(op, status.1), error);
+                (status, error)
+            })
+            .join()
+            .unwrap();
+            assert_eq!(poll(op), first.0);
+            assert_eq!(last_error(), first.1);
+            assert_eq!(assert_get_stream_err(op, first.0 .1), first.1);
+            assert_eq!(first.1 .1.as_deref(), Some("42501"));
+            assert!(first.1 .2.contains("metadata denied"));
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+        }
+    }
+
+    #[test]
+    fn cancel_running_metadata_cancels_then_closes_the_known_statement() {
+        let (rt, server, session) = start_c_abi();
+        rt.block_on(mount_running(&server, "SHOW CATALOGS", "stmt-test"));
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session.0, &mut op),
+                Code::Success
+            );
+            assert!(
+                rt.block_on(wait_for_requests(
+                    &server,
+                    "GET",
+                    STATEMENT,
+                    1,
+                    Duration::from_secs(5)
+                )) >= 1
+            );
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            let addr = op as usize;
+            let cancel = std::thread::spawn(move || {
+                assert_eq!(
+                    kernel_metadata_operation_cancel(addr as *mut kernel_metadata_operation_t),
+                    Code::Success
+                );
+            });
+            assert_eq!(await_terminal(op), (Status::Cancelled, Code::Cancelled));
+            cancel.join().unwrap();
+            let error = last_error();
+            assert_eq!(error.1.as_deref(), Some("HY008"));
+            assert_eq!(assert_get_stream_err(op, Code::Cancelled), error);
+            assert_eq!(kernel_metadata_operation_cancel(op), Code::Success);
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(
+                rt.block_on(wait_for_requests(
+                    &server,
+                    "DELETE",
+                    STATEMENT,
+                    1,
+                    Duration::from_secs(5)
+                )),
+                1
+            );
+            let requests = rt.block_on(server.received_requests()).unwrap();
+            let cleanup: Vec<_> = requests
+                .iter()
+                .filter_map(|r| {
+                    let route = (r.method.as_str(), r.url.path());
+                    matches!(route, ("POST", CANCEL) | ("DELETE", STATEMENT)).then_some(route)
+                })
+                .collect();
+            assert_eq!(cleanup, [("POST", CANCEL), ("DELETE", STATEMENT)]);
+        }
+    }
+
+    #[test]
+    fn close_during_metadata_materialization_closes_the_succeeded_statement() {
+        const CHUNK: &str = "/cloud/catalogs.arrow";
+        let batch = string_batch(vec![("catalog", vec![Some("main")])]);
+        let bytes = arrow_ipc_bytes(&batch);
+        let (rt, server, session) = start_c_abi();
+        rt.block_on(async {
+            let mut response: serde_json::Value =
+                serde_json::from_str(&succeeded_inline_response_body(&batch)).unwrap();
+            response["result"] = json!({"external_links": [{
+                "external_link": format!("{}{CHUNK}", server.uri()),
+                "expiration": "2099-01-01T00:00:00.000Z",
+                "chunk_index": 0, "row_offset": 0, "row_count": 1, "byte_count": bytes.len(),
+            }]});
+            mount_execute_expecting_sql(&server, "SHOW CATALOGS", response.to_string()).await;
+            Mock::given(method("GET"))
+                .and(path(CHUNK))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(bytes)
+                        .set_delay(Duration::from_secs(10)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            mount_cleanup(&server, "stmt-test", 0).await;
+        });
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session.0, &mut op),
+                Code::Success
+            );
+            assert_eq!(
+                rt.block_on(wait_for_requests(
+                    &server,
+                    "GET",
+                    CHUNK,
+                    1,
+                    Duration::from_secs(5)
+                )),
+                1
+            );
+            assert_eq!(poll(op), (Status::Pending, Code::Success));
+            let closed_at = Instant::now();
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert!(closed_at.elapsed() < Duration::from_secs(2));
+            assert_eq!(
+                rt.block_on(wait_for_requests(
+                    &server,
+                    "DELETE",
+                    STATEMENT,
+                    1,
+                    Duration::from_secs(5)
+                )),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn close_during_wildcard_tables_fanout_cancels_and_closes_inflight_statement() {
+        const FANOUT_STATEMENT: &str = "/api/2.0/sql/statements/stmt-fanout";
+        let catalogs = string_batch(vec![("catalog", vec![Some("cat_a")])]);
+        let (rt, server, session) = start_c_abi();
+        rt.block_on(async {
+            mount_execute_expecting_sql(
+                &server,
+                "SHOW CATALOGS",
+                inline_response_body_with(&catalogs, "stmt-cats", "CLOSED"),
+            )
+            .await;
+            mount_running(&server, "SHOW TABLES IN CATALOG `cat_a`", "stmt-fanout").await;
+        });
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_tables(
+                    session.0,
+                    c"cat_%".as_ptr(),
+                    NULL,
+                    NULL,
+                    NULL,
+                    &mut op
+                ),
+                Code::Success
+            );
+            assert!(
+                rt.block_on(wait_for_requests(
+                    &server,
+                    "GET",
+                    FANOUT_STATEMENT,
+                    1,
+                    Duration::from_secs(5)
+                )) >= 1
+            );
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            assert_eq!(
+                rt.block_on(wait_for_requests(
+                    &server,
+                    "DELETE",
+                    FANOUT_STATEMENT,
+                    1,
+                    Duration::from_secs(5)
+                )),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn submit_list_tables_applies_the_table_types_filter() {
+        let raw = string_batch(vec![
+            ("namespace", vec![Some("d"), Some("d")]),
+            ("tableName", vec![Some("t1"), Some("v1")]),
+            ("catalogName", vec![Some("main"), Some("main")]),
+            ("tableType", vec![Some("TABLE"), Some("VIEW")]),
+        ]);
+        let (rt, server, session) = start_c_abi();
+        rt.block_on(mount_execute_expecting_sql(
+            &server,
+            "SHOW TABLES IN ALL CATALOGS",
+            closed_inline_response_body(&raw),
+        ));
+        unsafe {
+            let (mut op, mut stream) = (ptr::null_mut(), ptr::null_mut());
+            assert_eq!(
+                kernel_metadata_submit_list_tables(
+                    session.0,
+                    NULL,
+                    NULL,
+                    NULL,
+                    c"VIEW".as_ptr(),
+                    &mut op
+                ),
+                Code::Success
+            );
+            assert_eq!(await_terminal(op), (Status::Succeeded, Code::Success));
+            assert_eq!(
+                kernel_metadata_operation_get_result_stream(op, &mut stream),
+                Code::Success
+            );
+            assert_row0(
+                &take_single_batch_and_close(stream),
+                &[
+                    ("TABLE_CAT", "main"),
+                    ("TABLE_SCHEM", "d"),
+                    ("TABLE_NAME", "v1"),
+                    ("TABLE_TYPE", "VIEW"),
+                ],
+            );
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+        }
+    }
+
+    #[test]
+    fn cancel_during_metadata_post_cancels_and_closes_when_reply_arrives() {
+        let (rt, server, session) = start_c_abi();
+        let run_case = |sql: &str,
+                        stmt_id: &str,
+                        submit: &dyn Fn(
+            *mut kernel_session_t,
+            *mut *mut kernel_metadata_operation_t,
+        ) -> Code| {
+            let reply = ResponseTemplate::new(200)
+                .set_body_json(json!({"statement_id": stmt_id, "status": {"state": "RUNNING"}}));
+            let (arrived_tx, arrived_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            let arrived = Mutex::new(Some(arrived_tx));
+            let release = Mutex::new(Some(release_rx));
+            rt.block_on(async {
+                Mock::given(method("POST"))
+                    .and(path("/api/2.0/sql/statements"))
+                    .and(body_string_contains(sql))
+                    .respond_with(move |_: &wiremock::Request| {
+                        if let Some(tx) = arrived.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                        reply.clone()
+                    })
+                    .mount(&server)
+                    .await;
+                mount_cleanup(&server, stmt_id, 1).await;
+            });
+            unsafe {
+                let mut op = ptr::null_mut();
+                assert_eq!(submit(session.0, &mut op), Code::Success);
+                arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(poll(op), (Status::Pending, Code::Success));
+                assert_eq!(kernel_metadata_operation_cancel(op), Code::Success);
+                assert_eq!(poll(op), (Status::Cancelled, Code::Cancelled));
+                assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+            }
+            release_tx.send(()).unwrap();
+            let stmt_path = format!("/api/2.0/sql/statements/{stmt_id}");
+            let cancel_path = format!("{stmt_path}/cancel");
+            assert_eq!(
+                rt.block_on(wait_for_requests(
+                    &server,
+                    "POST",
+                    &cancel_path,
+                    1,
+                    Duration::from_secs(5)
+                )),
+                1
+            );
+            assert_eq!(
+                rt.block_on(wait_for_requests(
+                    &server,
+                    "DELETE",
+                    &stmt_path,
+                    1,
+                    Duration::from_secs(5)
+                )),
+                1
+            );
+        };
+
+        run_case("SHOW CATALOGS", "stmt-inflight-cat", &|s, op| unsafe {
+            kernel_metadata_submit_list_catalogs(s, op)
+        });
+        run_case(
+            "SELECT CURRENT_CATALOG(), CURRENT_SCHEMA()",
+            "stmt-inflight-ns",
+            &|s, op| unsafe {
+                kernel_metadata_submit_primary_keys(s, NULL, NULL, c"orders".as_ptr(), op)
+            },
+        );
+        // Primary-keys namespace lookup must keep its plain statement wire shape.
+        let ns_post = rt
+            .block_on(server.received_requests())
+            .unwrap()
+            .into_iter()
+            .find(|r| {
+                r.method == "POST"
+                    && r.url.path() == "/api/2.0/sql/statements"
+                    && String::from_utf8_lossy(&r.body)
+                        .contains("SELECT CURRENT_CATALOG(), CURRENT_SCHEMA()")
+            })
+            .expect("namespace lookup POST recorded");
+        assert!(
+            !ns_post
+                .headers
+                .contains_key("x-databricks-sea-can-run-fully-sync"),
+            "namespace lookup must not add the sync-metadata header"
+        );
+    }
 }

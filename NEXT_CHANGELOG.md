@@ -16,6 +16,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
   so external authentication can receive per-call IDs, including on result fetches.
 - **C ABI:** Added `kernel_executed_statement_close_wait` to wait for the server
   statement to close while preserving the relevant call context.
+- **C ABI:** Pollable metadata operations (`kernel_metadata_submit_*`,
+  `kernel_metadata_operation_status`, `kernel_metadata_operation_get_result_stream`,
+  `kernel_metadata_operation_cancel`, and `kernel_metadata_operation_close`) for
+  asynchronous catalog calls, with best-effort server statement cleanup on
+  cancellation or close.
 
 - **C ABI:** External authentication can opt into native token federation with
   `kernel_session_config_set_auth_external_federation`.
@@ -38,6 +43,10 @@ changes go in their respective binding's NEXT_CHANGELOG.
 ### Updated
 
 ### Fixed
+
+- Metadata calls close their server statements when they fail after the
+  statement starts or when they are abandoned, including wildcard fan-out
+  siblings, primary-keys namespace lookups, and requests still in flight.
 
 
 ---

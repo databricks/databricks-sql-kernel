@@ -557,22 +557,38 @@ impl ResultStreamTelemetry {
 }
 
 /// Fire-and-forget `CloseStatement`-on-Drop for a server statement that
-/// no other handle owns (the metadata path). Mirrors the
-/// `ExecutedStatement` Drop cleanup, scoped to the bare-stream case.
-struct StatementCloseGuard {
+/// no other handle owns (the metadata path).
+pub(crate) struct StatementCloseGuard {
     session: Arc<SessionInner>,
     statement_id: String,
 }
 
+impl StatementCloseGuard {
+    pub(crate) fn new(session: Arc<SessionInner>, statement_id: String) -> Option<Self> {
+        (!statement_id.is_empty()).then_some(Self {
+            session,
+            statement_id,
+        })
+    }
+
+    pub(crate) async fn close(mut self) {
+        let _ = crate::auth::call_context::without_call_context(
+            self.session.transport().close_statement(&self.statement_id),
+        )
+        .await;
+        // Retain Drop fallback ownership until the foreground close returns.
+        self.statement_id.clear();
+    }
+}
+
 impl Drop for StatementCloseGuard {
     fn drop(&mut self) {
-        let transport = Arc::clone(self.session.transport());
-        let runtime = self.session.runtime_handle().clone();
         let stmt_id = std::mem::take(&mut self.statement_id);
         if stmt_id.is_empty() {
             return;
         }
-        runtime.spawn(async move {
+        let transport = Arc::clone(self.session.transport());
+        self.session.runtime_handle().spawn(async move {
             if let Err(e) = transport.close_statement(&stmt_id).await {
                 crate::klog::warn!(
                     "fire-and-forget close_statement for metadata stream {} failed: {} \
@@ -628,16 +644,9 @@ impl ResultStream {
         session: Arc<SessionInner>,
         statement_id: String,
     ) -> Result<Self> {
+        let close_guard = StatementCloseGuard::new(session, statement_id);
         let mut stream = Self::from_reader(reader).await?;
-        // Skip the guard for an empty id (inline fast-path results the
-        // server already auto-closed) — nothing to reap, and an empty
-        // CloseStatement would be a wasted/invalid RPC.
-        if !statement_id.is_empty() {
-            stream.close_guard = Some(StatementCloseGuard {
-                session,
-                statement_id,
-            });
-        }
+        stream.close_guard = close_guard;
         Ok(stream)
     }
 

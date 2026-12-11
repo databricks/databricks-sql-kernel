@@ -219,6 +219,8 @@ typedef struct kernel_executed_async_statement_t kernel_executed_async_statement
 typedef struct kernel_executed_async_statement_canceller_t
     kernel_executed_async_statement_canceller_t;
 typedef struct kernel_result_stream_t kernel_result_stream_t;
+/* Pollable metadata operation returned by kernel_metadata_submit_*. */
+typedef struct kernel_metadata_operation_t kernel_metadata_operation_t;
 /* Detached canceller for a sync-executing statement, returned by
  * kernel_statement_canceller_new. The returned handle is safe to use from
  * another thread concurrently with the blocking kernel_statement_execute on the
@@ -1276,6 +1278,79 @@ KernelStatusCode kernel_metadata_procedure_columns(kernel_session_t* session, co
                                                    const char* procedure_pattern,
                                                    const char* column_pattern,
                                                    kernel_result_stream_t** out);
+
+/* Submit pollable versions of the eight remote metadata calls above. Inputs are
+ * copied and validated before submit returns; argument errors fail submit with
+ * the same status code and last error as the synchronous call. Both the
+ * blocking and submit metadata calls set `*out` to NULL on error when writable.
+ *
+ * Ownership and teardown order: `session` must remain valid throughout submit.
+ * Close every successfully submitted operation (including after failure or
+ * cancellation) and any transferred result stream BEFORE `kernel_session_close`.
+ * Cancel and close do not wait for the background task to stop or for
+ * best-effort server statement cleanup; cleanup may race a subsequent
+ * `kernel_session_close`.
+ *
+ * Concurrency: `kernel_metadata_operation_cancel` may run concurrently with
+ * `kernel_metadata_operation_status`. `kernel_metadata_operation_close` must
+ * not run concurrently with any other call on the same operation. */
+KernelStatusCode kernel_metadata_submit_list_catalogs(kernel_session_t* session,
+                                                      kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_list_schemas(kernel_session_t* session, const char* catalog,
+                                                     const char* schema_pattern,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_list_tables(kernel_session_t* session, const char* catalog,
+                                                    const char* schema_pattern,
+                                                    const char* table_pattern,
+                                                    const char* table_types_csv,
+                                                    kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_list_columns(kernel_session_t* session, const char* catalog,
+                                                     const char* schema_pattern,
+                                                     const char* table_pattern,
+                                                     const char* column_pattern,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_primary_keys(kernel_session_t* session, const char* catalog,
+                                                     const char* schema, const char* table,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_foreign_keys(kernel_session_t* session,
+                                                     const char* parent_catalog,
+                                                     const char* parent_schema,
+                                                     const char* parent_table,
+                                                     const char* foreign_catalog,
+                                                     const char* foreign_schema,
+                                                     const char* foreign_table,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_procedures(kernel_session_t* session, const char* catalog,
+                                                   const char* schema_pattern,
+                                                   const char* procedure_pattern,
+                                                   kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_procedure_columns(kernel_session_t* session,
+                                                          const char* catalog,
+                                                          const char* schema_pattern,
+                                                          const char* procedure_pattern,
+                                                          const char* column_pattern,
+                                                          kernel_metadata_operation_t** out);
+
+/* Poll without waiting. Pending and Succeeded return Success. Failed and
+ * Cancelled return their error code and set the polling thread's last error
+ * (SQLSTATE HY008 for Cancelled). Safe to call concurrently with cancel. */
+KernelStatusCode kernel_metadata_operation_status(kernel_metadata_operation_t* op,
+                                                  KernelStatementStatusKind* out);
+/* Transfer the owned lazy result stream once after status reports Succeeded.
+ * The caller owns the returned stream and may drain and close it after closing
+ * the operation (still before `kernel_session_close`). Pending or an
+ * already-taken stream returns InvalidArgument. Failed and Cancelled return the
+ * same code and last error as status (HY008 for Cancelled). Sets `*out` to NULL
+ * on error when writable. */
+KernelStatusCode kernel_metadata_operation_get_result_stream(kernel_metadata_operation_t* op,
+                                                             kernel_result_stream_t** out);
+/* Cancel a pending operation. Thread-safe with status polling and idempotent;
+ * calls after completion have no effect. Does not wait for background cleanup.
+ * Must not run concurrently with `kernel_metadata_operation_close`. */
+KernelStatusCode kernel_metadata_operation_cancel(kernel_metadata_operation_t* op);
+/* Consume the operation handle and request abort of any pending task without
+ * waiting. Must not run concurrently with any other call on `op`. */
+KernelStatusCode kernel_metadata_operation_close(kernel_metadata_operation_t* op);
 
 #ifdef __cplusplus
 }  /* extern "C" */
