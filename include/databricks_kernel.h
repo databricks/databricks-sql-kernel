@@ -349,8 +349,9 @@ void kernel_set_call_context(uint64_t id);
  * per-request x-databricks-metadata-operation-type,
  * x-databricks-sea-can-run-fully-sync and
  * x-databricks-require-thrift-native-metadata are ignored. The
- * kernel's token-federation exchange does not run for this mode, and
- * set_identity_federation_client_id does not apply to it.
+ * kernel's token-federation exchange does not run unless explicitly enabled by
+ * kernel_session_config_set_auth_external_federation. The separate
+ * set_identity_federation_client_id setter does not apply to external auth.
  *
  * The context-aware callback receives the call's context ID, or zero for calls
  * without an ID, kernel-owned closes, cleanup and other background work.
@@ -383,6 +384,20 @@ KernelStatusCode kernel_session_config_set_auth_external(KernelSessionConfig* co
 KernelStatusCode kernel_session_config_set_auth_external_with_context(
     KernelSessionConfig* config, KernelAuthHeadersContextCallback callback,
     KernelAuthReleaseCallback release, void* user_data);
+/* Enable native JWT-bearer federation for a previously registered external
+ * callback. The optional client ID selects SP-wide federation; NULL or empty
+ * selects account-wide federation. Foreign bearer JWTs are exchanged through
+ * the session HTTP client; successes are cached until 40 seconds before expiry,
+ * and failures use the original token for up to 60 seconds. An exchanged token
+ * with a lifetime of 40 seconds or less is used once but not reused. The cache
+ * holds at most 1024 source tokens and evicts the oldest when full, so an evicted
+ * source may be exchanged again sooner. Other headers pass through. Returns
+ * InvalidArgument if external auth has not been registered. Calling
+ * kernel_session_config_set_auth_external or
+ * kernel_session_config_set_auth_external_with_context again replaces the
+ * registration and turns federation off; call this setter again afterwards. */
+KernelStatusCode kernel_session_config_set_auth_external_federation(
+    KernelSessionConfig* config, const char* identity_federation_client_id);
 KernelStatusCode kernel_auth_headers_add(KernelAuthHeaders* headers, const char* name,
                                          const char* value);
 KernelStatusCode kernel_auth_headers_set_error(KernelAuthHeaders* headers, const char* message);

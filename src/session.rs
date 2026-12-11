@@ -1442,18 +1442,35 @@ async fn build_auth_provider(
     host: &str,
     http_client: &Arc<DatabricksHttpClient>,
 ) -> Result<Arc<dyn AuthProvider>> {
-    // A host-supplied provider runs per request and is not wrapped by the
-    // kernel federation exchange: a host that federates does it in its own
-    // provider, so wrapping it here would exchange twice. The session takes
-    // the provider; the config keeps a placeholder for telemetry.
-    if let AuthConfig::External(provider) = auth {
+    // The session takes the host provider; config keeps a telemetry placeholder.
+    // Plain External is not wrapped, while ExternalFederation opts in.
+    let external = match auth {
+        AuthConfig::External(provider) => Some((provider, None)),
+        AuthConfig::ExternalFederation {
+            provider,
+            identity_federation_client_id,
+        } => Some((
+            provider,
+            Some(
+                identity_federation_client_id
+                    .clone()
+                    .filter(|id| !id.is_empty()),
+            ),
+        )),
+        _ => None,
+    };
+    if let Some((provider, federation)) = external {
         let provider = std::mem::replace(
             provider,
             Box::new(crate::auth::external::ConsumedTokenProvider),
         );
-        return Ok(Arc::new(crate::auth::external::ExternalAuthProvider::new(
-            provider,
-        )));
+        let base = Arc::new(crate::auth::external::ExternalAuthProvider::new(provider));
+        return match federation {
+            Some(client_id) => Ok(Arc::new(
+                FederationProvider::new(base, host, client_id, http_client).await?,
+            )),
+            None => Ok(base),
+        };
     }
     // Build the base provider for the configured auth flow, then wrap it with
     // mandatory OIDC token exchange (BYOT federation). The wrapper is a no-op
@@ -1625,7 +1642,7 @@ async fn build_base_auth_provider(
         }
         AuthConfig::OAuthFederation { .. } => Err(Error::invalid_argument()
             .message("AuthConfig::OAuthFederation is reserved for v0.1; not yet wired")),
-        AuthConfig::External(_) => {
+        AuthConfig::External(_) | AuthConfig::ExternalFederation { .. } => {
             Err(Error::invalid_state()
                 .message("AuthConfig::External is built by build_auth_provider"))
         }

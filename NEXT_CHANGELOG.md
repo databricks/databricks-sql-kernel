@@ -17,8 +17,14 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - **C ABI:** Added `kernel_executed_statement_close_wait` to wait for the server
   statement to close while preserving the relevant call context.
 
+- **C ABI:** External authentication can opt into native token federation with
+  `kernel_session_config_set_auth_external_federation`.
+
 ### Changed
 
+- Federation exchange now occurs on the first authenticated request rather than
+  during preflight. Synchronous federation returns an error rather than skipping
+  exchange when a current-thread runtime cannot drive it; use async headers there.
 - **Breaking (Rust API):** Volume `PUT`, `GET` and `REMOVE`: the allowed local
   directories are a session default, `DefaultOpts::volume_allowed_paths`, that
   `StatementSpec::volume_allowed_paths` overrides. A statement read through
