@@ -35,10 +35,11 @@
 //! If the exchange fails for any reason, the original token is used instead of
 //! surfacing an error. This matches the BYOT spec ("in order to not break
 //! existing use cases … if any failure happens we will continue with the
-//! existing JWT token instead of throwing right away"). Outcomes are cached per
-//! source token until expiry, with failed exchanges retried after 60 seconds.
-//! The cache holds at most 1024 sources and evicts the oldest when full, so an
-//! evicted source may be exchanged again sooner.
+//! existing JWT token instead of throwing right away"). Successful outcomes are
+//! cached per source until 40 seconds before expiry; an exchange with a lifetime
+//! of 40 seconds or less is used once but not reused. Failed exchanges are retried
+//! after 60 seconds. The cache holds at most 1024 sources and evicts the oldest
+//! when full, so an evicted source may be exchanged again sooner.
 //!
 //! # Wire contract
 //!

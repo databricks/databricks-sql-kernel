@@ -424,6 +424,35 @@ async fn failed_exchange_is_cached_but_provider_error_fails_fast() {
 }
 
 #[tokio::test]
+async fn short_lived_exchanges_are_used_but_not_reused() {
+    let server = MockServer::start().await;
+    let body =
+        serde_json::json!({"access_token":"short-lived", "token_type":"Bearer", "expires_in":30});
+    Mock::given(method("POST"))
+        .and(path("/oidc/v1/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let token = jwt("https://idp.invalid", "short");
+    let inner = Arc::new(Sequence {
+        calls: AtomicUsize::new(0),
+        tokens: vec![token],
+        fail: false,
+    });
+    let http = client();
+    let provider = FederationProvider::new(inner, &server.uri(), None, &http)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            provider.request_headers_async().await.unwrap()[0].1,
+            "bearer short-lived"
+        );
+    }
+}
+
+#[tokio::test]
 async fn cancelled_leader_releases_waiter() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
