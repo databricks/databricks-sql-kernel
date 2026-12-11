@@ -364,6 +364,9 @@ impl AuthProvider for FederationProvider {
             if !scheme.eq_ignore_ascii_case("bearer") {
                 continue;
             }
+            // RFC authentication permits multiple spaces between scheme and
+            // credentials; they are not part of the assertion token.
+            let source = source.trim_start_matches(' ');
             if !jwt::issuer(source).is_some_and(|issuer| self.issuer_is_foreign(&issuer)) {
                 continue;
             }

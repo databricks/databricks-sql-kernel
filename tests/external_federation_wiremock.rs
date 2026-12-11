@@ -72,7 +72,7 @@ impl TokenProvider for Host {
 #[tokio::test]
 async fn external_opt_in_forms_preflight_and_workspace_headers() {
     for enabled in [false, true] {
-        for client_id in [None, Some("client-123")] {
+        for client_id in [None, Some(""), Some("client-123")] {
             for kind in ["opaque", "same", "foreign"] {
                 let server = MockServer::start().await;
                 Mock::given(method("POST"))
@@ -148,17 +148,18 @@ async fn external_opt_in_forms_preflight_and_workspace_headers() {
                     );
                     assert_eq!(fields.get("assertion"), Some(&token));
                     assert_eq!(fields.get("scope").map(String::as_str), Some("sql"));
+                    let normalized_id = client_id.filter(|id| !id.is_empty());
                     assert_eq!(
                         fields
                             .get("identity_federation_client_id")
                             .map(String::as_str),
-                        client_id
+                        normalized_id
                     );
                     assert_eq!(
                         fields
                             .get("return_original_token_if_authenticated")
                             .map(String::as_str),
-                        if client_id.is_none() {
+                        if normalized_id.is_none() {
                             Some("true")
                         } else {
                             None
@@ -212,6 +213,45 @@ impl AuthProvider for Sequence {
             ("x-extra".into(), "kept".into()),
         ])
     }
+}
+
+#[tokio::test]
+async fn multiple_spaces_between_bearer_and_jwt_are_not_sent_in_assertion() {
+    #[derive(Debug)]
+    struct Spaced(String);
+    #[async_trait::async_trait]
+    impl AuthProvider for Spaced {
+        fn get_auth_header(&self) -> databricks_sql_kernel::Result<String> {
+            unreachable!()
+        }
+        async fn request_headers_async(
+            &self,
+        ) -> databricks_sql_kernel::Result<Vec<(String, String)>> {
+            Ok(vec![(
+                "aUtHoRiZaTiOn".into(),
+                format!("bEaReR   {}", self.0),
+            )])
+        }
+    }
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oidc/v1/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(exchange_response("exchanged")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let source = jwt("https://idp.invalid", "spaced");
+    let http = client();
+    let provider =
+        FederationProvider::new(Arc::new(Spaced(source.clone())), &server.uri(), None, &http)
+            .await
+            .unwrap();
+    assert_eq!(
+        provider.request_headers_async().await.unwrap()[0].1,
+        "bEaReR exchanged"
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(form(&requests[0]).get("assertion"), Some(&source));
 }
 
 #[test]

@@ -1438,7 +1438,14 @@ async fn build_auth_provider(
         AuthConfig::ExternalFederation {
             provider,
             identity_federation_client_id,
-        } => Some((provider, Some(identity_federation_client_id.clone()))),
+        } => Some((
+            provider,
+            Some(
+                identity_federation_client_id
+                    .clone()
+                    .filter(|id| !id.is_empty()),
+            ),
+        )),
         _ => None,
     };
     if let Some((provider, federation)) = external {

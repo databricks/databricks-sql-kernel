@@ -641,7 +641,8 @@ pub enum AuthConfig {
     ExternalFederation {
         /// The source of the per-request headers.
         provider: Box<dyn TokenProvider>,
-        /// Optional SP-wide identity-federation client ID.
+        /// Optional SP-wide identity-federation client ID; `None` or an empty
+        /// string selects account-wide federation.
         identity_federation_client_id: Option<String>,
     },
 }
