@@ -1159,12 +1159,16 @@ impl SeaRestTransport {
         //     non-retriable 4xx / 5xx on that GET propagates up.
         //
         let status_request_in_flight = AtomicBool::new(false);
-        let metadata_abort = (request_type == RequestType::ExecuteMetadataQuery
-            || params.abort_cleanup)
-            .then(|| MetadataAbortGuard {
-                transport: self,
-                statement: std::sync::Mutex::new(None),
-            });
+        let arm_abort_cleanup =
+            request_type == RequestType::ExecuteMetadataQuery || params.abort_cleanup;
+        // Every caller that arms the guard runs without a client deadline, so the
+        // deadline branches below never leave an armed guard to repeat the timeout
+        // cleanup.
+        debug_assert!(!arm_abort_cleanup || !matches!(timeout, ExecutionTimeout::Deadline(_)));
+        let metadata_abort = arm_abort_cleanup.then(|| MetadataAbortGuard {
+            transport: self,
+            statement: std::sync::Mutex::new(None),
+        });
         let execution = self.execute_to_terminal(
             session_id,
             sql,
