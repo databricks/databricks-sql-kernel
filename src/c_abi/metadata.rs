@@ -227,6 +227,11 @@ where
                 };
                 let state = Arc::new(Mutex::new(MetadataState::Pending));
                 let task_state = Arc::clone(&state);
+                // The work runs after submit returns, under the submitting
+                // thread's call context, as a blocking call's would.
+                let call_context = super::CALL_CONTEXT.get();
+                let future =
+                    crate::auth::call_context::TASK_CALL_CONTEXT.scope(call_context, future);
                 let task = rt.spawn(async move {
                     let outcome = match AssertUnwindSafe(future).catch_unwind().await {
                         Ok(Ok(stream)) => MetadataState::Succeeded(Some(stream)),
