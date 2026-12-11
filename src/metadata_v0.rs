@@ -91,7 +91,7 @@ use crate::metadata::thrift_shape::{
     GET_PROCEDURES_SCHEMA, GET_PROCEDURE_COLUMNS_SCHEMA, GET_SCHEMAS_SCHEMA, GET_TABLES_SCHEMA,
 };
 use crate::reader::{EmptyReader, InMemoryReader};
-use crate::result_stream::{ResultBatch, ResultStream};
+use crate::result_stream::{ResultBatch, ResultStream, StatementCloseGuard};
 use crate::session::SessionInner;
 use crate::statement::Statement;
 use crate::telemetry::{ExecutionResultFormat, OperationType, StatementTelemetry, StatementType};
@@ -500,14 +500,37 @@ pub struct Metadata {
     session: Arc<SessionInner>,
 }
 
+/// Finalizes metadata telemetry as cancelled when a metadata future is dropped
+/// before reaching `finish_metadata_call`.
+struct MetadataTelemetryGuard(Option<StatementTelemetry>);
+
+impl std::ops::Deref for MetadataTelemetryGuard {
+    type Target = StatementTelemetry;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("metadata telemetry guard active")
+    }
+}
+
+impl Drop for MetadataTelemetryGuard {
+    fn drop(&mut self) {
+        if let Some(telemetry) = self.0.take() {
+            let cancelled = Error::cancelled().message("Metadata operation canceled");
+            telemetry.finalize(Some(&cancelled));
+        }
+    }
+}
+
 impl Metadata {
     pub(crate) fn new(session: Arc<SessionInner>) -> Self {
         Self { session }
     }
 
-    fn metadata_telemetry(&self, operation_type: OperationType) -> StatementTelemetry {
-        self.session
-            .statement_telemetry_observer(StatementType::Metadata, operation_type)
+    fn metadata_telemetry(&self, operation_type: OperationType) -> MetadataTelemetryGuard {
+        MetadataTelemetryGuard(Some(
+            self.session
+                .statement_telemetry_observer(StatementType::Metadata, operation_type),
+        ))
     }
 
     fn observe_raw_result(telemetry: &StatementTelemetry, raw: &ExecuteResult) {
@@ -520,9 +543,13 @@ impl Metadata {
     }
 
     fn finish_metadata_call(
-        telemetry: StatementTelemetry,
+        mut telemetry: MetadataTelemetryGuard,
         result: Result<ResultStream>,
     ) -> Result<ResultStream> {
+        let telemetry = telemetry
+            .0
+            .take()
+            .expect("metadata telemetry guard already finished");
         match result {
             Ok(mut stream) => {
                 stream.attach_telemetry(telemetry);
@@ -578,6 +605,7 @@ impl Metadata {
 
     async fn current_catalog_and_schema(&self) -> Result<(String, String)> {
         let mut statement = Statement::new(Arc::clone(&self.session));
+        statement.enable_abort_cleanup();
         statement
             .spec()
             .sql("SELECT CURRENT_CATALOG(), CURRENT_SCHEMA()");
@@ -1027,18 +1055,10 @@ impl Metadata {
             Err(e) if thrift_shape::is_object_not_found(&e) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        // Read + reshape into `out`. Capture the result rather than `?`-ing
-        // out early: the fan-out opens one statement per catalog and
-        // `ExecuteResult` has no Drop-based close, so a mid-stream read
-        // error must still close this statement or it leaks server-side
-        // (unlike the streaming paths, which close via a StatementCloseGuard).
-        //
-        // `close_id` returns an empty id when the server already reported
-        // `status.state == Closed` (statement reaped server-side); skip the
-        // redundant CloseStatement DELETE in that case, mirroring the
-        // streaming metadata paths and the regular-query path in
-        // `statement/mutable.rs`.
-        let stmt_id = close_id(&raw);
+        // The guard closes this statement on every exit, including a mid-stream
+        // read error or an aborted metadata task. `close_id` is empty when the
+        // server already reported the statement Closed.
+        let close_guard = StatementCloseGuard::new(Arc::clone(&self.session), close_id(&raw));
         let native = is_native_metadata_result(&raw);
         let mut reader = raw.reader;
         let read: Result<Vec<arrow_array::RecordBatch>> = async {
@@ -1063,14 +1083,8 @@ impl Metadata {
             Ok(out)
         }
         .await;
-        // Best-effort close on every exit (success or error), unless the
-        // statement was already closed server-side.
-        if !stmt_id.is_empty() {
-            crate::auth::call_context::without_call_context(
-                self.session.transport().close_statement(&stmt_id),
-            )
-            .await
-            .ok();
+        if let Some(guard) = close_guard {
+            guard.close().await;
         }
         read
     }

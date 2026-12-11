@@ -3643,11 +3643,23 @@ mod is_open_tests {
             .expect("stream exhausted")
             .is_none());
         drop(stream);
+        // Dropping a pending metadata future before completion still finalizes
+        // its telemetry event as Cancelled.
+        let metadata = session.metadata();
+        tokio::select! {
+            biased;
+            _ = metadata.list_catalogs() => panic!("dropped probe should not complete"),
+            _ = std::future::ready(()) => {}
+        }
         session.close().await.expect("close succeeds");
 
-        let metadata_log = exported_logs(&exporter)
-            .into_iter()
-            .find(|log| operation_type(log) == Some("LIST_CATALOGS"))
+        let logs = exported_logs(&exporter);
+        let metadata_log = logs
+            .iter()
+            .find(|log| {
+                operation_type(log) == Some("LIST_CATALOGS")
+                    && log["entry"]["sql_driver_log"].get("error_info").is_none()
+            })
             .expect("metadata event exported");
         let sql_log = &metadata_log["entry"]["sql_driver_log"];
         assert_eq!(
@@ -3663,6 +3675,13 @@ mod is_open_tests {
         assert!(
             sql_log.get("error_info").is_none(),
             "successful metadata call should not export error telemetry"
+        );
+        assert!(
+            logs.iter().any(|log| {
+                operation_type(log) == Some("LIST_CATALOGS")
+                    && log["entry"]["sql_driver_log"]["error_info"]["error_name"] == "Cancelled"
+            }),
+            "dropped pending metadata call should export Cancelled telemetry"
         );
     }
 
