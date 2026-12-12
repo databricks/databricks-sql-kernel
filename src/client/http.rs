@@ -409,7 +409,7 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
 #[cfg(feature = "tls-rustls")]
 fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Identity> {
     use rustls::crypto::CryptoProvider;
-    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::pem::{Error as PemError, PemObject};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use rustls::sign::CertifiedKey;
 
@@ -424,7 +424,13 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
     let certs = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| invalid(&e))?;
-    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| invalid(&e))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| match e {
+        PemError::NoItemsFound => invalid(
+            &"no unencrypted private key found in TlsConfig.client_key_pem \
+              (expected PKCS#8, PKCS#1, or SEC1 PEM)",
+        ),
+        _ => invalid(&e),
+    })?;
     let provider = CryptoProvider::get_default()
         .ok_or_else(|| Error::internal().message("no rustls crypto provider is installed"))?;
     CertifiedKey::from_der(certs, key, provider).map_err(|e| invalid(&e))?;
@@ -2189,6 +2195,68 @@ lGrv15pBcePj
         let err = DatabricksHttpClient::new(key_only, default_retry_configs()).unwrap_err();
         assert_eq!(err.code, crate::kernel_error::ErrorCode::InvalidArgument);
         assert!(err.message.contains("client_cert_pem"));
+    }
+
+    #[test]
+    #[cfg(feature = "tls-rustls")]
+    fn test_mtls_pem_without_unencrypted_private_key_identifies_required_format() {
+        let cert_key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["client.invalid".to_string()])
+            .unwrap()
+            .self_signed(&cert_key)
+            .unwrap();
+        let cert_pem = cert.pem().into_bytes();
+        let key_der = cert_key.serialize_der();
+        let encrypted_key_pem = pkcs8::PrivateKeyInfo::try_from(key_der.as_slice())
+            .unwrap()
+            .encrypt(&mut rsa::rand_core::OsRng, "mtls-test-passphrase")
+            .unwrap()
+            .to_pem("ENCRYPTED PRIVATE KEY", pkcs8::LineEnding::LF)
+            .unwrap();
+
+        for key_pem in [
+            cert_pem.clone(),
+            Vec::new(),
+            encrypted_key_pem.as_bytes().to_vec(),
+        ] {
+            let config = HttpClientConfig {
+                tls: TlsConfig {
+                    client_cert_pem: Some(cert_pem.clone()),
+                    client_key_pem: Some(key_pem),
+                    ..TlsConfig::default()
+                },
+                ..HttpClientConfig::default()
+            };
+            let err = DatabricksHttpClient::new(config, default_retry_configs()).unwrap_err();
+            assert_eq!(err.code, crate::kernel_error::ErrorCode::InvalidArgument);
+            assert!(
+                err.message.contains(
+                    "no unencrypted private key found in TlsConfig.client_key_pem \
+                     (expected PKCS#8, PKCS#1, or SEC1 PEM)"
+                ),
+                "unexpected missing-key diagnostic: {err}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tls-rustls")]
+    fn test_mtls_combined_cert_and_key_pem_is_accepted() {
+        let cert_key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["client.invalid".to_string()])
+            .unwrap()
+            .self_signed(&cert_key)
+            .unwrap();
+        let combined_pem = format!("{}{}", cert.pem(), cert_key.serialize_pem()).into_bytes();
+        let config = HttpClientConfig {
+            tls: TlsConfig {
+                client_cert_pem: Some(combined_pem.clone()),
+                client_key_pem: Some(combined_pem),
+                ..TlsConfig::default()
+            },
+            ..HttpClientConfig::default()
+        };
+        DatabricksHttpClient::new(config, default_retry_configs()).unwrap();
     }
 
     #[test]
