@@ -246,8 +246,9 @@ pub struct ExecutedAsyncStatement {
     /// subsequent `status()` must return that state regardless of the
     /// deadline, instead of masking it with a `Timeout`/`HYT00` and
     /// firing a wasted cancel+close against an already-finished
-    /// statement. Shared with this handle's cancellers, which then send
-    /// no server cancel either.
+    /// statement. Shared with this handle's cancellers and readers, so a
+    /// terminal state any of them observes also spares a cancel its
+    /// server request.
     terminal_observed: Arc<AtomicBool>,
     volume: Option<Arc<crate::volume::VolumeState>>,
 }
@@ -387,6 +388,7 @@ impl ExecutedAsyncStatement {
         statement_id: String,
         initial_status: crate::types::sea::StatementStatus,
     ) -> Self {
+        let terminal_observed = Arc::new(AtomicBool::new(initial_status.state.is_terminal()));
         Self::new_read_only(
             session,
             statement_id,
@@ -394,6 +396,7 @@ impl ExecutedAsyncStatement {
             Arc::new(AtomicBool::new(false)),
             SessionAttribution::Detached,
             initial_status,
+            terminal_observed,
         )
     }
 
@@ -404,8 +407,8 @@ impl ExecutedAsyncStatement {
         owner_released: Arc<AtomicBool>,
         session_attribution: SessionAttribution,
         initial_status: crate::types::sea::StatementStatus,
+        terminal_observed: Arc<AtomicBool>,
     ) -> Self {
-        let initial_terminal = initial_status.state.is_terminal();
         Self {
             session,
             statement_id,
@@ -422,7 +425,7 @@ impl ExecutedAsyncStatement {
             client_deadline: None,
             poll_timeout_disabled: false,
             client_timeout_expired: AtomicBool::new(false),
-            terminal_observed: Arc::new(AtomicBool::new(initial_terminal)),
+            terminal_observed,
             volume: None,
         }
     }
@@ -444,6 +447,9 @@ impl ExecutedAsyncStatement {
                 Arc::clone(&self.owner_released),
                 self.session_attribution,
                 status,
+                // A terminal state the reader observes also spares the
+                // owner's cancel its request.
+                Arc::clone(&self.terminal_observed),
             )
             .with_parameter_set_count(self.parameter_set_count)
             .with_volume(self.volume.clone()),
