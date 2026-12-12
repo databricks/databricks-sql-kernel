@@ -74,8 +74,11 @@ impl TelemetryRuntime {
             http_client.revocation(),
             proxy_relay.then_some(session.session_id.as_str()),
         );
+        // The process-global breaker map never evicts, so the breaker stays keyed by host and
+        // revocation mode, not by a relayed session's own cache key.
+        let breaker_key = telemetry_cache_key(&connection.host, http_client.revocation());
         let (exporter, bypass_cache) =
-            exporter_for_config(config, connection, http_client, &cache_key);
+            exporter_for_config(config, connection, http_client, &breaker_key);
         let Some(lease) = TelemetryClientManager::global().get_or_create(
             &cache_key,
             config,
@@ -335,7 +338,7 @@ fn exporter_for_config(
     http_client: Arc<DatabricksHttpClient>,
     breaker_key: &str,
 ) -> (Arc<dyn TelemetryExporter>, bool) {
-    // The circuit breaker follows the client cache key, so sessions with different revocation
+    // `breaker_key` is the host plus the revocation mode, so sessions with different revocation
     // modes to one host get separate breakers.
     #[cfg(test)]
     {
