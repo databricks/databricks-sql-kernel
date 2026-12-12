@@ -347,6 +347,32 @@ async fn drain(stream: &mut databricks_sql_kernel::ResultStream) -> Vec<RecordBa
     out
 }
 
+/// Assert `err` is the kernel error for a [`failed_body`] envelope.
+fn assert_failed_body_error(
+    err: &databricks_sql_kernel::Error,
+    statement_id: &str,
+    message: &str,
+    sql_state: &str,
+) {
+    assert_eq!(err.code, ErrorCode::SqlError, "{err:?}");
+    assert_eq!(err.message, format!("{message}. SQLSTATE: {sql_state}"));
+    assert_eq!(err.sql_state.as_deref(), Some(sql_state));
+    assert_eq!(err.error_code.as_deref(), Some("INVALID_PARAMETER_VALUE"));
+    assert_eq!(err.query_id.as_deref(), Some(statement_id));
+}
+
+/// Number of `GetStatementStatus` requests the server received for `statement_id`.
+async fn status_requests(server: &MockServer, statement_id: &str) -> usize {
+    let status_path = format!("/api/2.0/sql/statements/{statement_id}");
+    server
+        .received_requests()
+        .await
+        .expect("request recording")
+        .iter()
+        .filter(|request| request.method.as_str() == "GET" && request.url.path() == status_path)
+        .count()
+}
+
 // ─── Tests ──────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -506,14 +532,14 @@ async fn await_result_propagates_failed_status() {
     mount_close_any_statement(&server).await;
 
     mount_submit(&server, pending_body("stmt-fail")).await;
+    // The server can report a failed statement as CLOSED on a later poll.
     mount_status_sequence(
         &server,
         "stmt-fail",
-        vec![failed_body(
-            "stmt-fail",
-            "syntax error near 'INTO'",
-            "42601",
-        )],
+        vec![
+            failed_body("stmt-fail", "syntax error near 'INTO'", "42601"),
+            closed_body("stmt-fail"),
+        ],
     )
     .await;
 
@@ -529,6 +555,120 @@ async fn await_result_propagates_failed_status() {
     };
     assert_eq!(err.code, ErrorCode::SqlError);
     assert_eq!(err.sql_state.as_deref(), Some("42601"), "{err:?}");
+
+    let err = async_exec
+        .fetch_result()
+        .await
+        .err()
+        .expect("fetch_result after await_result observed FAILED should error");
+    assert_eq!(err.code, ErrorCode::SqlError);
+    assert_eq!(err.sql_state.as_deref(), Some("42601"), "{err:?}");
+}
+
+/// Once `status()` returns `Failed`, later result reads on the handle and on a
+/// reader created from it return that failure without polling, although the
+/// server now reports the statement CLOSED.
+#[tokio::test]
+async fn result_reads_after_failed_status_return_the_failure() {
+    let server = MockServer::start().await;
+    mount_create_session(&server).await;
+    mount_delete_session(&server).await;
+    mount_close_any_statement(&server).await;
+
+    let (statement_id, message, sql_state) = (
+        "stmt-failed-then-closed",
+        "result byte limit exceeded",
+        "54000",
+    );
+    mount_submit(&server, pending_body(statement_id)).await;
+    mount_status_sequence(
+        &server,
+        statement_id,
+        vec![
+            failed_body(statement_id, message, sql_state),
+            closed_body(statement_id),
+        ],
+    )
+    .await;
+
+    let session = open_session(&server).await;
+    let mut stmt = session.statement();
+    stmt.spec().sql("SELECT 1");
+    let async_exec = stmt.submit().await.expect("submit");
+
+    match async_exec.status().await.expect("status") {
+        StatementStatus::Failed(err) => {
+            assert_failed_body_error(&err, statement_id, message, sql_state)
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    // status() keeps polling and reports the server's current state.
+    let status = async_exec.status().await.expect("second status");
+    assert!(matches!(status, StatementStatus::Closed), "{status:?}");
+
+    let err = async_exec
+        .await_result()
+        .await
+        .err()
+        .expect("await_result after Failed should error");
+    assert_failed_body_error(&err, statement_id, message, sql_state);
+    let err = async_exec
+        .fetch_result()
+        .await
+        .err()
+        .expect("fetch_result after Failed should error");
+    assert_failed_body_error(&err, statement_id, message, sql_state);
+    let reader = async_exec.reader().expect("reader");
+    let err = reader
+        .await_result()
+        .await
+        .err()
+        .expect("reader await_result after the owner saw Failed should error");
+    assert_failed_body_error(&err, statement_id, message, sql_state);
+
+    assert_eq!(
+        status_requests(&server, statement_id).await,
+        2,
+        "only the two status() calls may poll"
+    );
+}
+
+/// A failure read by `fetch_result()`'s own poll is returned by the next
+/// `fetch_result()` without polling, although the server now reports CLOSED.
+#[tokio::test]
+async fn fetch_result_keeps_the_failure_its_poll_reads() {
+    let server = MockServer::start().await;
+    mount_create_session(&server).await;
+    mount_delete_session(&server).await;
+    mount_close_any_statement(&server).await;
+
+    let (statement_id, message, sql_state) =
+        ("stmt-fetch-failed", "result byte limit exceeded", "54000");
+    mount_submit(&server, pending_body(statement_id)).await;
+    mount_status_sequence(
+        &server,
+        statement_id,
+        vec![
+            failed_body(statement_id, message, sql_state),
+            closed_body(statement_id),
+        ],
+    )
+    .await;
+
+    let session = open_session(&server).await;
+    let mut stmt = session.statement();
+    stmt.spec().sql("SELECT 1");
+    let async_exec = stmt.submit().await.expect("submit");
+
+    for read in ["first", "second"] {
+        let err = async_exec
+            .fetch_result()
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{read} fetch_result on FAILED should error"));
+        assert_failed_body_error(&err, statement_id, message, sql_state);
+    }
+    assert_eq!(status_requests(&server, statement_id).await, 1);
 }
 
 #[tokio::test]
@@ -2067,6 +2207,64 @@ async fn attach_reports_closed_for_a_closed_statement() {
 
     let status = async_exec.status().await.expect("status");
     assert!(matches!(status, StatementStatus::Closed), "{status:?}");
+}
+
+/// A handle whose initial status is FAILED, from submit or from attach,
+/// returns that failure from `await_result()` without polling, although the
+/// server now reports the statement CLOSED.
+#[tokio::test]
+async fn handles_starting_failed_return_the_failure() {
+    let server = MockServer::start().await;
+    mount_create_session(&server).await;
+    mount_delete_session(&server).await;
+    mount_close_any_statement(&server).await;
+
+    let (message, sql_state) = ("result byte limit exceeded", "54000");
+    mount_submit(
+        &server,
+        failed_body("stmt-submit-failed", message, sql_state),
+    )
+    .await;
+    mount_status_once(
+        &server,
+        "stmt-submit-failed",
+        closed_body("stmt-submit-failed"),
+    )
+    .await;
+    mount_status_sequence(
+        &server,
+        "stmt-attach-failed",
+        vec![
+            failed_body("stmt-attach-failed", message, sql_state),
+            closed_body("stmt-attach-failed"),
+        ],
+    )
+    .await;
+
+    let session = open_session(&server).await;
+    let mut stmt = session.statement();
+    stmt.spec().sql("SELECT 1");
+    let submitted = stmt.submit().await.expect("submit");
+    let err = submitted
+        .await_result()
+        .await
+        .err()
+        .expect("await_result after a FAILED submit should error");
+    assert_failed_body_error(&err, "stmt-submit-failed", message, sql_state);
+
+    let attached = session
+        .attach_async_statement("stmt-attach-failed")
+        .await
+        .expect("attach");
+    let err = attached
+        .await_result()
+        .await
+        .err()
+        .expect("await_result after a FAILED attach should error");
+    assert_failed_body_error(&err, "stmt-attach-failed", message, sql_state);
+
+    assert_eq!(status_requests(&server, "stmt-submit-failed").await, 0);
+    assert_eq!(status_requests(&server, "stmt-attach-failed").await, 1);
 }
 
 #[tokio::test]
