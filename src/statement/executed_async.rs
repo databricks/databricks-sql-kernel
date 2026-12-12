@@ -449,8 +449,8 @@ impl ExecutedAsyncStatement {
     }
 
     /// Create an independent [`AsyncStatementReader`] without a server request.
-    /// The reader starts with this handle's latest status and any failure this
-    /// handle has observed.
+    /// The reader starts with this handle's latest status and the first failure
+    /// this handle observed, if any.
     pub fn reader(&self) -> Result<AsyncStatementReader> {
         self.valid.check()?;
         self.check_owner_available()?;
@@ -459,7 +459,7 @@ impl ExecutedAsyncStatement {
             .lock()
             .map_err(|error| Error::internal().message(format!("Statement status lock: {error}")))?
             .clone();
-        let inner = Self::new_read_only(
+        let mut inner = Self::new_read_only(
             Arc::clone(&self.session),
             self.statement_id.clone(),
             self.valid.clone(),
@@ -469,9 +469,9 @@ impl ExecutedAsyncStatement {
         )
         .with_parameter_set_count(self.parameter_set_count)
         .with_volume(self.volume.clone());
-        // The owner may have seen the failure before a later poll reported CLOSED.
+        // The owner's latest status may be a later poll than its first failure.
         if let Some(error) = self.observed_failure.get() {
-            let _ = inner.observed_failure.set(error.clone());
+            inner.observed_failure = std::sync::OnceLock::from(error.clone());
         }
         Ok(AsyncStatementReader { inner })
     }

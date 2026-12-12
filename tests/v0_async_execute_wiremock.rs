@@ -566,8 +566,8 @@ async fn await_result_propagates_failed_status() {
 }
 
 /// Once `status()` returns `Failed`, later result reads on the handle and on a
-/// reader created from it return that failure without polling, although the
-/// server now reports the statement CLOSED.
+/// reader created from it return that first failure without polling, although
+/// later polls report another failure and then CLOSED.
 #[tokio::test]
 async fn result_reads_after_failed_status_return_the_failure() {
     let server = MockServer::start().await;
@@ -580,12 +580,14 @@ async fn result_reads_after_failed_status_return_the_failure() {
         "result byte limit exceeded",
         "54000",
     );
+    let later_message = "a later failure";
     mount_submit(&server, pending_body(statement_id)).await;
     mount_status_sequence(
         &server,
         statement_id,
         vec![
             failed_body(statement_id, message, sql_state),
+            failed_body(statement_id, later_message, sql_state),
             closed_body(statement_id),
         ],
     )
@@ -596,14 +598,18 @@ async fn result_reads_after_failed_status_return_the_failure() {
     stmt.spec().sql("SELECT 1");
     let async_exec = stmt.submit().await.expect("submit");
 
-    match async_exec.status().await.expect("status") {
-        StatementStatus::Failed(err) => {
-            assert_failed_body_error(&err, statement_id, message, sql_state)
-        }
-        other => panic!("expected Failed, got {other:?}"),
-    }
     // status() keeps polling and reports the server's current state.
-    let status = async_exec.status().await.expect("second status");
+    for expected_message in [message, later_message] {
+        match async_exec.status().await.expect("status") {
+            StatementStatus::Failed(err) => {
+                assert_failed_body_error(&err, statement_id, expected_message, sql_state)
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+    // Created while the owner's latest status is the later failure.
+    let reader = async_exec.reader().expect("reader");
+    let status = async_exec.status().await.expect("third status");
     assert!(matches!(status, StatementStatus::Closed), "{status:?}");
 
     let err = async_exec
@@ -618,7 +624,6 @@ async fn result_reads_after_failed_status_return_the_failure() {
         .err()
         .expect("fetch_result after Failed should error");
     assert_failed_body_error(&err, statement_id, message, sql_state);
-    let reader = async_exec.reader().expect("reader");
     let err = reader
         .await_result()
         .await
@@ -628,8 +633,8 @@ async fn result_reads_after_failed_status_return_the_failure() {
 
     assert_eq!(
         status_requests(&server, statement_id).await,
-        2,
-        "only the two status() calls may poll"
+        3,
+        "only the three status() calls may poll"
     );
 }
 
