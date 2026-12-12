@@ -552,6 +552,18 @@ KernelStatusCode kernel_session_config_set_proxy(KernelSessionConfig* config, co
                                                  const char* username, const char* password,
                                                  const char* bypass_hosts);
 
+/* Authenticate to the `set_proxy` proxy with Kerberos (`Proxy-Authorization:
+ * Negotiate` on each CONNECT), using the ambient credential cache or logon
+ * session. The target is `service@host`, or `service/host@realm` when `realm`
+ * is set. NULL or "" selects `HTTP` and the proxy host. Session open fails
+ * before any request when no token can be created, the proxy has Basic
+ * credentials or is not http://, `set_proxy` was not called, or the kernel was
+ * built without the `proxy-negotiate` feature. A later call replaces the
+ * target, and no call clears it. */
+KernelStatusCode kernel_session_config_set_proxy_negotiate(KernelSessionConfig* config,
+                                                           const char* service, const char* host,
+                                                           const char* realm);
+
 /* Add a PEM-encoded CA-certificate bundle (`pem`/`len` bytes) to the TLS
  * trust store on top of the system roots (corporate re-signing proxy /
  * on-prem CA). */

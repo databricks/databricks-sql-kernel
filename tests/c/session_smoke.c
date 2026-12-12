@@ -628,6 +628,35 @@ static void test_executed_null_handle_rejected(void) {
   CHECK(n == -1, "num_modified_rows(NULL exec) → -1");
 }
 
+/* Negotiate proxy setter; invalid combinations fail at open with
+ * InvalidArgument before any network I/O. */
+static void test_proxy_negotiate_setter(void) {
+  KernelStatusCode rc = kernel_session_config_set_proxy_negotiate(NULL, NULL, NULL, NULL);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_proxy_negotiate(NULL config) → InvalidArgument");
+
+  const char* proxy_user[] = {"u", NULL};
+  const char* expected[] = {"Basic", "set_proxy"};
+  for (int i = 0; i < 2; i++) {
+    KernelSessionConfig* config = NULL;
+    (void)kernel_session_config_new(&config);
+    (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
+    (void)kernel_session_config_set_auth_pat(config, "dapi-not-a-real-token");
+    rc = kernel_session_config_set_proxy_negotiate(config, "HTTP", "proxy.corp", "CORP.EXAMPLE");
+    CHECK(rc == KernelStatusCode_Success, "set_proxy_negotiate succeeds");
+    if (proxy_user[i] != NULL) {
+      (void)kernel_session_config_set_proxy(config, "http://192.0.2.1:3128", proxy_user[i], "p", NULL);
+    }
+    kernel_session_t* session = NULL;
+    rc = kernel_session_open(config, &session);
+    CHECK(rc == KernelStatusCode_InvalidArgument, "invalid Negotiate proxy open → InvalidArgument");
+    KernelError err;
+    memset(&err, 0, sizeof(err));
+    CHECK(kernel_get_last_error(&err) && err.message != NULL &&
+              strstr(err.message, expected[i]) != NULL,
+          "invalid Negotiate proxy error names the cause");
+  }
+}
+
 int main(void) {
   test_config_lifecycle();
   test_null_guards();
@@ -639,6 +668,7 @@ int main(void) {
   test_setter_null_arg_rejected();
   test_proxy_and_tls_setters();
   test_tls_certificate_revocation_setter();
+  test_proxy_negotiate_setter();
   test_socks_proxy_url();
   test_u2m_and_header_setters();
   test_identity_federation_client_id_setter();

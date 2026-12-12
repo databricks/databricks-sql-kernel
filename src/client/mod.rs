@@ -32,6 +32,8 @@
 //! [`sea`]: self::sea
 
 pub mod http;
+pub(crate) mod proxy_negotiate;
+pub(crate) mod proxy_relay;
 pub mod retry;
 pub mod sea;
 #[cfg(feature = "tls-rustls")]

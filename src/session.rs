@@ -156,6 +156,13 @@ pub(crate) struct SessionInner {
     /// a Private Preview feature; setting this `false` opts in.
     ignore_transactions: bool,
     storage: Arc<crate::volume::Storage>,
+
+    /// Negotiate proxy relay every client of this session connects through.
+    /// A successful [`Session::close`] stops it after `DeleteSession` and the
+    /// telemetry flush, even while child handles still hold the session;
+    /// otherwise it stops when the session is dropped, after the
+    /// `DeleteSession` and telemetry flush that drop cleanup sends.
+    proxy_relay: Option<Arc<crate::client::proxy_relay::ProxyRelay>>,
 }
 
 impl SessionInner {
@@ -248,8 +255,16 @@ impl SessionInner {
             return; // already closed / closing
         }
         let transport = Arc::clone(&self.transport);
+        // The delete and the telemetry flush still go through the Negotiate
+        // relay.
+        let proxy_relay = self.proxy_relay.clone();
+        let telemetry = proxy_relay.as_ref().map(|_| self.telemetry.connection());
         self.runtime_handle.spawn(async move {
             let _ = transport.delete_session().await;
+            if let Some(telemetry) = telemetry {
+                telemetry.finish().await;
+            }
+            drop(proxy_relay);
         });
     }
 }
@@ -374,7 +389,7 @@ impl Session {
 
         // 1. HTTP client — built before auth so OAuth providers can use
         //    it for OIDC discovery / token endpoint calls.
-        let http_client_config = build_http_client_config(&config, org_id);
+        let mut http_client_config = build_http_client_config(&config, org_id);
         // Checked before the client-construction wrapping below, so the
         // configuration error keeps its InvalidArgument category.
         let revocation = crate::client::http::revocation_mode(
@@ -384,6 +399,10 @@ impl Session {
         crate::client::http::check_revocation_support(&http_client_config.tls, revocation)?;
         validate_revocation_endpoint_scheme(&config, revocation)?;
         let retry_configs = build_retry_configs_for_session(&config);
+        // Negotiate: create one token first, then point every client built
+        // from this config at the relay.
+        let proxy_relay =
+            start_negotiate_relay(&config, &mut http_client_config, &runtime_handle).await?;
         // The CloudFetch retry settings disable retries, so Volume transfers
         // use the SQL ones.
         let storage_retry = retry_configs[&RequestCategory::Sea].clone();
@@ -488,6 +507,7 @@ impl Session {
             config.driver_system_configuration.clone(),
             http_client,
             session_info.session_id.clone(),
+            proxy_relay.is_some(),
         ));
         telemetry
             .connection()
@@ -519,6 +539,7 @@ impl Session {
                 autocommit: std::sync::atomic::AtomicBool::new(true),
                 ignore_transactions: defaults.ignore_transactions,
                 storage,
+                proxy_relay,
             }),
         })
     }
@@ -843,6 +864,10 @@ impl Session {
             self.inner
                 .closed
                 .store(true, std::sync::atomic::Ordering::Release);
+            // Child handles may still hold the session; the relay stops now.
+            if let Some(relay) = &self.inner.proxy_relay {
+                relay.stop();
+            }
             Ok(())
         }
         .instrument(span)
@@ -1167,6 +1192,8 @@ fn build_proxy_config(proxy: Option<&ProxyConfig>) -> HttpProxyConfig {
         username,
         password,
         bypass_hosts,
+        // Negotiate is applied by `start_negotiate_relay`.
+        auth: _,
     } = proxy.clone();
     HttpProxyConfig {
         url,
@@ -1174,6 +1201,52 @@ fn build_proxy_config(proxy: Option<&ProxyConfig>) -> HttpProxyConfig {
         password,
         bypass_hosts,
     }
+}
+
+/// With Negotiate proxy auth, create one token (bounded by the connect
+/// timeout), start the relay and point `http_config` at it. Returns `None`
+/// for [`ProxyAuth::Default`](crate::config::ProxyAuth::Default).
+async fn start_negotiate_relay(
+    config: &SessionConfig,
+    http_config: &mut HttpClientConfig,
+    runtime: &tokio::runtime::Handle,
+) -> Result<Option<Arc<crate::client::proxy_relay::ProxyRelay>>> {
+    let Some(proxy) = config.proxy.as_ref() else {
+        return Ok(None);
+    };
+    let Some(source) = crate::client::proxy_negotiate::NegotiateSource::resolve(
+        proxy.url.as_deref(),
+        proxy.username.as_deref(),
+        proxy.password.as_deref(),
+        &proxy.auth,
+    )?
+    else {
+        return Ok(None);
+    };
+    let preflight = source.clone();
+    let timeout = http_config.connect_timeout;
+    match tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || preflight.header()),
+    )
+    .await
+    {
+        Ok(Ok(token)) => drop(token?),
+        Ok(Err(e)) => {
+            return Err(Error::internal().message(format!("Negotiate proxy token task failed: {e}")))
+        }
+        Err(_) => {
+            return Err(Error::timeout().message(format!(
+                "Negotiate proxy authentication failed: no token within {}s",
+                timeout.as_secs_f64()
+            )))
+        }
+    }
+    // `resolve` accepted the URL, so it is set.
+    let url = proxy.url.as_deref().unwrap_or_default();
+    let relay = crate::client::proxy_relay::ProxyRelay::start(runtime, source, url).await?;
+    http_config.proxy = relay.proxy_config(proxy.bypass_hosts.clone());
+    Ok(Some(relay))
 }
 
 /// End-to-end wall-clock budget for downloading a single CloudFetch
@@ -2384,6 +2457,75 @@ mod is_open_tests {
             transport.upgrade().is_none(),
             "transport must be dropped once the session is closed"
         );
+    }
+
+    /// An explicit close stops the Negotiate relay after `DeleteSession`,
+    /// even while a child handle still holds the session (K1).
+    #[tokio::test]
+    async fn close_stops_the_proxy_relay_while_a_child_handle_is_alive() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/warehouses/test_wh/sessions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"session_id":"sess-relay","warehouse_id":"test_wh"}"#),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/2.0/sql/sessions/sess-relay"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let callback = crate::config::NegotiateTokenCallback::new(|| Ok(b"token".to_vec()));
+        let session = Session::builder()
+            .http_path(server.uri(), "/sql/1.0/warehouses/test_wh")
+            .auth(AuthConfig::Pat {
+                token: "dapi_test_token".into(),
+                identity_federation_client_id: None,
+            })
+            .proxy(ProxyConfig {
+                url: Some("http://127.0.0.1:9".to_string()),
+                // The mock server speaks plain HTTP, which the relay does
+                // not tunnel; only the relay's lifetime is under test.
+                bypass_hosts: Some("127.0.0.1".to_string()),
+                auth: crate::config::ProxyAuth::NegotiateCallback(callback),
+                ..ProxyConfig::default()
+            })
+            .open()
+            .await
+            .expect("session must open");
+        let port = session
+            .inner
+            .proxy_relay
+            .as_ref()
+            .expect("Negotiate starts a relay")
+            .port();
+        let statement = session.statement();
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok(),
+            "the relay listens while the session is open"
+        );
+
+        session.close().await.expect("session must close");
+
+        let mut stopped = false;
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+            {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(stopped, "the relay still accepts connections after close");
+        drop(statement);
     }
 
     /// `Session::test_connection` round-trips a `SELECT 1` and returns
