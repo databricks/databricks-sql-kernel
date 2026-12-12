@@ -108,9 +108,16 @@ async fn cleanup_aborted_statement(
         return;
     }
     if matches!(state, StatementState::Pending | StatementState::Running) {
-        let _ = transport.cancel_statement(&statement_id).await;
+        if let Err(e) = transport.cancel_statement(&statement_id).await {
+            warn!("abandoned metadata statement {statement_id}: cancel failed: {e}");
+        }
     }
-    let _ = transport.close_statement(&statement_id).await;
+    if let Err(e) = transport.close_statement(&statement_id).await {
+        warn!(
+            "abandoned metadata statement {statement_id}: close failed: {e} \
+             (server reclaims on session close)"
+        );
+    }
 }
 
 /// Best-effort statement cleanup when a metadata future is dropped before
@@ -754,6 +761,9 @@ impl SeaRestTransport {
             self.reader_factory()
                 .and_then(ResultReaderFactory::transport),
         ) else {
+            debug!(
+                "abandoned metadata statement {statement_id}: no runtime or transport for cleanup"
+            );
             return;
         };
         runtime.spawn(cleanup_aborted_statement(transport, statement_id, state));
