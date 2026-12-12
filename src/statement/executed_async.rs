@@ -246,8 +246,10 @@ pub struct ExecutedAsyncStatement {
     /// subsequent `status()` must return that state regardless of the
     /// deadline, instead of masking it with a `Timeout`/`HYT00` and
     /// firing a wasted cancel+close against an already-finished
-    /// statement.
-    terminal_observed: AtomicBool,
+    /// statement. Shared with this handle's cancellers and readers, so a
+    /// terminal state any of them observes also spares a cancel its
+    /// server request.
+    terminal_observed: Arc<AtomicBool>,
     volume: Option<Arc<crate::volume::VolumeState>>,
 }
 
@@ -343,7 +345,7 @@ impl ExecutedAsyncStatement {
             client_deadline,
             poll_timeout_disabled,
             client_timeout_expired: AtomicBool::new(false),
-            terminal_observed: AtomicBool::new(initial_terminal),
+            terminal_observed: Arc::new(AtomicBool::new(initial_terminal)),
             volume: None,
         }
     }
@@ -386,6 +388,7 @@ impl ExecutedAsyncStatement {
         statement_id: String,
         initial_status: crate::types::sea::StatementStatus,
     ) -> Self {
+        let terminal_observed = Arc::new(AtomicBool::new(initial_status.state.is_terminal()));
         Self::new_read_only(
             session,
             statement_id,
@@ -393,6 +396,7 @@ impl ExecutedAsyncStatement {
             Arc::new(AtomicBool::new(false)),
             SessionAttribution::Detached,
             initial_status,
+            terminal_observed,
         )
     }
 
@@ -403,8 +407,8 @@ impl ExecutedAsyncStatement {
         owner_released: Arc<AtomicBool>,
         session_attribution: SessionAttribution,
         initial_status: crate::types::sea::StatementStatus,
+        terminal_observed: Arc<AtomicBool>,
     ) -> Self {
-        let initial_terminal = initial_status.state.is_terminal();
         Self {
             session,
             statement_id,
@@ -421,7 +425,7 @@ impl ExecutedAsyncStatement {
             client_deadline: None,
             poll_timeout_disabled: false,
             client_timeout_expired: AtomicBool::new(false),
-            terminal_observed: AtomicBool::new(initial_terminal),
+            terminal_observed,
             volume: None,
         }
     }
@@ -443,6 +447,9 @@ impl ExecutedAsyncStatement {
                 Arc::clone(&self.owner_released),
                 self.session_attribution,
                 status,
+                // A terminal state the reader observes also spares the
+                // owner's cancel its request.
+                Arc::clone(&self.terminal_observed),
             )
             .with_parameter_set_count(self.parameter_set_count)
             .with_volume(self.volume.clone()),
@@ -1197,6 +1204,11 @@ impl ExecutedStatementHandle for ExecutedAsyncStatement {
                      submitted it",
                 ));
             }
+            // The server already finished the statement; only a running
+            // Volume transfer was left to stop.
+            if self.terminal_observed.load(Ordering::Acquire) {
+                return Ok(());
+            }
             self.session
                 .transport()
                 .cancel_statement(&self.statement_id)
@@ -1289,6 +1301,7 @@ impl ExecutedAsyncStatement {
             // canceller.
             owning: self.owning,
             volume: self.volume.clone().filter(|_| self.owning),
+            terminal_observed: Arc::clone(&self.terminal_observed),
         }
     }
 }
@@ -1314,6 +1327,8 @@ pub struct AsyncStatementCanceller {
     /// [`ExecutedAsyncStatement::owning`].
     owning: bool,
     volume: Option<Arc<crate::volume::VolumeState>>,
+    /// Set once the producing handle observes a terminal server state.
+    terminal_observed: Arc<AtomicBool>,
 }
 
 impl AsyncStatementCanceller {
@@ -1321,13 +1336,12 @@ impl AsyncStatementCanceller {
     ///
     /// Short-circuits to `InvalidStatementHandle` (no wire round-trip)
     /// if the parent handle was invalidated (re-execute / parent
-    /// `Statement` drop). Idempotent against a server already in a
-    /// terminal state — the kernel's `cancel_statement` is a no-op
-    /// there. Byte-for-byte the same operation as
-    /// [`ExecutedAsyncStatement::cancel`]; the two share no mutable
-    /// state, so this can run concurrently with an in-flight
-    /// `await_result` on the same statement. A running Volume transfer
-    /// stops too.
+    /// `Statement` drop). A running Volume transfer stops too. Once the
+    /// handle has observed a terminal server state, stopping the
+    /// transfer is all it does: no request goes to the server. The same
+    /// operation as [`ExecutedAsyncStatement::cancel`]; the two share
+    /// only atomic state, so this can run concurrently with an in-flight
+    /// `await_result` on the same statement.
     pub async fn cancel(&self) -> Result<()> {
         if let Some(volume) = &self.volume {
             volume.cancel();
@@ -1340,6 +1354,11 @@ impl AsyncStatementCanceller {
                      attached (read-only) ExecutedAsyncStatement; the statement \
                      is owned by whoever submitted it",
                 ));
+            }
+            // The server already finished the statement; only a running
+            // Volume transfer was left to stop.
+            if self.terminal_observed.load(Ordering::Acquire) {
+                return Ok(());
             }
             self.session
                 .transport()
