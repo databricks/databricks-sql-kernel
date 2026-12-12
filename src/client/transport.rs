@@ -40,6 +40,9 @@ pub(crate) struct ExecutionParams {
     /// Records the status polls `execute_statement` issues before it returns.
     pub status_poll_telemetry: Option<StatementTelemetry>,
     pub lz4_compression: Option<bool>,
+    /// Arm best-effort server cleanup if the execution future is dropped before
+    /// returning an `ExecuteResult` (used by metadata namespace lookups).
+    pub abort_cleanup: bool,
 }
 
 // ─── Transport-shared config ────────────────────────────────────────

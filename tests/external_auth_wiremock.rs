@@ -587,6 +587,10 @@ async fn cancel_carries_the_provider_credential() {
 
 mod c_abi {
     use super::*;
+    use databricks_sql_kernel::c_abi::metadata::{
+        kernel_metadata_operation_close, kernel_metadata_operation_status,
+        kernel_metadata_operation_t, kernel_metadata_submit_list_catalogs,
+    };
     use databricks_sql_kernel::c_abi::session::{
         kernel_auth_headers_add, kernel_session_close, kernel_session_config_new,
         kernel_session_config_set_auth_external,
@@ -597,6 +601,7 @@ mod c_abi {
         kernel_session_config_set_driver_system_configuration,
         kernel_session_config_set_retry_config, kernel_session_new_statement, kernel_session_test,
     };
+    use databricks_sql_kernel::c_abi::statement::KernelStatementStatusKind;
     use databricks_sql_kernel::c_abi::statement::{
         kernel_executed_statement_close, kernel_executed_statement_t, kernel_statement_close,
         kernel_statement_execute, kernel_statement_set_sql, kernel_statement_t,
@@ -882,6 +887,39 @@ mod c_abi {
             false
         });
         assert!(detached, "detached statement close must use context zero");
+        // A submitted metadata operation runs after submit returns, under the
+        // submitting thread's context.
+        unsafe {
+            let mut op: *mut kernel_metadata_operation_t = std::ptr::null_mut();
+            kernel_set_call_context(505);
+            let status = kernel_metadata_submit_list_catalogs(session, &mut op);
+            kernel_set_call_context(0);
+            assert_eq!(status, KernelStatusCode::Success);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut state = KernelStatementStatusKind::Pending;
+            while state == KernelStatementStatusKind::Pending {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "metadata operation stuck"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+                let _ = kernel_metadata_operation_status(op, &mut state);
+            }
+            assert_eq!(
+                kernel_metadata_operation_close(op),
+                KernelStatusCode::Success
+            );
+        }
+        let posts = rt.block_on(sql_requests(&server));
+        assert!(
+            posts.iter().any(|r| {
+                let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_default();
+                r.url.path() == STATEMENTS
+                    && body["statement"].as_str() == Some("SHOW CATALOGS")
+                    && header(r, "x-call-context") == Some("505")
+            }),
+            "submitted metadata POST must carry the submitting thread's context"
+        );
         unsafe {
             kernel_set_call_context(404);
             let status = kernel_session_close(session);
