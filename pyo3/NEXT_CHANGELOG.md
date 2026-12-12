@@ -17,6 +17,12 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Changed
 
+- Volume `PUT`, `GET` and `REMOVE`: `Session(volume_allowed_paths=...)` sets the
+  allowed local directories, which statements and `attach_async_statement`
+  handles use. `Statement.set_volume_input(data)` replaces
+  `Statement.set_volume_options`, and a `REMOVE` of a missing object always
+  succeeds.
+
 ### Updated
 
 ### Fixed

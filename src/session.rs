@@ -175,9 +175,10 @@ impl SessionInner {
 
     pub(crate) fn new_volume_state(
         &self,
-        options: Option<crate::volume::VolumeOptions>,
+        allowed_paths: Option<Vec<std::path::PathBuf>>,
+        input_bytes: Option<tokio_util::bytes::Bytes>,
     ) -> Arc<crate::volume::VolumeState> {
-        self.storage.transfer_state(options)
+        self.storage.transfer_state(allowed_paths, input_bytes)
     }
 
     /// Crate-internal accessor for the server-issued session ID.
@@ -412,6 +413,10 @@ impl Session {
                 })?,
         );
         let storage = Arc::new(crate::volume::Storage::new(
+            config
+                .defaults
+                .as_ref()
+                .and_then(|defaults| defaults.volume_allowed_paths.clone()),
             http_client.config().clone(),
             http_client.revocation(),
             storage_retry,
@@ -756,6 +761,11 @@ impl Session {
     /// what lets `get_query_state` re-attach on every poll without the
     /// poll loop closing the statement it's watching.)
     ///
+    /// Reading the result of a Volume PUT, GET or REMOVE runs its transfer with
+    /// [`DefaultOpts::volume_allowed_paths`](crate::DefaultOpts::volume_allowed_paths).
+    /// Each attached handle runs its own transfer, and only closing the session
+    /// stops it.
+    ///
     /// [`status`]: ExecutedAsyncStatement::status
     /// [`close`]: ExecutedAsyncStatement::close
     /// [`cancel`]: ExecutedAsyncStatement::cancel
@@ -792,7 +802,8 @@ impl Session {
                 Arc::clone(&self.inner),
                 statement_id,
                 response.status,
-            ))
+            )
+            .with_volume(Some(self.inner.new_volume_state(None, None))))
         }
         .instrument(span)
         .await
@@ -1504,18 +1515,35 @@ async fn build_auth_provider(
     host: &str,
     http_client: &Arc<DatabricksHttpClient>,
 ) -> Result<Arc<dyn AuthProvider>> {
-    // A host-supplied provider runs per request and is not wrapped by the
-    // kernel federation exchange: a host that federates does it in its own
-    // provider, so wrapping it here would exchange twice. The session takes
-    // the provider; the config keeps a placeholder for telemetry.
-    if let AuthConfig::External(provider) = auth {
+    // The session takes the host provider; config keeps a telemetry placeholder.
+    // Plain External is not wrapped, while ExternalFederation opts in.
+    let external = match auth {
+        AuthConfig::External(provider) => Some((provider, None)),
+        AuthConfig::ExternalFederation {
+            provider,
+            identity_federation_client_id,
+        } => Some((
+            provider,
+            Some(
+                identity_federation_client_id
+                    .clone()
+                    .filter(|id| !id.is_empty()),
+            ),
+        )),
+        _ => None,
+    };
+    if let Some((provider, federation)) = external {
         let provider = std::mem::replace(
             provider,
             Box::new(crate::auth::external::ConsumedTokenProvider),
         );
-        return Ok(Arc::new(crate::auth::external::ExternalAuthProvider::new(
-            provider,
-        )));
+        let base = Arc::new(crate::auth::external::ExternalAuthProvider::new(provider));
+        return match federation {
+            Some(client_id) => Ok(Arc::new(
+                FederationProvider::new(base, host, client_id, http_client).await?,
+            )),
+            None => Ok(base),
+        };
     }
     // Build the base provider for the configured auth flow, then wrap it with
     // mandatory OIDC token exchange (BYOT federation). The wrapper is a no-op
@@ -1687,7 +1715,7 @@ async fn build_base_auth_provider(
         }
         AuthConfig::OAuthFederation { .. } => Err(Error::invalid_argument()
             .message("AuthConfig::OAuthFederation is reserved for v0.1; not yet wired")),
-        AuthConfig::External(_) => {
+        AuthConfig::External(_) | AuthConfig::ExternalFederation { .. } => {
             Err(Error::invalid_state()
                 .message("AuthConfig::External is built by build_auth_provider"))
         }

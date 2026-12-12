@@ -12,8 +12,29 @@ changes go in their respective binding's NEXT_CHANGELOG.
 ### Added
 
 - Kerberos (`Proxy-Authorization: Negotiate`) authentication to HTTP proxies via `ProxyConfig::auth` and the C ABI setter `kernel_session_config_set_proxy_negotiate`, behind the non-default cargo feature `proxy-negotiate`. Each new proxy connection gets a fresh token.
+- **C ABI:** Added `kernel_set_call_context` and the context-aware
+  `KernelAuthHeadersContextCallback` and `kernel_session_config_set_auth_external_with_context`
+  so external authentication can receive per-call IDs, including on result fetches.
+- **C ABI:** Added `kernel_executed_statement_close_wait` to wait for the server
+  statement to close while preserving the relevant call context.
+
+- **C ABI:** External authentication can opt into native token federation with
+  `kernel_session_config_set_auth_external_federation`.
 
 ### Changed
+
+- Federation exchange now occurs on the first authenticated request rather than
+  during preflight. Synchronous federation returns an error rather than skipping
+  exchange when a current-thread runtime cannot drive it; use async headers there.
+- **Breaking (Rust API):** Volume `PUT`, `GET` and `REMOVE`: the allowed local
+  directories are a session default, `DefaultOpts::volume_allowed_paths`, that
+  `StatementSpec::volume_allowed_paths` overrides. A statement read through
+  `Session::attach_async_statement` runs its transfer with the session's
+  directories. `StatementSpec::volume_input` sets the upload for
+  `PUT '__input_stream__'`. `VolumeOptions` and `StatementSpec::volume` are
+  removed, and a `REMOVE` of a missing object always succeeds.
+- **Breaking (C ABI):** `kernel_statement_set_volume_allowed_paths` replaces
+  `kernel_statement_set_volume_options` and takes no `REMOVE` flag.
 
 ### Updated
 

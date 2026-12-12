@@ -14,6 +14,7 @@
 
 //! Authentication mechanisms for the Databricks ADBC driver.
 
+pub(crate) mod call_context;
 pub mod config;
 pub(crate) mod external;
 pub mod oauth;

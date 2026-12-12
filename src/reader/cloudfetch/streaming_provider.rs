@@ -348,7 +348,7 @@ async fn join_download_task<F>(
 where
     F: std::future::Future<Output = Result<Vec<RecordBatch>>> + Send + 'static,
 {
-    match runtime_handle.spawn(fut).await {
+    match crate::auth::call_context::spawn_in_call_context(runtime_handle, fut).await {
         Ok(result) => result,
         Err(join_err) => {
             error!("CloudFetch download task panicked: {}", join_err);
@@ -397,7 +397,7 @@ impl StreamingCloudFetchProvider {
 
         // Start background initialization that fetches links and schedules downloads
         let provider_clone = Arc::clone(&provider);
-        provider.runtime_handle.spawn(async move {
+        crate::auth::call_context::spawn_in_call_context(&provider.runtime_handle, async move {
             provider_clone.initialize().await;
         });
 
@@ -615,7 +615,7 @@ impl StreamingCloudFetchProvider {
             // without advancing next_download_index (only the winner fetch_adds
             // it), so no index is double-scheduled or skipped.
             let provider = Arc::clone(self);
-            self.runtime_handle.spawn(async move {
+            crate::auth::call_context::spawn_in_call_context(&self.runtime_handle, async move {
                 provider.schedule_downloads().await;
             });
         }
@@ -882,7 +882,7 @@ impl StreamingCloudFetchProvider {
             // forever and wedging the whole stream. Surfacing the panic as a
             // download error lets the reader fail cleanly instead of hanging.
             let rt = self.runtime_handle.clone();
-            self.runtime_handle.spawn(async move {
+            crate::auth::call_context::spawn_in_call_context(&self.runtime_handle, async move {
                 let result = join_download_task(&rt, async move {
                     Self::download_chunk_with_retry(chunk_index, &ctx).await
                 })

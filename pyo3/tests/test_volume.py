@@ -1,4 +1,4 @@
-"""Volume options over the loopback SQL API."""
+"""Volume transfers over the loopback SQL API."""
 
 import base64
 import errno
@@ -45,13 +45,16 @@ def instruction(operation, local_file):
     return response
 
 
-def test_volume_options_and_input_bytes_reach_the_transfer():
-    with sql_api(k.Session, statement_response=instruction("PUT", "__input_stream__")) as api:
+def test_session_paths_and_input_bytes_reach_the_transfer():
+    with sql_api(
+        k.Session,
+        statement_response=instruction("PUT", "__input_stream__"),
+        access_token="test-token",
+        volume_allowed_paths=[],
+    ) as api:
         statement = api.session.statement()
         statement.set_sql("PUT '__input_stream__' INTO '/Volumes/main/default/files/file'")
-        with pytest.raises(ValueError):
-            statement.set_volume_options(None, input_bytes=b"\x00\xffdata")
-        statement.set_volume_options([], input_bytes=b"\x00\xffdata")
+        statement.set_volume_input(b"\x00\xffdata")
         executed = statement.execute()
         assert executed.is_volume_operation
         assert api.uploaded == b"\x00\xffdata"
@@ -63,10 +66,11 @@ def test_external_provider_and_volume_upload():
         statement_response=instruction("PUT", "__input_stream__"),
         auth_type="external",
         header_provider=lambda: {"Authorization": "Bearer external"},
+        volume_allowed_paths=[],
     ) as api:
         statement = api.session.statement()
         statement.set_sql("PUT '__input_stream__' INTO '/Volumes/main/default/files/file'")
-        statement.set_volume_options([], input_bytes=b"external-data")
+        statement.set_volume_input(b"external-data")
         assert statement.execute().is_volume_operation
         assert api.uploaded == b"external-data"
         for (method, path), headers in zip(api.requests, api.headers):
@@ -78,10 +82,14 @@ def test_external_provider_and_volume_upload():
 
 def test_local_file_errors_carry_the_os_error_and_path(tmp_path):
     missing = tmp_path / "missing"
-    with sql_api(k.Session, statement_response=instruction("PUT", str(missing))) as api:
+    with sql_api(
+        k.Session,
+        statement_response=instruction("PUT", str(missing)),
+        access_token="test-token",
+        volume_allowed_paths=[tmp_path],
+    ) as api:
         statement = api.session.statement()
         statement.set_sql("PUT 'missing' INTO '/Volumes/main/default/files/file'")
-        statement.set_volume_options([tmp_path])
         with pytest.raises(k.KernelError) as raised:
             statement.execute()
         assert raised.value.error_code == "VOLUME_LOCAL_FILE_ERROR"

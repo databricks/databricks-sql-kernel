@@ -125,6 +125,11 @@ enum AuthSpec {
     },
     /// Host credentials callback, called once per authenticated request.
     External(ExternalAuthCallback),
+    /// Host callback with native token federation enabled.
+    ExternalFederation {
+        callback: ExternalAuthCallback,
+        identity_federation_client_id: Option<String>,
+    },
 }
 
 /// Kernel-owned header list that a [`KernelAuthHeadersCallback`] fills through
@@ -146,14 +151,29 @@ pub struct KernelAuthHeaders {
 pub type KernelAuthHeadersCallback =
     unsafe extern "C" fn(user_data: *mut c_void, headers: *mut KernelAuthHeaders) -> i32;
 
+/// Context-aware callback with the same contract as [`KernelAuthHeadersCallback`].
+/// `call_context` is the calling thread's ID, or zero for calls without an ID
+/// and kernel-owned cleanup. Spawned result work retains the ID active at spawn
+/// and may outlive the call or result stream.
+pub type KernelAuthHeadersContextCallback = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    call_context: u64,
+    headers: *mut KernelAuthHeaders,
+) -> i32;
+
 /// Optional host callback that releases `user_data` once the kernel no longer
 /// needs it: when the session is closed and dropped, when the config is freed
 /// without opening, or when a later `set_auth_*` call replaces it.
 pub type KernelAuthReleaseCallback = unsafe extern "C" fn(user_data: *mut c_void);
 
-/// The callback registered by [`kernel_session_config_set_auth_external`].
+enum ExternalAuthCallbackKind {
+    Legacy(KernelAuthHeadersCallback),
+    Context(KernelAuthHeadersContextCallback),
+}
+
+/// The callback registered by an external authentication setter.
 pub(crate) struct ExternalAuthCallback {
-    callback: KernelAuthHeadersCallback,
+    callback: ExternalAuthCallbackKind,
     release: Option<KernelAuthReleaseCallback>,
     user_data: *mut c_void,
 }
@@ -173,13 +193,20 @@ impl Drop for ExternalAuthCallback {
 }
 
 impl ExternalAuthCallback {
-    fn call(&self) -> Result<Vec<(String, String)>, Error> {
+    fn call(&self, call_context: u64) -> Result<Vec<(String, String)>, Error> {
         let mut out = KernelAuthHeaders {
             headers: Vec::new(),
             error: None,
         };
         // SAFETY: the host's callback contract; `out` outlives the call.
-        let status = unsafe { (self.callback)(self.user_data, &mut out) };
+        let status = unsafe {
+            match self.callback {
+                ExternalAuthCallbackKind::Legacy(callback) => callback(self.user_data, &mut out),
+                ExternalAuthCallbackKind::Context(callback) => {
+                    callback(self.user_data, call_context, &mut out)
+                }
+            }
+        };
         if status != 0 {
             let detail = out
                 .error
@@ -747,8 +774,10 @@ pub unsafe extern "C" fn kernel_session_config_set_auth_azure_sp(
 /// `Accept-Encoding`, `x-databricks-org-id`, `x-databricks-metadata-operation-type`,
 /// `x-databricks-sea-can-run-fully-sync`, and
 /// `x-databricks-require-thrift-native-metadata`) are ignored. The kernel's
-/// token-federation exchange does not run for this mode, and `set_identity_federation_client_id` does not
-/// apply to it. Mutually exclusive with the other `set_auth_*` setters — the
+/// token-federation exchange runs only when explicitly enabled by
+/// [`kernel_session_config_set_auth_external_federation`]; the separate
+/// `set_identity_federation_client_id` does not apply to it. Mutually exclusive
+/// with the other `set_auth_*` setters — the
 /// last one called wins.
 ///
 /// `release`, if non-null, is called exactly once with `user_data` when the
@@ -771,11 +800,70 @@ pub unsafe extern "C" fn kernel_session_config_set_auth_external(
         let callback = callback
             .ok_or_else(|| Error::invalid_argument().message("callback must not be null"))?;
         c.auth = Some(AuthSpec::External(ExternalAuthCallback {
-            callback,
+            callback: ExternalAuthCallbackKind::Legacy(callback),
             release,
             user_data,
         }));
         Ok(())
+    })
+}
+
+/// Register a context-aware host callback, with the same ownership and
+/// behavior as [`kernel_session_config_set_auth_external`].
+///
+/// # Safety
+/// `config` must be a live config handle. `callback` and `release` must be
+/// safe to call from any thread with `user_data` until `release` runs.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_auth_external_with_context(
+    config: *mut KernelSessionConfig,
+    callback: Option<KernelAuthHeadersContextCallback>,
+    release: Option<KernelAuthReleaseCallback>,
+    user_data: *mut c_void,
+) -> KernelStatusCode {
+    set_on_config(config, |c| {
+        let callback = callback
+            .ok_or_else(|| Error::invalid_argument().message("callback must not be null"))?;
+        c.auth = Some(AuthSpec::External(ExternalAuthCallback {
+            callback: ExternalAuthCallbackKind::Context(callback),
+            release,
+            user_data,
+        }));
+        Ok(())
+    })
+}
+
+/// Opt an existing external callback into native token federation. A null or
+/// empty client ID selects account-wide federation.
+///
+/// # Safety
+/// `config` must be live, and `identity_federation_client_id`, if non-null,
+/// must be a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_auth_external_federation(
+    config: *mut KernelSessionConfig,
+    identity_federation_client_id: *const c_char,
+) -> KernelStatusCode {
+    set_on_config(config, |c| {
+        let client_id = optional_str(
+            identity_federation_client_id,
+            "identity_federation_client_id",
+        )?
+        .filter(|s| !s.is_empty());
+        match c.auth.take() {
+            Some(AuthSpec::External(callback))
+            | Some(AuthSpec::ExternalFederation { callback, .. }) => {
+                c.auth = Some(AuthSpec::ExternalFederation {
+                    callback,
+                    identity_federation_client_id: client_id,
+                });
+                Ok(())
+            }
+            other => {
+                c.auth = other;
+                Err(Error::invalid_argument().message("external authentication must be set first"))
+            }
+        }
     })
 }
 
@@ -1935,26 +2023,41 @@ fn auth_spec_to_config(
             azure_workspace_resource_id,
             identity_federation_client_id,
         )?,
-        AuthSpec::External(callback) => {
-            // Dropping the provider drops the last `Arc`, which runs `release`.
-            let callback = std::sync::Arc::new(callback);
-            AuthConfig::External(Box::new(crate::config::HeaderProviderFn(move || {
-                let callback = std::sync::Arc::clone(&callback);
-                // The host call is synchronous: run it on the blocking pool so
-                // a slow callback never holds a runtime worker that other
-                // in-flight requests need.
-                async move {
-                    match tokio::task::spawn_blocking(move || callback.call()).await {
-                        Ok(headers) => headers,
-                        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                        Err(e) => Err(Error::io()
-                            .message(format!("custom credentials callback did not finish: {e}"))),
-                    }
-                }
-            })))
-        }
+        AuthSpec::External(callback) => external_auth_config(callback, None),
+        AuthSpec::ExternalFederation {
+            callback,
+            identity_federation_client_id,
+        } => external_auth_config(callback, Some(identity_federation_client_id)),
     };
     Ok(auth)
+}
+
+fn external_auth_config(
+    callback: ExternalAuthCallback,
+    federation: Option<Option<String>>,
+) -> AuthConfig {
+    // Dropping the provider drops the last Arc, which runs release.
+    let callback = std::sync::Arc::new(callback);
+    let provider =
+        Box::new(crate::config::HeaderProviderFn(move || {
+            let callback = std::sync::Arc::clone(&callback);
+            async move {
+                let call_context = crate::auth::call_context::current_call_context();
+                match tokio::task::spawn_blocking(move || callback.call(call_context)).await {
+                    Ok(headers) => headers,
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Err(e) => Err(Error::io()
+                        .message(format!("custom credentials callback did not finish: {e}"))),
+                }
+            }
+        }));
+    match federation {
+        Some(identity_federation_client_id) => AuthConfig::ExternalFederation {
+            provider,
+            identity_federation_client_id,
+        },
+        None => AuthConfig::External(provider),
+    }
 }
 
 /// Translate the C-side config into a [`Session`], driving the async
@@ -2852,7 +2955,11 @@ mod tests {
             release: Mutex<mpsc::Receiver<()>>,
         }
 
-        unsafe extern "C" fn slow(user_data: *mut c_void, out: *mut KernelAuthHeaders) -> i32 {
+        unsafe extern "C" fn slow(
+            user_data: *mut c_void,
+            _call_context: u64,
+            out: *mut KernelAuthHeaders,
+        ) -> i32 {
             let gate = &*(user_data as *const Gate);
             let _ = gate.entered.lock().unwrap().send(());
             let _ = gate
@@ -2877,7 +2984,7 @@ mod tests {
         });
         let auth = auth_spec_to_config(
             AuthSpec::External(ExternalAuthCallback {
-                callback: slow,
+                callback: ExternalAuthCallbackKind::Context(slow),
                 release: None,
                 user_data: &*gate as *const Gate as *mut c_void,
             }),
