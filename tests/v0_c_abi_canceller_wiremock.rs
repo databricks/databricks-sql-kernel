@@ -104,7 +104,7 @@ fn async_c_abi_submit_poll_and_materialise() {
             )
             .mount(&server)
             .await;
-        // The status poll below observes Succeeded, so the cancel sends nothing.
+        // The status poll observes Succeeded, so the cancel after it sends nothing.
         Mock::given(method("POST"))
             .and(path("/api/2.0/sql/statements/stmt-async/cancel"))
             .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
@@ -138,6 +138,12 @@ fn async_c_abi_submit_poll_and_materialise() {
                 .unwrap(),
             "stmt-async"
         );
+        // Made before the poll, so the cancel below sees what the poll observed.
+        let mut canceller: *mut kernel_executed_async_statement_canceller_t = std::ptr::null_mut();
+        assert_eq!(
+            kernel_executed_async_statement_canceller_new(exec, &mut canceller),
+            KernelStatusCode::Success
+        );
         let mut status = KernelStatementStatusKind::Pending;
         assert_eq!(
             kernel_executed_async_statement_status(exec, &mut status),
@@ -145,11 +151,6 @@ fn async_c_abi_submit_poll_and_materialise() {
         );
         assert_eq!(status, KernelStatementStatusKind::Succeeded);
 
-        let mut canceller: *mut kernel_executed_async_statement_canceller_t = std::ptr::null_mut();
-        assert_eq!(
-            kernel_executed_async_statement_canceller_new(exec, &mut canceller),
-            KernelStatusCode::Success
-        );
         assert_eq!(
             kernel_executed_async_statement_canceller_cancel(canceller),
             KernelStatusCode::Success

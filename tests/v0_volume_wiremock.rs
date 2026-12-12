@@ -443,6 +443,18 @@ async fn cancellers_and_session_close_stop_a_running_transfer() {
             .unwrap();
         assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled, "{case}");
         assert!(!destination.exists(), "{case}");
+        // The server already finished the statement, so an async cancel only
+        // stops the transfer.
+        if matches!(case, "async canceller" | "async handle") {
+            let cancels = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path().ends_with("/cancel"))
+                .count();
+            assert_eq!(cancels, 0, "{case}");
+        }
     }
 }
 
