@@ -1,9 +1,9 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-12 -->
 
 ## Public API and bindings
-- L-0001 (4×, #250 #184 #372): Preserve public Rust compatibility: non-exhaustive structs need external builders, public enums need fallback arms, and breaking 1.x type changes require a major release.
+- L-0001 (5×, #552 #250 #184): Preserve public Rust/C ABI compatibility: non-exhaustive structs need external builders, public enums need fallback arms; removing or changing released 1.x symbols needs a deprecated shim for a release or a major version, not just a Breaking changelog label.
 - L-0002 (2×, #246 #248): At FFI boundaries, define empty versus absent explicitly. Validate coupled config values together before mutating state, and test null/empty inputs.
 - L-0003 (2×, #247 #361): napi Rust identifiers determine published TypeScript names; choose cross-binding spelling before release and sync generated index.d.ts when Rust docs or defaults change.
 - L-0004 (1×, #262): Use napi u32 for JS-number duration/size options, widen inside Rust, and document its range; u64/usize expose BigInt and differ from Python/C.
@@ -12,9 +12,11 @@
 - L-0007 (1×, #298): Use raw parameters to preserve qualified SEA sql_type values that TypedValue cannot express. Reject raw/typed and named/positional mixtures before dispatch.
 - L-0008 (1×, #299 #306): Give inherent and trait methods distinct names when receiver mutability differs; Rust may resolve the &self trait method before an inherent &mut self method.
 - L-0009 (1×, #314): Reusable statement options need explicit clear semantics; statement_conf survives set_sql even though bound parameters reset.
-- L-0010 (1×, #389): Represent unspecified versus explicit opt-out separately, such as Option<bool>, so feature flags cannot silently re-enable an explicit false.
+- L-0010 (2×, #552 #389): Represent unspecified versus explicit opt-out separately (Option<bool>, Option<Vec>). For session defaults with statement overrides, test None inherits, Some(list) replaces, Some([]) empties, and state whether a statement can opt out.
 - L-0011 (1×, #389): Confirm connector-service flag names are provisioned for every kernel driver-family endpoint before relying on them; absent flags otherwise make a precedence tier inert.
 - L-0012 (3×, #380 #432): Derived readers/cancellers and async getters must track owner close, drop and re-submit. Test owner invalidation with the parent session alive; server CLOSED can look like an empty success.
+- L-0162 (1×, #552): When a refactor moves or splits a setting, keep rejecting input combinations that cannot take effect (e.g. upload bytes with no allowed paths); fail at execution instead of silently succeeding.
+- L-0163 (1×, #538): Never change a released C callback typedef in place; add a new typedef and setter and store the callback kind as an enum. Mismatched function-pointer signatures are UB invisible to compiler and linker.
 
 ## Authentication and secrets
 - L-0013 (1×, #241): Hand-write redacted Debug for every type that transitively contains tokens, secrets or JWTs; test that distinctive secret values never appear.
@@ -29,6 +31,8 @@
 - L-0022 (3×, #399 #430): Preserve transient auth failures and retry-exhaustion classification. The decision to retry now, including idempotency, is distinct from the exported error permanence/retryable flag.
 - L-0023 (2×, #376 #423): Propagate shared auth acquisition failures before best-effort calls, and acquire credentials before starting a bounded HTTP-attempt clock.
 - L-0024 (2×, #361 #454): Never echo result contents or credentialed URLs in errors/logs. Strip URL query/userinfo and parser value text; assert distinctive secret substrings are absent from both outputs.
+- L-0166 (1×, #553): Validate fetched credentials (non-empty, header-safe, no CR/LF/NUL) before publishing them to a cache; treat invalid ones as failed fetches so fallback/retry runs instead of a poisoned entry.
+- L-0167 (1×, #553): Bound every map keyed by caller-supplied credentials with eviction, and remove single-flight entries when the last participant drops (RAII, incl. cancel/panic), so rotating credentials cannot grow memory.
 
 ## HTTP and protocol
 - L-0025 (1×, #436): CloudFetch opt-out sets can_cloud_download=false at session creation, deduplicating caller casing variants; execution still uses INLINE_OR_EXTERNAL_LINKS. Test unsupported-server failures instead of restoring old disposition-only behavior.
@@ -72,6 +76,8 @@
 - L-0061 (1×, #466): Coalesce requests without holding locks across network calls: key attempts, share same-key errors/results, recheck after different-key waits, and detach work from individual waiter cancellation.
 - L-0062 (1×, #431): A non-consuming peek buffers errors as well as data for the next read. Test one-shot-error-then-EOF; optional enrichment must not silently turn server success into execution failure.
 - L-0063 (1×, #451): Cached terminal ExecuteResponse payloads must be complete and take-once. Clear on error, close, Drop, owner release, timeout and fresh status polls; document how terminal observations retain inline results.
+- L-0164 (1×, #538): tokio task_locals do not cross tokio::spawn, Handle::spawn or spawn_blocking. Capture and re-scope call context/auth/tracing IDs at every spawn site, including nested ones, via one helper.
+- L-0165 (1×, #553): Before a sync bridge blocks on a stored tokio Handle, reject both captured and ambient current-thread runtimes; Handle::block_on from another thread cannot drive their IO/timer drivers and can hang.
 
 ## Arrow results and metadata
 - L-0064 (2×, #301 #373): Empty catalog/pattern semantics vary by metadata operation; test short-circuit ordering and avoid turning an empty request into catalog=None (all catalogs). GetFunctions accepts meaningful empty catalogs.
