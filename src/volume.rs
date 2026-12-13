@@ -839,7 +839,7 @@ fn allowed_path(requested: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
         Err(Error::invalid_argument()
             .with_error_code("VOLUME_PATH_NOT_ALLOWED")
             .message(format!(
-                "Local file path is outside the configured allowed roots: {name}"
+                "Local file path is outside the staging allowed local paths: {name}"
             )))
     }
 }
@@ -1411,6 +1411,10 @@ mod tests {
         assert!(not_allowed(outside.join("file"), &roots));
         assert!(not_allowed(root.join("../outside/file"), &roots));
         assert!(not_allowed(root.join("file"), &[]));
+        let message = allowed_path(&outside.join("file"), &roots)
+            .unwrap_err()
+            .message;
+        assert!(message.contains("staging allowed local paths"), "{message}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
