@@ -43,6 +43,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
   removed, and a `REMOVE` of a missing object always succeeds.
 - **Breaking (C ABI):** `kernel_statement_set_volume_allowed_paths` replaces
   `kernel_statement_set_volume_options` and takes no `REMOVE` flag.
+- A Volume local path outside the allowed directories now reports "outside the
+  staging allowed local paths", naming the setting as the drivers do, instead of
+  "outside the configured allowed roots".
 
 ### Updated
 
