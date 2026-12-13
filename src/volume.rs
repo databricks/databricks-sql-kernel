@@ -18,7 +18,7 @@
 //! storage URL, request headers and, for PUT and GET, a local path. This
 //! module makes the storage request that row describes.
 
-use crate::client::http::{DatabricksHttpClient, HttpClientConfig};
+use crate::client::http::{xml_value, DatabricksHttpClient, HttpClientConfig};
 use crate::client::retry::{calculate_backoff, RequestType, RetryConfig, RetryStrategy};
 use crate::kernel_error::{Error, LocalFileError, Result};
 use arrow_array::cast::AsArray;
@@ -817,12 +817,6 @@ fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result
     {
         std::os::windows::fs::FileExt::seek_read(file, buf, offset)
     }
-}
-
-fn xml_value<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
-    let (_, rest) = body.split_once(&format!("<{tag}>"))?;
-    let (value, _) = rest.split_once(&format!("</{tag}>"))?;
-    (!value.contains(['<', '>'])).then_some(value)
 }
 
 fn allowed_path(requested: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
