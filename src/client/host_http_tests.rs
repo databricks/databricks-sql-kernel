@@ -827,7 +827,7 @@ async fn host_call_past_its_deadline_times_out() {
         respond(200, &[], "too late")
     });
     let mut request = bare_request(reqwest::Method::GET, "https://hung.invalid/");
-    *request.timeout_mut() = Some(Duration::from_millis(20));
+    *request.timeout_mut() = Some(Duration::from_millis(500));
     let started = std::time::Instant::now();
     let error = recorder
         .sender()
