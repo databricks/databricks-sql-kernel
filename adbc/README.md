@@ -36,7 +36,7 @@ use adbc_core::{Database as _, Driver as _};
 use databricks_adbc::Driver;
 
 let mut driver = Driver;
-let database = driver.new_database_with_opts([
+let mut database = driver.new_database_with_opts([
     (
         OptionDatabase::Uri,
         OptionValue::String("https://example.cloud.databricks.com".into()),
@@ -79,28 +79,80 @@ implemented.
 
 ## Transactions
 
-Transaction control is disabled by default for compatibility. Set the database
-option `adbc.databricks.ignore_transactions` to the string `"false"` before
-opening a connection to enable it. Native connections start with autocommit on
-under either policy. With the default policy, disabling autocommit returns
-`NotImplemented`. Under either policy, native `commit()` and `rollback()` return
-`InvalidState` while autocommit is on. With the default policy, the DBAPI wrapper
-warns and stays in autocommit when its default connect requests autocommit off.
-With the opt-in, that request succeeds and the wrapper starts in manual mode.
-
-After opting in, set `OptionConnection::AutoCommit` to `"false"` and use the
-connection's `commit()` and `rollback()` methods. Commit and rollback require
-autocommit off and leave it off. Repeating the current autocommit setting is a
-no-op. Enabling autocommit with pending work returns the server error without
-committing; commit or roll back first. Failed mode changes preserve the previous
-autocommit value. Dropping the connection closes its server session, rolling
-back pending work.
+A multi-statement transaction lets several statements on the same connection
+commit or roll back together. With autocommit on, each statement commits
+separately. Turn autocommit off to group statements, then call `commit()` to
+keep their changes or `rollback()` to discard them.
 
 Multi-statement transactions require a Databricks SQL warehouse configured to
 support them and catalog-managed tables. Server restrictions and transaction
-errors still apply. The ADBC isolation-level option is unsupported. Mixing SQL
-transaction statements with the connection transaction API has undefined
-behavior under ADBC; use one approach consistently.
+errors still apply.
+
+Two settings control transaction use:
+
+| Setting | Default | To use transactions |
+| --- | --- | --- |
+| Database option `adbc.databricks.ignore_transactions` | `"true"` | Set to `"false"` before opening a connection to allow turning autocommit off. |
+| Connection option `OptionConnection::AutoCommit` | `"true"` | Set to `"false"` to enter manual transaction mode. |
+
+The database option preserves existing applications' autocommit behavior.
+Setting `ignore_transactions` to `"false"` allows manual transactions, but
+new connections still start with autocommit on. Set `AutoCommit` to
+`"false"` on each connection that should group statements.
+
+Continue from the database setup above. This example assumes an existing,
+catalog-managed `accounts(account_id, balance)` table in the connection's
+current catalog and schema, with rows for account IDs `1` and `2`:
+
+```rust,no_run
+use adbc_core::options::OptionConnection;
+use adbc_core::{Connection as _, Optionable as _, Statement as _};
+
+database.set_option(
+    OptionDatabase::Other("adbc.databricks.ignore_transactions".into()),
+    OptionValue::String("false".into()),
+)?;
+let mut connection = database.new_connection()?;
+connection.set_option(
+    OptionConnection::AutoCommit,
+    OptionValue::String("false".into()),
+)?;
+
+let result = (|| -> adbc_core::error::Result<()> {
+    let mut statement = connection.new_statement()?;
+    statement.set_sql_query("UPDATE accounts SET balance = balance - 100 WHERE account_id = 1")?;
+    statement.execute_update()?;
+    statement.set_sql_query("UPDATE accounts SET balance = balance + 100 WHERE account_id = 2")?;
+    statement.execute_update()?;
+    connection.commit()
+})();
+
+if let Err(error) = result {
+    connection.rollback()?;
+    return Err(error.into());
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Commit and rollback leave manual mode active, so later statements on this
+connection need another commit or rollback. Finish pending work before setting
+autocommit back to `"true"`: Databricks SQL rejects that change while work is
+pending, without committing it. If a mode change fails, the connection reports
+its previous autocommit setting. Repeating the current setting is a no-op.
+Dropping the connection closes its server session and rolls back pending work.
+
+If `ignore_transactions` stays `"true"`, setting `AutoCommit` to `"false"`
+returns `NotImplemented`. The connection's `commit()` and `rollback()`
+return `InvalidState` whenever autocommit is on.
+
+The Python ADBC DBAPI wrapper turns autocommit off when it connects, unless
+you pass `autocommit=True`. With `ignore_transactions="true"`, it warns
+and stays in autocommit. With `"false"`, it starts in manual mode, so call
+`commit()` to keep changes. Closing with uncommitted changes discards them.
+
+The ADBC isolation-level option is unsupported. Mixing SQL transaction
+statements with the connection transaction API has undefined behavior under
+ADBC; use one approach consistently.
 
 ## Volume file operations
 
