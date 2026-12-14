@@ -37,8 +37,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - **Breaking (C ABI):** `kernel_statement_set_volume_allowed_paths` replaces
   `kernel_statement_set_volume_options` and takes no `REMOVE` flag.
 - A server `Retry-After` is now honored past `HttpConfig::retry_max_wait`, up to
-  `overall_timeout`, and an HTTP 501 on a SQL API request is no longer retried. `RetryConfig` and
-  `HttpClientConfig` have new public fields; code that builds them with struct literals must set them.
+  `overall_timeout`, and an HTTP 501 on a SQL API request is no longer retried. `RetryConfig`,
+  `RetryConfigOverrides` and `HttpClientConfig` have new public fields; code that builds them with struct
+  literals must set them.
 
 ### Updated
 
