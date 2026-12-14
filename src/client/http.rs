@@ -2240,10 +2240,17 @@ lGrv15pBcePj
             .to_pem("ENCRYPTED PRIVATE KEY", pkcs8::LineEnding::LF)
             .unwrap();
 
-        for key_pem in [
-            cert_pem.clone(),
-            Vec::new(),
-            encrypted_key_pem.as_bytes().to_vec(),
+        let missing_key =
+            "no unencrypted private key found in TlsConfig.client_key_pem (expected PKCS#8, PKCS#1, or SEC1 PEM)";
+        let encrypted_key_without_password =
+            "the mTLS client private key is encrypted; set the client key password";
+        for (key_pem, expected_message) in [
+            (cert_pem.clone(), missing_key),
+            (Vec::new(), missing_key),
+            (
+                encrypted_key_pem.as_bytes().to_vec(),
+                encrypted_key_without_password,
+            ),
         ] {
             let config = HttpClientConfig {
                 tls: TlsConfig {
@@ -2256,11 +2263,8 @@ lGrv15pBcePj
             let err = DatabricksHttpClient::new(config, default_retry_configs()).unwrap_err();
             assert_eq!(err.code, crate::kernel_error::ErrorCode::InvalidArgument);
             assert!(
-                err.message.contains(
-                    "no unencrypted private key found in TlsConfig.client_key_pem \
-                     (expected PKCS#8, PKCS#1, or SEC1 PEM)"
-                ),
-                "unexpected missing-key diagnostic: {err}"
+                err.message.contains(expected_message),
+                "unexpected diagnostic: {err}"
             );
         }
     }
