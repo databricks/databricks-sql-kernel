@@ -553,8 +553,11 @@ pub(crate) fn retry_wait_within_budget(
         return wait;
     };
     let remaining = config.overall_timeout.saturating_sub(elapsed);
-    if server_wait.max(config.min_wait) <= remaining {
-        wait.min(remaining)
+    let server_wait = server_wait.max(config.min_wait);
+    if server_wait <= remaining && wait > remaining {
+        // Preserve the server's Retry-After but drop jitter that would consume
+        // the rest of the budget and cause a new attempt at its deadline.
+        server_wait
     } else {
         wait
     }
@@ -1255,12 +1258,12 @@ mod tests {
         };
         let elapsed = Duration::from_millis(500);
         let remaining = config.overall_timeout - elapsed;
-        // 29 s fits the 29.5 s left: the wait is at least the server's and
-        // within the budget on every draw, so the caller retries.
+        // 29 s fits the 29.5 s left, but its jitter does not. Drop that jitter
+        // and leave the remaining 500 ms available for the next attempt.
         for _ in 0..50 {
             let wait = retry_wait_within_budget(&config, 1, Some("29"), elapsed);
-            assert!(wait >= Duration::from_secs(29), "{wait:?}");
-            assert!(wait <= remaining, "{wait:?}");
+            assert_eq!(wait, Duration::from_secs(29), "{wait:?}");
+            assert!(wait < remaining, "{wait:?}");
         }
         // A wait that does not fit is still over the budget and is refused.
         let wait = retry_wait_within_budget(&config, 1, Some("30"), elapsed);
