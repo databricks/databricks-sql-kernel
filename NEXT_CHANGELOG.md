@@ -39,6 +39,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Fixed
 
+- CloudFetch download errors keep only the HTTP status and the cloud storage
+  error's `Code` and `Message`, and drop the rest of the storage response,
+  which can repeat request signing details. Other HTTP error responses without
+  a recognized error message are cut to 1 KiB.
+
 
 ---
 *Note: When making changes, please add your change under the appropriate

@@ -44,12 +44,18 @@ use tokio::time::sleep;
 /// `{"error": {...}}` wrapper. Mirrors the statement-level path
 /// (`sea.rs terminal_outcome`) so transport-level failures surface the
 /// structured `error_code` / `sql_state` instead of only the raw body
-/// stuffed into the message. Falls back to `context` (the raw body) as
-/// the message when the body isn't a recognised envelope.
+/// stuffed into the message. When the body has no envelope message or
+/// `error_code`, the message carries the [`fallback_message`] summary of
+/// the body for `request_type` instead.
 ///
 /// `context` is a caller-supplied prefix (e.g. "HTTP 400" / retry-timeout
 /// detail) folded into the message so existing diagnostics are preserved.
-fn http_error(status: u16, body: &str, context: impl std::fmt::Display) -> Error {
+fn http_error(
+    status: u16,
+    body: &str,
+    request_type: RequestType,
+    context: impl std::fmt::Display,
+) -> Error {
     #[derive(serde::Deserialize)]
     struct ErrorWrapper {
         error: ServiceError,
@@ -77,13 +83,13 @@ fn http_error(status: u16, body: &str, context: impl std::fmt::Display) -> Error
             // Prefer the server's structured message. If it's absent but
             // an error_code is present, synthesize a readable message
             // rather than folding the raw JSON body in. Only fall back to
-            // the raw body when neither is available.
+            // the body summary when neither is available.
             let msg = match (svc.message.as_deref(), error_code) {
-                (Some(m), _) => m.to_string(),
-                (None, Some(ec)) => format!("server returned error_code {ec}"),
-                (None, None) => body.to_string(),
+                (Some(m), _) => format!("{context}: {m}"),
+                (None, Some(ec)) => format!("{context}: server returned error_code {ec}"),
+                (None, None) => fallback_message(context, body, request_type),
             };
-            err = err.message(format!("{context}: {msg}"));
+            err = err.message(&msg);
             if let Some(ec) = error_code {
                 err = err.with_error_code(ec);
             }
@@ -99,13 +105,68 @@ fn http_error(status: u16, body: &str, context: impl std::fmt::Display) -> Error
                 err = err.with_sql_state(s);
             }
         }
-        None => {
-            // Not a recognised envelope — preserve today's behavior
-            // (raw body folded into the message).
-            err = err.message(format!("{context}: {body}"));
-        }
+        None => err = err.message(fallback_message(context, body, request_type)),
     }
     err
+}
+
+/// Most bytes of an error body an error message keeps.
+const ERROR_MESSAGE_BODY_LIMIT: usize = 1024;
+/// Most bytes of a cloud storage error's `Code` or `Message` an error
+/// message keeps.
+const STORAGE_ERROR_VALUE_LIMIT: usize = 200;
+
+/// `context`, followed by the part of an error `body` the message keeps.
+///
+/// A cloud storage error body can echo the request's signing details, such
+/// as S3's `StringToSign` and `CanonicalRequest`, so a CloudFetch download
+/// keeps only the storage error's `Code` and `Message`. Other bodies are cut
+/// to [`ERROR_MESSAGE_BODY_LIMIT`] bytes.
+fn fallback_message(
+    context: impl std::fmt::Display,
+    body: &str,
+    request_type: RequestType,
+) -> String {
+    let detail = if request_type == RequestType::CloudFetchDownload {
+        ["Code", "Message"]
+            .into_iter()
+            .filter_map(|tag| {
+                let value = xml_value(body, tag)?;
+                Some(format!(
+                    "{tag}: {}",
+                    capped(value, STORAGE_ERROR_VALUE_LIMIT)
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    } else {
+        capped(body, ERROR_MESSAGE_BODY_LIMIT)
+    };
+    if detail.is_empty() {
+        context.to_string()
+    } else {
+        format!("{context}: {detail}")
+    }
+}
+
+/// `text` cut to at most `limit` bytes on a char boundary, marked when cut.
+fn capped(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} (truncated)", &text[..end])
+}
+
+/// The text of the first `<tag>` element in an XML `body`, unless it
+/// contains markup.
+pub(crate) fn xml_value<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
+    let (_, rest) = body.split_once(&format!("<{tag}>"))?;
+    let (value, _) = rest.split_once(&format!("</{tag}>"))?;
+    (!value.contains(['<', '>'])).then_some(value)
 }
 
 /// Proxy URL schemes accepted in [`ProxyConfig::url`]. `socks4` and `socks5`
@@ -1175,6 +1236,7 @@ impl DatabricksHttpClient {
                             return Err(http_error(
                                 status.as_u16(),
                                 &error_body,
+                                request_type,
                                 format_args!(
                                     "HTTP {} — retry timeout exceeded after {} attempts ({:.1}s)",
                                     status.as_u16(),
@@ -1208,6 +1270,7 @@ impl DatabricksHttpClient {
                     return Err(http_error(
                         status.as_u16(),
                         &error_body,
+                        request_type,
                         format_args!("HTTP {}", status.as_u16()),
                     ));
                 }
@@ -2769,6 +2832,45 @@ lGrv15pBcePj
             assert!(err.message.contains("plain text error"));
         }
 
+        #[test]
+        fn test_http_error_bounds_bodies_without_envelope_message() {
+            let value = format!("{}é", "a".repeat(199));
+            let storage_body =
+                format!("<Error><Code>AccessDenied</Code><Message>{value}</Message></Error>");
+            let long_body = "x".repeat(2048);
+            let cases = [
+                (
+                    RequestType::CloudFetchDownload,
+                    "<html><body>403 Forbidden</body></html>",
+                    "HTTP 403".to_string(),
+                ),
+                (
+                    RequestType::CloudFetchDownload,
+                    storage_body.as_str(),
+                    format!(
+                        "HTTP 403: Code: AccessDenied; Message: {} (truncated)",
+                        &value[..199]
+                    ),
+                ),
+                (
+                    RequestType::GetStatementStatus,
+                    long_body.as_str(),
+                    format!("HTTP 403: {} (truncated)", &long_body[..1024]),
+                ),
+                (
+                    RequestType::CloudFetchDownload,
+                    r#"{"error":{"code":"AuthenticationFailed","message":"Server failed to authenticate the request."}}"#,
+                    "HTTP 403: Server failed to authenticate the request.".to_string(),
+                ),
+            ];
+            for (request_type, body, expected) in cases {
+                assert_eq!(
+                    http_error(403, body, request_type, "HTTP 403").message,
+                    expected
+                );
+            }
+        }
+
         #[tokio::test]
         async fn test_idempotent_no_retry_on_401() {
             let mock_server = MockServer::start().await;
@@ -3084,6 +3186,41 @@ lGrv15pBcePj
             assert!(result.is_err());
             // 403 is non-retryable for idempotent requests — only 1 attempt
             assert_eq!(attempt_count.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn test_cloudfetch_error_keeps_only_storage_code_and_message() {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/presigned"))
+                .respond_with(ResponseTemplate::new(403).set_body_string(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>\
+                     <Code>SignatureDoesNotMatch</Code>\
+                     <Message>The request signature we calculated does not match.</Message>\
+                     <StringToSign>AWS4-HMAC-SHA256 SECRET</StringToSign>\
+                     <CanonicalRequest>GET /presigned X-Amz-Security-Token=SECRET</CanonicalRequest>\
+                     <RequestId>request-1</RequestId></Error>",
+                ))
+                .mount(&mock_server)
+                .await;
+
+            let client = test_client(&mock_server, fast_retry_config(3));
+            let request = client
+                .inner()
+                .get(format!("{}/presigned", mock_server.uri()))
+                .build()
+                .unwrap();
+            let err = client
+                .execute_without_auth(request, RequestType::CloudFetchDownload)
+                .await
+                .expect_err("403 must error");
+
+            assert_eq!(
+                err.message,
+                "HTTP 403: Code: SignatureDoesNotMatch; \
+                 Message: The request signature we calculated does not match."
+            );
+            assert!(!err.to_string().contains("SECRET"), "{err}");
         }
 
         #[tokio::test]
