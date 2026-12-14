@@ -382,6 +382,13 @@ pub struct DefaultOpts {
     /// multi-statement transactions (a Private Preview feature; requires
     /// catalog-managed tables server-side).
     pub ignore_transactions: bool,
+
+    /// Local directories Volume transfers may use, for statements that set no
+    /// [`StatementSpec::volume_allowed_paths`](crate::StatementSpec::volume_allowed_paths)
+    /// and for statements read through
+    /// [`Session::attach_async_statement`](crate::Session::attach_async_statement).
+    /// `None` (the default) runs no transfer.
+    pub volume_allowed_paths: Option<Vec<PathBuf>>,
 }
 
 impl Default for DefaultOpts {
@@ -392,6 +399,7 @@ impl Default for DefaultOpts {
             // Match the reference/JDBC default of IgnoreTransactions=1:
             // transaction control is no-oped unless a caller opts in.
             ignore_transactions: true,
+            volume_allowed_paths: None,
         }
     }
 }
@@ -636,6 +644,15 @@ pub enum AuthConfig {
     /// the result. The kernel's token-federation exchange does not wrap this
     /// variant: a host that federates does so inside its own provider.
     External(Box<dyn TokenProvider>),
+
+    /// Caller-supplied headers with native federation of foreign bearer JWTs.
+    ExternalFederation {
+        /// The source of the per-request headers.
+        provider: Box<dyn TokenProvider>,
+        /// Optional SP-wide identity-federation client ID; `None` or an empty
+        /// string selects account-wide federation.
+        identity_federation_client_id: Option<String>,
+    },
 }
 
 impl AuthConfig {
@@ -769,6 +786,10 @@ impl AuthConfig {
                 ..
             }
             | Self::AzureServicePrincipal {
+                identity_federation_client_id,
+                ..
+            }
+            | Self::ExternalFederation {
                 identity_federation_client_id,
                 ..
             } => identity_federation_client_id.as_deref(),
@@ -975,6 +996,17 @@ impl std::fmt::Debug for AuthConfig {
                 .field("audience", audience)
                 .finish(),
             Self::External(_) => f.write_str("External(<token provider>)"),
+            Self::ExternalFederation {
+                identity_federation_client_id,
+                ..
+            } => f
+                .debug_struct("ExternalFederation")
+                .field("provider", &"<token provider>")
+                .field(
+                    "identity_federation_client_id",
+                    identity_federation_client_id,
+                )
+                .finish(),
         }
     }
 }

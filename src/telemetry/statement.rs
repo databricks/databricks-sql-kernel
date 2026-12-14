@@ -397,13 +397,14 @@ mod tests {
             }))
             .unwrap();
         let storage = Arc::new(crate::volume::Storage::new(
+            None,
             Default::default(),
             None,
             Default::default(),
             None,
             tokio::runtime::Handle::current(),
         ));
-        let volume = storage.transfer_state(Some(Default::default()));
+        let volume = storage.transfer_state(Some(Vec::new()), None);
         let error = stream
             .complete_volume(Some(&manifest), Some(&volume), true)
             .await
