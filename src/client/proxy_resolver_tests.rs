@@ -988,6 +988,24 @@ fn decision_debug_hides_user_info_with_delimiters() {
     }
 }
 
+/// Every documented proxy scheme is accepted for http and https destinations
+/// and routes to the proxy the host named.
+#[test]
+fn every_documented_proxy_scheme_is_accepted() {
+    for scheme in crate::client::http::PROXY_URL_SCHEMES {
+        let answer = format!("{scheme}://user:fake-secret@proxy.test:3128");
+        let expected = Url::parse(&answer).unwrap();
+        for destination in ["http://dest.test:80/", "https://dest.test:443/"] {
+            let destination = Url::parse(destination).unwrap();
+            assert_eq!(
+                usable_proxy(&answer, &destination),
+                Some(expected.clone()),
+                "{scheme} answer for {destination}"
+            );
+        }
+    }
+}
+
 /// A socks5h answer sends the host name to the proxy, which resolves it.
 #[tokio::test]
 async fn socks5h_answer_resolves_at_proxy() {
