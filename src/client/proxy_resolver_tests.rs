@@ -976,6 +976,18 @@ fn decision_debug_hides_proxy_credentials() {
     );
 }
 
+/// User info that holds `/`, `?`, `#` or `@` is still never printed.
+#[test]
+fn decision_debug_hides_user_info_with_delimiters() {
+    for password in ["pa/ss", "pa?ss", "pa#ss", "pa@ss", "p/a@s/s"] {
+        let text = format!(
+            "{:?}",
+            ProxyDecision::Proxy(format!("http://user:{password}@proxy.test:3128"))
+        );
+        assert_eq!(text, r#"Proxy("http://proxy.test:3128")"#);
+    }
+}
+
 /// A socks5h answer sends the host name to the proxy, which resolves it.
 #[tokio::test]
 async fn socks5h_answer_resolves_at_proxy() {

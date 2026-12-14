@@ -105,10 +105,11 @@ impl std::fmt::Debug for ProxyDecision {
             Self::Refuse(reason) => f.debug_tuple("Refuse").field(reason).finish(),
             Self::Proxy(url) => {
                 let shown = match url.split_once("://") {
+                    // User info may hold `/`, `?` or `#` in a malformed
+                    // answer, so everything up to the last `@` is dropped.
                     Some((scheme, rest)) => {
-                        let (authority, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-                        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-                        format!("{scheme}://{host}{tail}")
+                        let rest = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
+                        format!("{scheme}://{rest}")
                     }
                     None => "<not a URL>".to_string(),
                 };
@@ -181,7 +182,10 @@ pub(crate) struct ProxyResolver {
 
 struct Inner {
     host: Box<dyn ResolveProxy>,
-    /// The route of each destination, decided once (see the module docs).
+    /// The route of each destination, decided once (see the module docs). It
+    /// holds one small entry per distinct origin for the session's lifetime and
+    /// is never evicted (in practice the workspace host plus the few storage
+    /// hosts CloudFetch uses).
     routes: Mutex<HashMap<String, Arc<OnceLock<Option<Url>>>>>,
     /// Random label in every sentinel name this resolver produces. A name
     /// under [`SENTINEL_DOMAIN`] without it (for example a redirect target a
