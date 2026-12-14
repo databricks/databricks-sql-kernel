@@ -39,6 +39,12 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Fixed
 
+- Once an `ExecutedAsyncStatement` has seen its statement fail, as its initial
+  status or from a `status()`, `await_result()` or `fetch_result()` poll, later
+  `await_result()` and `fetch_result()` calls on it return the same error
+  without polling again. A reader from `reader()` starts with that failure.
+  These calls used to poll, and when the server then reported the statement
+  `CLOSED`, return an empty result.
 
 ---
 *Note: When making changes, please add your change under the appropriate

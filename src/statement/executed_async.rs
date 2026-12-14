@@ -127,14 +127,19 @@ impl StatementStatus {
     /// callers get identical `sql_state` / `error_code` /
     /// `query_id` regardless of which path surfaced the failure.
     pub(crate) fn from_sea_response(response: &ExecuteResponse) -> Self {
-        match response.status.state {
+        Self::from_sea_status(&response.statement_id, &response.status)
+    }
+
+    /// [`Self::from_sea_response`] for a status held without its response.
+    fn from_sea_status(statement_id: &str, status: &crate::types::sea::StatementStatus) -> Self {
+        match status.state {
             StatementState::Pending => StatementStatus::Pending,
             StatementState::Running => StatementStatus::Running,
             StatementState::Succeeded => StatementStatus::Succeeded,
             StatementState::Canceled => StatementStatus::Cancelled,
             StatementState::Closed => StatementStatus::Closed,
             StatementState::Failed => {
-                let service_error = response.status.error.as_ref();
+                let service_error = status.error.as_ref();
                 let error_msg = service_error
                     .and_then(|e| e.message.clone())
                     .unwrap_or_else(|| "Unknown error".to_string());
@@ -144,9 +149,8 @@ impl StatementStatus {
                 // `BAD_REQUEST` is overloaded across genuine SQL errors.
                 let mut error = Error::sql_error()
                     .message(&error_msg)
-                    .with_query_id(&response.statement_id);
-                if let Some(s) = crate::kernel_error::extract_sqlstate_from_status(&response.status)
-                {
+                    .with_query_id(statement_id);
+                if let Some(s) = crate::kernel_error::extract_sqlstate_from_status(status) {
                     error = error.with_sql_state(s);
                 }
                 if let Some(err) = service_error {
@@ -161,10 +165,7 @@ impl StatementStatus {
                 // set Thrift's `TGetOperationStatusResp` exposed on
                 // failed operations, regardless of which kernel handle
                 // surfaced the failure.
-                StatementStatus::Failed(crate::kernel_error::carry_extended_status(
-                    error,
-                    &response.status,
-                ))
+                StatementStatus::Failed(crate::kernel_error::carry_extended_status(error, status))
             }
         }
     }
@@ -248,6 +249,12 @@ pub struct ExecutedAsyncStatement {
     /// firing a wasted cancel+close against an already-finished
     /// statement.
     terminal_observed: AtomicBool,
+    /// First `Failed` status this handle observed: its initial status, its
+    /// owner's failure for a reader, or a `status()`, `await_result()` or
+    /// `fetch_result()` poll. Later result reads return it without polling,
+    /// because the server can report a failed statement as `CLOSED` on a later
+    /// poll, which would otherwise read as an empty successful result.
+    observed_failure: std::sync::OnceLock<Error>,
     volume: Option<Arc<crate::volume::VolumeState>>,
 }
 
@@ -274,6 +281,17 @@ fn deadline_policy(timeout: ExecutionTimeout) -> (Option<std::time::Instant>, bo
         ExecutionTimeout::Deadline(deadline) => (Some(deadline), true),
         ExecutionTimeout::Unlimited => (None, true),
         ExecutionTimeout::Default => (None, false),
+    }
+}
+
+/// The failure a handle starts with when its initial status is `FAILED`.
+fn initial_failure(
+    statement_id: &str,
+    status: &crate::types::sea::StatementStatus,
+) -> std::sync::OnceLock<Error> {
+    match StatementStatus::from_sea_status(statement_id, status) {
+        StatementStatus::Failed(error) => std::sync::OnceLock::from(error),
+        _ => std::sync::OnceLock::new(),
     }
 }
 
@@ -326,6 +344,7 @@ impl ExecutedAsyncStatement {
     ) -> Self {
         let (client_deadline, poll_timeout_disabled) = deadline_policy(timeout);
         let initial_terminal = initial_status.state.is_terminal();
+        let observed_failure = initial_failure(&statement_id, &initial_status);
         Self {
             session,
             statement_id,
@@ -344,6 +363,7 @@ impl ExecutedAsyncStatement {
             poll_timeout_disabled,
             client_timeout_expired: AtomicBool::new(false),
             terminal_observed: AtomicBool::new(initial_terminal),
+            observed_failure,
             volume: None,
         }
     }
@@ -405,6 +425,7 @@ impl ExecutedAsyncStatement {
         initial_status: crate::types::sea::StatementStatus,
     ) -> Self {
         let initial_terminal = initial_status.state.is_terminal();
+        let observed_failure = initial_failure(&statement_id, &initial_status);
         Self {
             session,
             statement_id,
@@ -422,11 +443,14 @@ impl ExecutedAsyncStatement {
             poll_timeout_disabled: false,
             client_timeout_expired: AtomicBool::new(false),
             terminal_observed: AtomicBool::new(initial_terminal),
+            observed_failure,
             volume: None,
         }
     }
 
     /// Create an independent [`AsyncStatementReader`] without a server request.
+    /// The reader starts with this handle's latest status and the first failure
+    /// this handle observed, if any.
     pub fn reader(&self) -> Result<AsyncStatementReader> {
         self.valid.check()?;
         self.check_owner_available()?;
@@ -435,18 +459,21 @@ impl ExecutedAsyncStatement {
             .lock()
             .map_err(|error| Error::internal().message(format!("Statement status lock: {error}")))?
             .clone();
-        Ok(AsyncStatementReader {
-            inner: Self::new_read_only(
-                Arc::clone(&self.session),
-                self.statement_id.clone(),
-                self.valid.clone(),
-                Arc::clone(&self.owner_released),
-                self.session_attribution,
-                status,
-            )
-            .with_parameter_set_count(self.parameter_set_count)
-            .with_volume(self.volume.clone()),
-        })
+        let mut inner = Self::new_read_only(
+            Arc::clone(&self.session),
+            self.statement_id.clone(),
+            self.valid.clone(),
+            Arc::clone(&self.owner_released),
+            self.session_attribution,
+            status,
+        )
+        .with_parameter_set_count(self.parameter_set_count)
+        .with_volume(self.volume.clone());
+        // The owner's latest status may be a later poll than its first failure.
+        if let Some(error) = self.observed_failure.get() {
+            inner.observed_failure = std::sync::OnceLock::from(error.clone());
+        }
+        Ok(AsyncStatementReader { inner })
     }
 
     fn check_owner_available(&self) -> Result<()> {
@@ -643,6 +670,10 @@ impl ExecutedAsyncStatement {
     /// inline rows, on this handle for its next result read. Status-only callers
     /// should close or drop owning handles when finished, and drop independent
     /// readers or attached handles to release their saved payload.
+    ///
+    /// Each call polls and reports the server's current state, even after this
+    /// handle has observed `Failed`; result reads still return that failure
+    /// (see [`await_result`](Self::await_result)).
     pub async fn status(&self) -> Result<StatementStatus> {
         let span = self.session.log_span().clone();
         let result = async {
@@ -707,6 +738,7 @@ impl ExecutedAsyncStatement {
             }
             match &status {
                 StatementStatus::Failed(error) => {
+                    let _ = self.observed_failure.set(error.clone());
                     self.statement_telemetry.finalize(Some(error));
                 }
                 StatementStatus::Cancelled => {
@@ -759,10 +791,18 @@ impl ExecutedAsyncStatement {
     /// terminal state, returns `Error::timeout()`. For owning handles this also
     /// drops the armed cancel guard, which sends a best-effort
     /// server-side cancel; attached read-only handles do not cancel.
+    ///
+    /// **Failed statements.** Once this handle has observed `Failed`, as its
+    /// initial status or from any [`status`](Self::status), `await_result()` or
+    /// [`fetch_result`](Self::fetch_result) poll, this returns that same error
+    /// without polling or arming the cancel guard.
     pub async fn await_result(&self) -> Result<ResultStream> {
         let span = self.session.log_span().clone();
         let result = async {
             self.check_read_validity()?;
+            if let Some(error) = self.observed_failure.get() {
+                return Err(error.clone());
+            }
             if let Some(response) = self.take_pending_result() {
                 return self.materialise_result(response).await;
             }
@@ -868,6 +908,7 @@ impl ExecutedAsyncStatement {
                         if let Some(g) = cancel_guard.take() {
                             g.defuse();
                         }
+                        let _ = self.observed_failure.set(e.clone());
                         return Err(e);
                     }
                     StatementStatus::Cancelled => {
@@ -929,10 +970,17 @@ impl ExecutedAsyncStatement {
     /// Until then, returns `ErrorCode::InvalidState` with a clear
     /// message pointing callers at [`status`](Self::status). Useful
     /// when the caller has already confirmed completion themselves.
+    ///
+    /// Once this handle has observed `Failed` (see
+    /// [`await_result`](Self::await_result)), returns that same error without
+    /// contacting the server.
     pub async fn fetch_result(&self) -> Result<ResultStream> {
         let span = self.session.log_span().clone();
         let result = async {
             self.check_read_validity()?;
+            if let Some(error) = self.observed_failure.get() {
+                return Err(error.clone());
+            }
             let response = match self.take_pending_result() {
                 Some(response) => response,
                 None => {
@@ -944,6 +992,12 @@ impl ExecutedAsyncStatement {
                         .await?;
                     self.check_read_validity()?;
                     self.clear_pending_result();
+                    if let StatementStatus::Failed(error) =
+                        StatementStatus::from_sea_response(&response)
+                    {
+                        let _ = self.observed_failure.set(error.clone());
+                        return Err(error);
+                    }
                     response
                 }
             };
