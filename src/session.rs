@@ -3927,7 +3927,6 @@ mod is_open_tests {
     async fn resolver_routes_session_volume_and_telemetry() {
         use crate::client::proxy_resolver::tests::{tls, Fixture, TestDns};
         use crate::client::proxy_resolver::{ProxyDecision, ProxyResolver, ResolveProxy};
-        use crate::volume::VolumeOptions;
 
         struct Route(Option<String>);
         impl ResolveProxy for Route {
@@ -4006,7 +4005,7 @@ mod is_open_tests {
                 let batch = RecordBatch::try_from_iter(columns).unwrap();
                 session
                     .inner
-                    .new_volume_state(Some(VolumeOptions::new(vec![dir.path().to_owned()], false)))
+                    .new_volume_state(Some(vec![dir.path().to_owned()]), None)
                     .complete(Ok(Some(batch)), true)
                     .await
                     .unwrap_or_else(|e| panic!("{operation} {name}: {e}"));
