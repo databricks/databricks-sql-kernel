@@ -446,35 +446,33 @@ pub unsafe extern "C" fn kernel_statement_set_query_tags(
     })
 }
 
-/// Set the Volume transfer options for later executions of `stmt`; see
-/// `StatementSpec::volume`. With them, executing a Volume PUT, GET or REMOVE
-/// also runs its file transfer, and the execution fails if the transfer does.
-/// `allowed_paths_json` is a JSON array of the local directories a transfer may
-/// use; NULL clears the options, so a Volume statement returns its instruction
-/// row without transferring. The options survive [`kernel_statement_set_sql`].
-/// This API takes no upload bytes, so `PUT '__input_stream__'` fails.
+/// Set the local directories Volume transfers of `stmt` may use; see
+/// `StatementSpec::volume_allowed_paths`. With them, executing a Volume PUT, GET
+/// or REMOVE also runs its file transfer, and the execution fails if the
+/// transfer does. `allowed_paths_json` is a JSON array of directories; NULL
+/// clears them, so a Volume statement returns its instruction row without
+/// transferring. The setting survives [`kernel_statement_set_sql`]. This API
+/// takes no upload bytes, so `PUT '__input_stream__'` fails.
 ///
 /// # Safety
 /// `stmt` must be a live statement handle; `allowed_paths_json` must be NULL or
 /// a NUL-terminated UTF-8 C string.
 #[no_mangle]
-pub unsafe extern "C" fn kernel_statement_set_volume_options(
+pub unsafe extern "C" fn kernel_statement_set_volume_allowed_paths(
     stmt: *mut kernel_statement_t,
     allowed_paths_json: *const c_char,
-    remove_not_found_is_success: bool,
 ) -> KernelStatusCode {
     with_statement(stmt, |stmt| {
         let json = (!allowed_paths_json.is_null()).then(|| CStr::from_ptr(allowed_paths_json));
-        let options = volume_options(json, remove_not_found_is_success)?;
-        stmt.spec().volume(options);
+        stmt.spec()
+            .volume_allowed_paths(volume_allowed_paths(json)?);
         Ok(())
     })
 }
 
-fn volume_options(
+fn volume_allowed_paths(
     allowed_paths_json: Option<&CStr>,
-    remove_not_found_is_success: bool,
-) -> Result<Option<crate::VolumeOptions>, Error> {
+) -> Result<Option<Vec<std::path::PathBuf>>, Error> {
     let Some(json) = allowed_paths_json else {
         return Ok(None);
     };
@@ -485,10 +483,7 @@ fn volume_options(
         .ok_or_else(|| {
             Error::invalid_argument().message("allowed_paths_json must be a JSON array of strings")
         })?;
-    Ok(Some(crate::VolumeOptions::new(
-        roots,
-        remove_not_found_is_success,
-    )))
+    Ok(Some(roots))
 }
 
 // ─── Execute (sync) ──────────────────────────────────────────────────────────
@@ -955,6 +950,37 @@ pub unsafe extern "C" fn kernel_executed_statement_close(
     KernelStatusCode::Success
 }
 
+/// Close the sync statement, waiting for its server-side close, and free the
+/// handle. A drain-triggered automatic close is joined if one was started.
+///
+/// # Safety
+/// `exec` must have been returned by [`kernel_statement_execute`] and not
+/// previously closed.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_executed_statement_close_wait(
+    exec: *mut kernel_executed_statement_t,
+) -> KernelStatusCode {
+    catch_ffi(|| {
+        if exec.is_null() {
+            return store_invalid_arg(
+                "kernel_executed_statement_close_wait: exec must not be null",
+            );
+        }
+        let mut handle = Box::from_raw(exec as *mut ExecutedHandle);
+        handle.alive.invalidate();
+        let exec_ptr: *mut ExecutedStatement = &mut handle.exec;
+        let result = block_on_ffi(move || {
+            let exec = unsafe { &mut *exec_ptr };
+            Box::pin(async move { exec.close_wait().await })
+        });
+        drop(handle);
+        match result {
+            Ok(()) => KernelStatusCode::Success,
+            Err(code) => code,
+        }
+    })
+}
+
 // ─── ExecutedAsyncStatement (async) ──────────────────────────────────────────
 //
 // The async submit path exposes caller-driven polling over the C ABI,
@@ -1384,24 +1410,20 @@ mod tests {
     }
 
     #[test]
-    fn volume_options_parse_a_json_array_of_directories() {
-        let options = volume_options(Some(cr#"["/data","/tmp"]"#), true)
-            .unwrap()
-            .unwrap();
+    fn volume_allowed_paths_parse_a_json_array_of_directories() {
         assert_eq!(
-            options.allowed_paths,
-            ["/data", "/tmp"].map(std::path::PathBuf::from)
+            volume_allowed_paths(Some(cr#"["/data","/tmp"]"#)).unwrap(),
+            Some(["/data", "/tmp"].map(std::path::PathBuf::from).to_vec())
         );
-        assert!(options.remove_not_found_is_success);
-        assert!(volume_options(None, false).unwrap().is_none());
+        assert!(volume_allowed_paths(None).unwrap().is_none());
         for invalid in [c"/data", cr#"{"path":"/data"}"#] {
             assert_eq!(
-                volume_options(Some(invalid), false).unwrap_err().code,
+                volume_allowed_paths(Some(invalid)).unwrap_err().code,
                 crate::ErrorCode::InvalidArgument
             );
         }
         let rc = unsafe {
-            kernel_statement_set_volume_options(std::ptr::null_mut(), c"[]".as_ptr(), false)
+            kernel_statement_set_volume_allowed_paths(std::ptr::null_mut(), c"[]".as_ptr())
         };
         assert_eq!(rc, KernelStatusCode::InvalidArgument);
     }

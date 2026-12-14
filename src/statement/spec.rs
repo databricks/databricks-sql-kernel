@@ -26,8 +26,10 @@
 //! between executions.
 
 use crate::kernel_error::{Error, ErrorCode, Result};
-use crate::volume::VolumeOptions;
+use crate::volume::InputBytes;
 use std::collections::HashMap;
+use std::path::PathBuf;
+use tokio_util::bytes::Bytes;
 
 /// A typed value bound as a SQL parameter.
 ///
@@ -237,8 +239,47 @@ pub struct StatementSpec {
     /// Result wire format.
     pub result_format: ResultFormat,
 
-    /// Volume transfer settings; see [`VolumeOptions`].
-    pub volume: Option<VolumeOptions>,
+    /// Local directories a Volume PUT may read from and a GET may write to, in
+    /// place of the session's
+    /// [`DefaultOpts::volume_allowed_paths`](crate::DefaultOpts::volume_allowed_paths);
+    /// `None` uses the session's.
+    ///
+    /// With directories from either place, executing a statement the server
+    /// marks as a Volume PUT, GET or REMOVE also runs its storage transfer, and
+    /// the execution fails if the transfer does. Without them, it moves no file.
+    /// Either way the instruction row stays readable. `[]` allows no local file,
+    /// so only REMOVE and `PUT '__input_stream__'` run.
+    ///
+    /// The local path, with symlinks resolved, must be inside one of the
+    /// directories when the file is opened or created. The check assumes
+    /// nothing else swaps files or links in these directories during a
+    /// transfer.
+    ///
+    /// A PUT reads a regular file, or uploads the bytes set with
+    /// [`Self::volume_input`] for `PUT '__input_stream__'`. A GET writes the
+    /// object's content, decoding a gzip `Content-Encoding`. A GET into a new
+    /// file removes it if the download fails or is cancelled. A GET into an
+    /// existing file replaces its content only after the download succeeds; a
+    /// failure while copying into it can leave it partly written. An existing
+    /// file whose folder refuses a temporary file is written directly, so there
+    /// a failed or cancelled download can leave it truncated or partly written.
+    /// On Unix a GET also writes into an existing pipe or character device as
+    /// the download arrives: a pipe waits for a reader up to the idle limit, and
+    /// a failure after the first bytes reach it is not retried. A REMOVE of an
+    /// object that does not exist succeeds.
+    ///
+    /// The idle limit is the session's
+    /// [`HttpConfig::request_timeout`](crate::HttpConfig::request_timeout): a
+    /// transfer fails after that long without progress.
+    ///
+    /// Cancelling the execution stops the transfer, and so does dropping a call
+    /// that waits on it, unless an [`AsyncStatementReader`](crate::AsyncStatementReader)
+    /// made the call. Stopping cannot undo a PUT or REMOVE that storage already
+    /// applied, and a GET whose download is already being copied into an
+    /// existing file finishes that copy.
+    pub volume_allowed_paths: Option<Vec<PathBuf>>,
+
+    pub(crate) volume_input: Option<InputBytes>,
 }
 
 impl StatementSpec {
@@ -253,7 +294,7 @@ impl StatementSpec {
     ///
     /// Scope note: this clears bound parameters and native parameter sets. It does
     /// **not** reset `statement_conf` (e.g. query tags), `row_limit`, `lz4_compression`
-    /// or `volume`, which
+    /// or `volume_allowed_paths`, which
     /// survive a `sql()` call and must be re-set explicitly if a reused handle
     /// should not carry them into the next query.
     ///
@@ -443,9 +484,18 @@ impl StatementSpec {
         self
     }
 
-    /// Set the Volume transfer settings.
-    pub fn volume(&mut self, options: Option<VolumeOptions>) -> &mut Self {
-        self.volume = options;
+    /// Set the directories Volume transfers may use; see
+    /// [`Self::volume_allowed_paths`](StatementSpec::volume_allowed_paths).
+    pub fn volume_allowed_paths(&mut self, paths: Option<Vec<PathBuf>>) -> &mut Self {
+        self.volume_allowed_paths = paths;
+        self
+    }
+
+    /// Set the content `PUT '__input_stream__'` uploads. Without it, that PUT
+    /// fails, and so does a Volume statement given it without directories. The
+    /// next execution takes it, even one that fails or is not a Volume PUT.
+    pub fn volume_input(&mut self, input: Option<Bytes>) -> &mut Self {
+        self.volume_input = input.map(InputBytes);
         self
     }
 }

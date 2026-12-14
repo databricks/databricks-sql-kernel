@@ -848,10 +848,7 @@ mod tests {
             positional_params: None,
             named_params: None,
             raw_params: None,
-            volume: Some(crate::connection::VolumeExecuteOptions {
-                allowed_paths: vec![dir.to_string_lossy().into_owned()],
-                remove_not_found_is_success: None,
-            }),
+            volume_allowed_paths: Some(vec![dir.to_string_lossy().into_owned()]),
         };
         let statement = connection
             .submit_statement("GET".into(), Some(options))

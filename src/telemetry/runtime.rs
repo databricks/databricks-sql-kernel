@@ -463,7 +463,7 @@ fn auth_type(auth: &AuthConfig) -> String {
         AuthConfig::OAuthU2M { .. } => "oauth-u2m",
         AuthConfig::AzureServicePrincipal { .. } => "azure-sp-m2m",
         AuthConfig::OAuthFederation { .. } => "oauth-federation",
-        AuthConfig::External(_) => "external",
+        AuthConfig::External(_) | AuthConfig::ExternalFederation { .. } => "external",
     }
     .to_string()
 }
@@ -476,7 +476,7 @@ fn auth_mech(auth: &AuthConfig) -> DriverAuthMech {
         | AuthConfig::OAuthU2M { .. }
         | AuthConfig::AzureServicePrincipal { .. }
         | AuthConfig::OAuthFederation { .. } => DriverAuthMech::Oauth,
-        AuthConfig::External(_) => DriverAuthMech::Other,
+        AuthConfig::External(_) | AuthConfig::ExternalFederation { .. } => DriverAuthMech::Other,
     }
 }
 
@@ -487,7 +487,9 @@ fn auth_flow(auth: &AuthConfig) -> Option<DriverAuthFlow> {
         | AuthConfig::OAuthM2MPrivateKey { .. }
         | AuthConfig::AzureServicePrincipal { .. } => Some(DriverAuthFlow::ClientCredentials),
         AuthConfig::OAuthU2M { .. } => Some(DriverAuthFlow::BrowserBasedAuthentication),
-        AuthConfig::OAuthFederation { .. } | AuthConfig::External(_) => None,
+        AuthConfig::OAuthFederation { .. }
+        | AuthConfig::External(_)
+        | AuthConfig::ExternalFederation { .. } => None,
     }
 }
 

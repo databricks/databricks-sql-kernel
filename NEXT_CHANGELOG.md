@@ -11,9 +11,29 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- **C ABI:** Added `kernel_set_call_context` and the context-aware
+  `KernelAuthHeadersContextCallback` and `kernel_session_config_set_auth_external_with_context`
+  so external authentication can receive per-call IDs, including on result fetches.
+- **C ABI:** Added `kernel_executed_statement_close_wait` to wait for the server
+  statement to close while preserving the relevant call context.
+- **C ABI:** External authentication can opt into native token federation with
+  `kernel_session_config_set_auth_external_federation`.
 - C ABI: `kernel_session_config_set_http_callback` lets a host perform every HTTP request of a session (SQL API, OAuth, CloudFetch, telemetry and feature flags) through its own transport. While it is set, Volume file transfers and Azure tenant discovery are rejected.
 
 ### Changed
+
+- Federation exchange now occurs on the first authenticated request rather than
+  during preflight. Synchronous federation returns an error rather than skipping
+  exchange when a current-thread runtime cannot drive it; use async headers there.
+- **Breaking (Rust API):** Volume `PUT`, `GET` and `REMOVE`: the allowed local
+  directories are a session default, `DefaultOpts::volume_allowed_paths`, that
+  `StatementSpec::volume_allowed_paths` overrides. A statement read through
+  `Session::attach_async_statement` runs its transfer with the session's
+  directories. `StatementSpec::volume_input` sets the upload for
+  `PUT '__input_stream__'`. `VolumeOptions` and `StatementSpec::volume` are
+  removed, and a `REMOVE` of a missing object always succeeds.
+- **Breaking (C ABI):** `kernel_statement_set_volume_allowed_paths` replaces
+  `kernel_statement_set_volume_options` and takes no `REMOVE` flag.
 
 ### Updated
 

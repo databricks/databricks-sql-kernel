@@ -76,7 +76,7 @@ use databricks_sql_kernel::c_abi::statement::{
     kernel_statement_canceller_cancel, kernel_statement_canceller_free,
     kernel_statement_canceller_new, kernel_statement_canceller_t, kernel_statement_close,
     kernel_statement_execute, kernel_statement_execute_with_timeout_ms, kernel_statement_set_sql,
-    kernel_statement_set_volume_options, kernel_statement_submit,
+    kernel_statement_set_volume_allowed_paths, kernel_statement_submit,
     kernel_statement_submit_with_timeout_ms, kernel_statement_t, KernelStatementStatusKind,
     MAX_CLIENT_QUERY_TIMEOUT_MS,
 };
@@ -280,7 +280,7 @@ fn async_c_abi_reports_the_volume_marker_from_the_successful_status_poll() {
 }
 
 #[test]
-fn volume_options_run_the_transfer_and_local_errors_reach_the_caller() {
+fn volume_allowed_paths_run_the_transfer_and_local_errors_reach_the_caller() {
     let dir = tempfile::tempdir().unwrap();
     let download = dir.path().join("download");
     let missing = dir.path().join("missing");
@@ -319,7 +319,7 @@ fn volume_options_run_the_transfer_and_local_errors_reach_the_caller() {
                 KernelStatusCode::Success
             );
             assert_eq!(
-                kernel_statement_set_volume_options(stmt, allowed.as_ptr(), false),
+                kernel_statement_set_volume_allowed_paths(stmt, allowed.as_ptr()),
                 KernelStatusCode::Success
             );
             let mut exec: *mut kernel_executed_statement_t = std::ptr::null_mut();
