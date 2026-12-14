@@ -1080,7 +1080,11 @@ impl SeaRestTransport {
             phase = %phase,
             "execute_and_read: closing orphaned statement after failure"
         );
-        if let Err(e) = <Self as Transport>::close_statement(self, statement_id).await {
+        if let Err(e) = crate::auth::call_context::without_call_context(
+            <Self as Transport>::close_statement(self, statement_id),
+        )
+        .await
+        {
             // `close_statement` is documented as best-effort and
             // returns Ok even on inner failure (see body), but the
             // signature is fallible so future implementations can

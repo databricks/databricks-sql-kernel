@@ -10,7 +10,7 @@ by the struct it lives on. `ConnectionConfig` and `AuthConfig` are
 |-------|--------|
 | [`ConnectionConfig`](#connectionconfig--connection-identity-required) | host, warehouse, org id *(required)* |
 | [`AuthConfig`](#authconfig--authentication-required) | PAT / OAuth M2M / OAuth U2M *(required)* |
-| [`DefaultOpts`](#defaultopts--session-defaults-optional) | default catalog / schema, transactions |
+| [`DefaultOpts`](#defaultopts--session-defaults-optional) | default catalog / schema, transactions, Volume directories |
 | [`HttpConfig`](#httpconfig--http-client-optional) | timeouts, connection pool, retries, headers |
 | [`ProxyConfig`](#proxyconfig--httphttps-proxy-optional) | HTTP/HTTPS/SOCKS proxy |
 | [`TlsConfig`](#tlsconfig--tls--ssl-optional) | cert validation, custom CA, mTLS |
@@ -161,13 +161,48 @@ and `User-Agent`, `Content-Type`, `Content-Length`, `Host`, `Transfer-Encoding`,
 `Connection`, `Accept-Encoding`, `x-databricks-org-id` and the per-request
 `x-databricks-metadata-operation-type`, `x-databricks-sea-can-run-fully-sync`,
 and `x-databricks-require-thrift-native-metadata` are ignored. A provider error
-fails the request with `Unauthenticated`, without a retry. External authentication
-is async-only; the kernel's token-federation exchange does not run for this variant.
+fails the request with `Unauthenticated`, without a retry. Calls can overlap, and
+the kernel puts no timeout on a provider call; a provider that needs one should
+enforce it. External authentication is async-only; the kernel's token-federation
+exchange does not run for this variant. The Rust `ExternalFederation` variant or
+C `kernel_session_config_set_auth_external_federation` opts into native
+federation of foreign-issuer bearer JWTs through the session's HTTP client.
+It uses the JWT-bearer grant, caches exchanged tokens until 40 seconds before
+expiry, and falls back to the source token for up to 60 seconds after an exchange
+failure. Tokens with a lifetime of 40 seconds or less are used once but not
+reused. The cache holds at most 1024 source tokens; adding another evicts the
+oldest cached entry, so an evicted source may be exchanged again sooner. Its optional
+identity-federation client ID selects SP-wide federation; without it the request
+uses account-wide federation. This opt-in is available only to Rust and C;
+Python and Node external providers do not expose it.
+
+Federation preflight validates the underlying provider; token exchange takes
+place on the first authenticated request, not during preflight, for all auth
+modes.
 Bindings: pyo3
 `auth_type="external"` + `header_provider` (a callable returning a
 `dict[str, str]`); napi `authMode: External` + an async `headerProvider`
 (second `openSession` argument) returning `HeaderEntry[]`; C ABI
-`kernel_session_config_set_auth_external` with a `KernelAuthHeadersCallback`.
+`kernel_session_config_set_auth_external` with a `KernelAuthHeadersCallback`,
+or `kernel_session_config_set_auth_external_with_context` with a
+`KernelAuthHeadersContextCallback`.
+For the C ABI, set `kernel_set_call_context` before kernel calls on this OS
+thread that can authenticate or start result work, including
+`kernel_result_stream_try_next_batch`, and reset it afterwards on the same OS
+thread. Only the context-aware callback receives that ID, or zero for
+kernel-owned work, including inline cleanup.
+`kernel_session_close` and `kernel_executed_async_statement_close` keep the
+caller's ID. The automatic close after a drain carries the ID of the call that
+reached the end of the stream. `kernel_executed_statement_close_wait` sends the
+DELETE with the caller's ID, or waits for that automatic close, and returns after
+the DELETE completes. If the parent invalidated an undrained handle, it returns
+`InvalidStatementHandle` rather than reporting success for detached cleanup.
+`kernel_executed_statement_close` on a statement that was
+not drained, and the drop fallback, use zero. Result-stream prefetch, link fetch and
+refresh carry the ID active when each task was spawned, including one set for a
+later result call.
+Keep IDs registered for the life of a result stream; work may outlive stream
+closure or a timed-out call, so expired IDs must be handled safely.
 The Python and Node bindings reject conflicting token, OAuth, JWT, Azure,
 federation and token-cache options with External authentication.
 
@@ -182,6 +217,7 @@ until implemented).
 | `catalog` | Default catalog for statements on this session. | `None` (server default) |
 | `schema` | Default schema for statements on this session. | `None` (server default) |
 | `ignore_transactions` | When `true`, transaction-control calls (`set_autocommit(false)`, `commit()`, `rollback()`) are silently no-oped. Mirrors JDBC `IgnoreTransactions=1`. Set `false` to opt into real multi-statement transactions (Private Preview; requires catalog-managed tables). | `true` |
+| `volume_allowed_paths` | Local directories a Volume `PUT` may read from and `GET` may write to, for statements that set no `StatementSpec::volume_allowed_paths` and for statements read through `attach_async_statement`. With them, a Volume statement also runs its file transfer; `[]` allows no local file, so only `REMOVE` and `PUT '__input_stream__'` run. | `None` (no transfer) |
 
 ## `HttpConfig` — HTTP client (optional)
 

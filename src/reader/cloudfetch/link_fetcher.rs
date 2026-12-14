@@ -722,7 +722,7 @@ impl SeaChunkLinkFetcher {
 
         // Spawn background prefetch task
         let fetcher = Arc::clone(self);
-        self.runtime_handle.spawn(async move {
+        crate::auth::call_context::spawn_in_call_context(&self.runtime_handle, async move {
             fetcher.run_prefetch_loop().await;
         });
     }
@@ -795,14 +795,17 @@ impl SeaChunkLinkFetcher {
                 });
                 let fetcher = Arc::clone(self);
                 // A cancelled waiter must not abandon the attempt or strand other joiners.
-                self.runtime_handle.spawn(async move {
-                    let result = fetcher
-                        .fetch_page_from_server(chunk_index, row_offset)
-                        .await;
-                    let mut in_flight = fetcher.page_fetch.lock().unwrap();
-                    sender.send_replace(Some(result));
-                    *in_flight = None;
-                });
+                crate::auth::call_context::spawn_in_call_context(
+                    &self.runtime_handle,
+                    async move {
+                        let result = fetcher
+                            .fetch_page_from_server(chunk_index, row_offset)
+                            .await;
+                        let mut in_flight = fetcher.page_fetch.lock().unwrap();
+                        sender.send_replace(Some(result));
+                        *in_flight = None;
+                    },
+                );
                 (chunk_index, completion)
             }
         };

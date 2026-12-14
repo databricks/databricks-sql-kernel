@@ -102,35 +102,13 @@ impl Statement {
         Ok(())
     }
 
-    /// Set the Volume transfer options. With them, executing a Volume PUT, GET
-    /// or REMOVE also runs its file transfer, and a failed transfer raises.
-    /// ``allowed_paths=None`` clears them, so a Volume statement returns its
-    /// instruction row without transferring. ``input_bytes`` is the upload for
-    /// ``PUT '__input_stream__'``; the next execution takes it. Passing it
-    /// without ``allowed_paths`` raises ``ValueError``.
-    #[pyo3(signature = (allowed_paths, remove_not_found_is_success=false, input_bytes=None))]
-    fn set_volume_options(
-        &mut self,
-        allowed_paths: Option<Vec<std::path::PathBuf>>,
-        remove_not_found_is_success: bool,
-        input_bytes: Option<PyBackedBytes>,
-    ) -> PyResult<()> {
+    /// Set the content ``PUT '__input_stream__'`` uploads, or ``None``. The
+    /// next execution takes it, and a Volume statement given it fails if the
+    /// session has no ``volume_allowed_paths``.
+    fn set_volume_input(&mut self, data: Option<PyBackedBytes>) -> PyResult<()> {
         let inner = alive_mut!(self, "Statement");
-        if allowed_paths.is_none() && input_bytes.is_some() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "input_bytes needs allowed_paths",
-            ));
-        }
-        let options = allowed_paths.map(|paths| {
-            let options =
-                databricks_sql_kernel::VolumeOptions::new(paths, remove_not_found_is_success);
-            // The kernel reads the Python buffer in place instead of copying it.
-            match input_bytes {
-                Some(bytes) => options.with_input_bytes(Bytes::from_owner(bytes)),
-                None => options,
-            }
-        });
-        inner.stmt.spec().volume(options);
+        // The kernel reads the Python buffer in place instead of copying it.
+        inner.stmt.spec().volume_input(data.map(Bytes::from_owner));
         Ok(())
     }
 

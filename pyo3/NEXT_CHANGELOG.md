@@ -19,13 +19,17 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Changed
 
+- Volume `PUT`, `GET` and `REMOVE`: `Session(volume_allowed_paths=...)` sets the
+  allowed local directories, which statements and `attach_async_statement`
+  handles use. `Statement.set_volume_input(data)` replaces
+  `Statement.set_volume_options`, and a `REMOVE` of a missing object always
+  succeeds.
 - `retry_min_wait_secs`, `retry_max_wait_secs` and `retry_overall_timeout_secs`
   accept fractional seconds; a negative or non-finite value raises `ValueError`.
 
 ### Updated
 
 ### Fixed
-
 
 ---
 *Note: When making changes, please add your change under the appropriate

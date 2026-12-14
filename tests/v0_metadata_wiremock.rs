@@ -2002,14 +2002,18 @@ async fn primary_keys_rejects_invalid_current_namespace_and_closes_lookup() {
         let server = MockServer::start().await;
         mount_create_session(&server).await;
         mount_delete_session(&server).await;
+        // Detached closes from an earlier mock server can race with port reuse.
+        // Use a unique id for each iteration so those requests do not satisfy or
+        // violate this server's expected close.
+        let statement_id = format!("stmt-invalid-namespace-{index}");
         mount_execute_expecting_sql(
             &server,
             "SELECT CURRENT_CATALOG(), CURRENT_SCHEMA()",
-            succeeded_inline_response_body(batch),
+            inline_response_body_with(batch, &statement_id, "SUCCEEDED"),
         )
         .await;
         Mock::given(method("DELETE"))
-            .and(path("/api/2.0/sql/statements/stmt-test"))
+            .and(path(format!("/api/2.0/sql/statements/{statement_id}")))
             .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
             .expect(1)
             .mount(&server)

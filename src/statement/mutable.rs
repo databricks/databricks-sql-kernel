@@ -317,7 +317,7 @@ impl Statement {
     /// Construct a new statement bound to `session`. Crate-private —
     /// wrappers obtain a `Statement` via `Session::statement()`.
     pub(crate) fn new(session: Arc<SessionInner>) -> Self {
-        let volume = Arc::new(Mutex::new(session.new_volume_state(None)));
+        let volume = Arc::new(Mutex::new(session.new_volume_state(None, None)));
         Self {
             session,
             spec: StatementSpec::new(),
@@ -907,14 +907,10 @@ impl Statement {
     }
 
     fn begin_volume(&mut self) -> Arc<crate::volume::VolumeState> {
-        let options = self.spec.volume.as_mut().map(|options| {
-            let input_bytes = options.input_bytes.take();
-            crate::volume::VolumeOptions {
-                input_bytes,
-                ..options.clone()
-            }
-        });
-        let state = self.session.new_volume_state(options);
+        let input_bytes = self.spec.volume_input.take().map(|input| input.0);
+        let state = self
+            .session
+            .new_volume_state(self.spec.volume_allowed_paths.clone(), input_bytes);
         let mut slot = self.volume.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::replace(&mut *slot, Arc::clone(&state)).cancel();
         state
