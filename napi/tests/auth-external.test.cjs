@@ -95,6 +95,31 @@ test('external auth rejects conflicting credentials before calling the provider'
   });
 });
 
+test('an in-flight query keeps Node alive while its provider waits', async () => {
+  await withServer(async (options, requests) => {
+    const script = `
+      const native = { exports: {} };
+      process.dlopen(native, process.argv[1]);
+      let calls = 0;
+      const provider = async () => {
+        if (++calls > 1) {
+          console.log('provider waiting');
+          await new Promise((resolve) => setTimeout(resolve, 300).unref());
+          console.log('provider resolved');
+        }
+        return [{ name: 'Authorization', value: 'Bearer slow' }];
+      };
+      native.exports.openSession(JSON.parse(process.argv[2]), provider).then((connection) => {
+        return connection.executeStatement('SELECT 1');
+      }).catch(() => { console.log('query finished'); });
+    `;
+    const { stdout } = await promisify(execFile)(process.execPath, ['-e', script, binary, JSON.stringify(options)], { timeout: 10000 });
+    assert.match(stdout, /provider waiting/);
+    assert.match(stdout, /provider resolved/);
+    assert.ok(requests.some((request) => request.url === '/api/2.0/sql/statements'));
+  });
+});
+
 test('an idle external-auth connection does not keep Node alive', async () => {
   await withServer(async (options, requests) => {
     const script = `

@@ -16,6 +16,9 @@ layout, or npm publishing. Pure-kernel changes go in the root
 
 ### Changed
 
+- `ExecuteOptions.volumeAllowedPaths` replaces `ExecuteOptions.volume`, and a
+  Volume `REMOVE` of a missing object always succeeds.
+
 ### Updated
 
 ### Fixed
