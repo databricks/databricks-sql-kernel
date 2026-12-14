@@ -849,6 +849,25 @@ async fn host_call_past_its_deadline_times_out() {
     assert_eq!(recorder.requests().len(), 1);
 }
 
+#[tokio::test]
+async fn timeout_too_large_for_instant_is_unbounded() {
+    let recorder = Recorder::new(|request| {
+        assert_eq!(request.timeout, Duration::MAX);
+        respond(200, &[], "ok")
+    });
+    let mut request = bare_request(reqwest::Method::GET, "https://long-timeout.invalid/");
+    *request.timeout_mut() = Some(Duration::MAX);
+
+    let response = recorder
+        .sender()
+        .send_reqwest(request, "Agent/1", Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(recorder.requests()[0].timeout, Duration::MAX);
+}
+
 /// The host is given the time left until the deadline when its call starts,
 /// and is not called at all once the deadline has passed.
 #[test]
@@ -862,9 +881,14 @@ fn host_call_gets_the_time_left_at_its_start() {
     };
     let queued = std::time::Instant::now();
     let deadline = queued + request.timeout;
-    let started = starting_at(request.clone(), deadline, queued + Duration::from_secs(4)).unwrap();
+    let started = starting_at(
+        request.clone(),
+        Some(deadline),
+        queued + Duration::from_secs(4),
+    )
+    .unwrap();
     assert_eq!(started.timeout, Duration::from_secs(6));
-    let error = starting_at(request, deadline, deadline).unwrap_err();
+    let error = starting_at(request, Some(deadline), deadline).unwrap_err();
     assert_eq!(error.kind, HostErrorKind::Timeout);
     assert!(error.message.contains("before the callback could start"));
 }

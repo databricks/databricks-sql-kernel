@@ -196,9 +196,12 @@ pub(crate) fn unsupported_with_host_sender(message: &str) -> Error {
 /// the deadline has already passed.
 fn starting_at(
     mut request: HostHttpRequest,
-    deadline: Instant,
+    deadline: Option<Instant>,
     now: Instant,
 ) -> std::result::Result<HostHttpRequest, HostHttpError> {
+    let Some(deadline) = deadline else {
+        return Ok(request);
+    };
     let remaining = deadline.saturating_duration_since(now);
     if remaining.is_zero() {
         return Err(HostHttpError {
@@ -265,11 +268,12 @@ impl HostSender {
         request: HostHttpRequest,
     ) -> std::result::Result<HostHttpResponse, SendError> {
         let sender = Arc::clone(&self.0);
-        let limit = request.timeout.saturating_add(HOST_CALL_GRACE);
         // The deadline runs from here, not from when a blocking thread picks the
         // call up: time spent queued behind a busy pool comes out of what the
-        // host is given.
-        let deadline = Instant::now() + request.timeout;
+        // host is given. A timeout too large for `Instant` is effectively
+        // unbounded; keep its original duration for the host.
+        let deadline = Instant::now().checked_add(request.timeout);
+        let wait_deadline = deadline.and_then(|deadline| deadline.checked_add(HOST_CALL_GRACE));
         // Aborted when this future stops waiting, on the timeout below or when
         // the caller drops it (a cancelled or timed-out statement). A call still
         // queued behind a busy blocking pool then never starts, so the host
@@ -284,14 +288,18 @@ impl HostSender {
         let mut task = AbortOnDrop(tokio::task::spawn_blocking(move || {
             sender.send(&starting_at(request, deadline, Instant::now())?)
         }));
-        let joined = match tokio::time::timeout(limit, &mut task.0).await {
-            Ok(joined) => joined,
-            Err(_) => {
-                return Err(SendError::Host(HostHttpError {
-                    kind: HostErrorKind::Timeout,
-                    message: "the callback did not return by the request deadline".to_string(),
-                }));
+        let joined = if let Some(wait_deadline) = wait_deadline {
+            match tokio::time::timeout_at(wait_deadline.into(), &mut task.0).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    return Err(SendError::Host(HostHttpError {
+                        kind: HostErrorKind::Timeout,
+                        message: "the callback did not return by the request deadline".to_string(),
+                    }));
+                }
             }
+        } else {
+            (&mut task.0).await
         };
         match joined {
             Ok(Ok(response)) => Ok(response),
