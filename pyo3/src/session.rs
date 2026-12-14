@@ -304,9 +304,9 @@ fn build_proxy_config(
             databricks_sql_kernel::NegotiateTokenCallback::new(move || {
                 // The kernel can ask for a token after the interpreter has
                 // started shutting down (background CloudFetch or telemetry
-                // requests that get a 407). `try_attach` returns `None` then
-                // instead of attaching during finalization, so fail closed.
-                // The error names no token bytes.
+                // connections). `try_attach` returns `None` then instead of
+                // attaching during finalization, so fail closed. The error
+                // names no token bytes.
                 let attached = Python::try_attach(|py| {
                     // Clone it out so the call runs without the lock held.
                     let callable = slot
@@ -433,7 +433,7 @@ impl Session {
     /// `HTTPS_PROXY` / `NO_PROXY` environment variables, with
     /// `proxy_bypass_hosts` (comma-separated) as its bypass list. The bypass
     /// list requires `proxy_url`: passing it alone raises `ValueError`.
-    /// `proxy_negotiate_token` (requires `proxy_url`) authenticates to it
+    /// `proxy_negotiate_token` (requires an `http://` `proxy_url`) authenticates to it
     /// with `Proxy-Authorization: Negotiate`: a zero-argument callable
     /// returning one raw SPNEGO/Kerberos token as `bytes`. It is called for
     /// every new proxy connection, possibly concurrently from several

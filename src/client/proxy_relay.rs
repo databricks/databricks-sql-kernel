@@ -23,7 +23,7 @@
 //! credential. After a 2xx it copies bytes both ways; TLS stays end to end.
 //! The relay never retries and has no timeout of its own: reqwest's connect
 //! timeout bounds the caller's handshake. It stops, together with its
-//! in-flight connections, when its session closes or it is dropped.
+//! in-flight connections, when it is dropped.
 
 use super::http::ProxyConfig as HttpProxyConfig;
 use super::proxy_negotiate::NegotiateSource;
@@ -60,7 +60,9 @@ impl std::fmt::Debug for ProxyRelay {
 
 impl Drop for ProxyRelay {
     fn drop(&mut self) {
-        self.stop();
+        // The listener and the `JoinSet` of handlers live in this task, so
+        // aborting it aborts every relayed connection too.
+        self.task.abort();
     }
 }
 
@@ -127,19 +129,6 @@ impl ProxyRelay {
             password,
             task,
         }))
-    }
-
-    /// Stop the listener and every connection it is relaying. Idempotent.
-    pub(crate) fn stop(&self) {
-        // The listener and the `JoinSet` of handlers live in this task, so
-        // aborting it aborts every relayed connection too.
-        self.task.abort();
-    }
-
-    /// The loopback port the relay listens on.
-    #[cfg(test)]
-    pub(crate) fn port(&self) -> u16 {
-        self.port
     }
 
     /// The session's proxy settings: every client built from them goes

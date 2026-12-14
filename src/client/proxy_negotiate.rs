@@ -376,6 +376,26 @@ mod tests {
         assert_eq!(format!("{source:?}"), "Kerberos(HTTP@::1)");
     }
 
+    #[cfg(all(feature = "proxy-negotiate", unix))]
+    #[test]
+    fn kerberos_without_a_ticket_is_unauthenticated() {
+        let source = NegotiateSource::resolve(
+            Some("http://proxy.test:3128"),
+            None,
+            None,
+            &kerberos(None, Some("kernel-test.invalid"), None),
+        )
+        .unwrap()
+        .unwrap();
+        let error = source.header().unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unauthenticated, "{}", error.message);
+        assert!(
+            error.message.contains("HTTP@kernel-test.invalid"),
+            "{}",
+            error.message
+        );
+    }
+
     #[test]
     fn callback_header_is_sensitive_and_base64() {
         let source = NegotiateSource::resolve(Some("http://p:3128"), None, None, &callback())

@@ -387,7 +387,7 @@ pub(super) fn telemetry_cache_key(host: &str, revocation: Option<bool>) -> Strin
 
 /// The cache key of a session's telemetry client. A Negotiate session's HTTP
 /// client goes through its own proxy relay, which stops when that session
-/// closes, so its telemetry client is keyed by `relayed_session_id` and
+/// is dropped, so its telemetry client is keyed by `relayed_session_id` and
 /// never shared with another session.
 fn session_cache_key(
     host: &str,
