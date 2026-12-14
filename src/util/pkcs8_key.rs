@@ -15,10 +15,11 @@
 //! Decryption of password-protected PKCS#8 private keys, shared by JWT client
 //! authentication and the mTLS client key.
 //!
-//! Only PBES2 (PBKDF2 or scrypt with AES-CBC) is supported, through the `pkcs8`
-//! crate. That is what `openssl pkcs8 -topk8 -v2 aes-256-cbc` and OpenSSL 1.1+
-//! `genpkey -aes256` write. Legacy PEM encryption (`Proc-Type: 4,ENCRYPTED` with
-//! `DEK-Info`) and PBES1 need MD5/DES, which the kernel does not carry.
+//! Only PBES2 (PBKDF2 with HMAC-SHA1 or HMAC-SHA2, or scrypt, with AES-CBC)
+//! is supported, through the `pkcs8` crate. HMAC-SHA1 is enabled for
+//! compatibility with keys OpenSSL and Thrift produce. Legacy PEM encryption
+//! (`Proc-Type: 4,ENCRYPTED` with `DEK-Info`) and PBES1 need MD5/DES, which the
+//! kernel does not carry.
 //!
 //! Errors never contain the password or key bytes. Decrypted keys are returned
 //! in [`Zeroizing`] buffers.
@@ -133,7 +134,7 @@ pub(crate) fn decrypt_client_key_pem(
             }
             Pkcs8DecryptError::Decrypt(_) | Pkcs8DecryptError::Structure(_) => format!(
                 "the mTLS client private key uses an unsupported encryption scheme ({e}); \
-                 only PBES2 with PBKDF2 or scrypt and AES-CBC is supported; {CONVERT_HINT}"
+                 only PBES2 with PBKDF2-HMAC-SHA1/SHA-2 or scrypt and AES-CBC is supported; {CONVERT_HINT}"
             ),
             _ => format!("the mTLS client private key is not a valid encrypted PKCS#8 PEM: {e}"),
         };
@@ -184,6 +185,28 @@ pub(crate) mod tests {
             .to_string()
     }
 
+    fn encrypt_pbkdf2_sha1(der: &[u8], password: &str) -> String {
+        let salt = [11; 16];
+        let iv = [13; 16];
+        let params = pbes2::Parameters {
+            kdf: pbes2::Pbkdf2Params {
+                salt: &salt,
+                iteration_count: 2048,
+                key_length: None,
+                prf: pbes2::Pbkdf2Prf::HmacWithSha1,
+            }
+            .into(),
+            encryption: pbes2::EncryptionScheme::Aes256Cbc { iv: &iv },
+        };
+        pkcs8::PrivateKeyInfo::try_from(der)
+            .unwrap()
+            .encrypt_with_params(params, password)
+            .unwrap()
+            .to_pem(PEM_LABEL_ENCRYPTED_PRIVATE_KEY, LineEnding::LF)
+            .unwrap()
+            .to_string()
+    }
+
     fn plain_pem(der: &[u8]) -> String {
         SecretDocument::try_from(der)
             .unwrap()
@@ -207,6 +230,16 @@ pub(crate) mod tests {
         let out = decrypt_client_key_pem(pem.as_bytes(), Some(PASSWORD))
             .unwrap()
             .expect("encrypted key is decrypted");
+        assert_eq!(out.as_str(), plain_pem(&der));
+    }
+
+    #[test]
+    fn decrypts_pbkdf2_hmac_sha1_key() {
+        let der = key_der();
+        let pem = encrypt_pbkdf2_sha1(&der, PASSWORD);
+        let out = decrypt_client_key_pem(pem.as_bytes(), Some(PASSWORD))
+            .unwrap()
+            .expect("SHA-1 PBKDF2 key is decrypted");
         assert_eq!(out.as_str(), plain_pem(&der));
     }
 

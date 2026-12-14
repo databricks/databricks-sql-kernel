@@ -1633,7 +1633,8 @@ pub unsafe extern "C" fn kernel_session_config_set_tls_client_certificate(
 }
 
 /// Set the password for an encrypted mTLS client private key (`BEGIN
-/// ENCRYPTED PRIVATE KEY`, PBES2). Maps to `TlsConfig::client_key_password`.
+/// ENCRYPTED PRIVATE KEY`, PBES2 with PBKDF2-HMAC-SHA1/SHA-2 or scrypt and
+/// AES-CBC). Maps to `TlsConfig::client_key_password`.
 ///
 /// `password` is `len` UTF-8 bytes, copied into Rust-owned memory, so the
 /// caller may wipe its buffer as soon as this returns. A null pointer or zero
@@ -2174,7 +2175,9 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                     skip_hostname_verification: tls.skip_hostname_verification,
                     client_cert_pem: tls.client_cert_pem,
                     client_key_pem: tls.client_key_pem,
-                    client_key_password: tls.client_key_password,
+                    client_key_password: tls
+                        .client_key_password
+                        .map(|password| password.as_str().to_owned()),
                     check_certificate_revocation: tls.check_certificate_revocation,
                     accept_undetermined_certificate_revocation: tls
                         .accept_undetermined_certificate_revocation,

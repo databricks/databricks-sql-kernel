@@ -76,6 +76,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info_span, Instrument, Span};
+use zeroize::Zeroizing;
 
 const TELEMETRY_ENABLED_FEATURE_FLAG: &str =
     "databricks.partnerplatform.clientConfigsFeatureFlags.enableTelemetryForKernel";
@@ -304,6 +305,9 @@ impl Session {
     /// then calls `Transport::create_session` to mint a session id
     /// on the server.
     pub async fn open(mut config: SessionConfig) -> Result<Session> {
+        // Keep the password in a zeroizing temporary from the start of open,
+        // including every early-return validation path.
+        let client_key_password = config.tls.client_key_password.take().map(Zeroizing::new);
         // Fetch the runtime handle up-front so a misconfigured
         // caller (e.g. running outside a tokio context) gets a clear
         // error instead of a panic deep in the transport setup.
@@ -319,7 +323,7 @@ impl Session {
         // reqwest silently ignores the identity for `http://` and sends the
         // bearer credential in cleartext.
         validate_mtls_endpoint_scheme(&config)?;
-        validate_mtls_client_key(&config)?;
+        let client_key_pem = prepare_mtls_client_key(&config, client_key_password)?;
 
         // Install the tracing subscriber from the caller's LoggingConfig —
         // but ONLY when they explicitly configured a filter or a
@@ -375,7 +379,7 @@ impl Session {
 
         // 1. HTTP client — built before auth so OAuth providers can use
         //    it for OIDC discovery / token endpoint calls.
-        let http_client_config = build_http_client_config(&config, org_id);
+        let http_client_config = build_http_client_config(&config, org_id, client_key_pem);
         // Checked before the client-construction wrapping below, so the
         // configuration error keeps its InvalidArgument category.
         let revocation = crate::client::http::revocation_mode(
@@ -1096,20 +1100,24 @@ fn validate_mtls_endpoint_scheme(config: &SessionConfig) -> Result<()> {
     require_https_endpoint(config, "mTLS client identity")
 }
 
-/// Check that an encrypted mTLS client key decrypts with the configured
-/// password, so a missing or wrong password or an unsupported key format fails
-/// here with `InvalidArgument`, before any request. The HTTP client decrypts
-/// the key again when it builds the identity; this plaintext copy is zeroized
-/// on drop.
-fn validate_mtls_client_key(config: &SessionConfig) -> Result<()> {
+/// Prepare the mTLS key once before building any HTTP client. The public
+/// password is moved into a zeroizing temporary and removed from the session
+/// snapshot; the prepared PEM is also zeroized after the HTTP clients drop.
+fn prepare_mtls_client_key(
+    config: &SessionConfig,
+    password: Option<Zeroizing<String>>,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let (Some(_), Some(key)) = (&config.tls.client_cert_pem, &config.tls.client_key_pem) else {
-        return Ok(());
+        return Ok(None);
     };
-    crate::util::pkcs8_key::decrypt_client_key_pem(
+    let decrypted = crate::util::pkcs8_key::decrypt_client_key_pem(
         key,
-        config.tls.client_key_password.as_ref().map(|p| p.as_str()),
-    )
-    .map(drop)
+        password.as_deref().map(|p| p.as_str()),
+    )?;
+    let prepared = decrypted
+        .as_ref()
+        .map_or_else(|| key.clone(), |pem| pem.as_bytes().to_vec());
+    Ok(Some(Zeroizing::new(prepared)))
 }
 
 /// Reject revocation checking on anything except HTTPS. A plaintext endpoint has no
@@ -1144,16 +1152,20 @@ fn require_https_endpoint(config: &SessionConfig, what: &str) -> Result<()> {
     )))
 }
 
-/// Translate the public [`HttpConfig`] (+ proxy / TLS / org_id) into
-/// the internal [`HttpClientConfig`] the HTTP client expects.
+/// Translate public session settings (+ proxy / TLS / org_id) into the
+/// internal [`HttpClientConfig`] the HTTP client expects.
 ///
 /// The public [`ProxyConfig`] is projected onto the internal
 /// [`HttpProxyConfig`] (`url` set ⇒ override env vars and route all
 /// traffic through it; `url` unset ⇒ reqwest's env-var behaviour). The
-/// public [`TlsConfig`] carries `custom_ca_cert` / `accept_self_signed`
-/// / `skip_hostname_verification` and is projected onto the internal
-/// [`HttpTlsConfig`] via [`HttpTlsConfig::from_public`].
-fn build_http_client_config(config: &SessionConfig, org_id: Option<String>) -> HttpClientConfig {
+/// public [`TlsConfig`] fields are projected onto [`HttpTlsConfig`], and
+/// the prepared client key is passed separately so encrypted material is
+/// decrypted once before any HTTP client is built.
+fn build_http_client_config(
+    config: &SessionConfig,
+    org_id: Option<String>,
+    client_key_pem: Option<Zeroizing<Vec<u8>>>,
+) -> HttpClientConfig {
     HttpClientConfig {
         sea_response_compression_enabled: config.http.sea_response_compression_enabled,
         connect_timeout: Duration::from_secs(30),
@@ -1162,7 +1174,7 @@ fn build_http_client_config(config: &SessionConfig, org_id: Option<String>) -> H
         read_timeout: config.http.request_timeout,
         max_connections_per_host: config.http.pool_max_idle_per_host,
         proxy: build_proxy_config(config.proxy.as_ref()),
-        tls: HttpTlsConfig::from_public(&config.tls),
+        tls: HttpTlsConfig::from_public(&config.tls, client_key_pem),
         org_id,
         custom_headers: config.http.custom_headers.clone(),
         ..HttpClientConfig::default()
@@ -1788,7 +1800,7 @@ mod mtls_endpoint_tests {
         ] {
             let mut config = config("https://127.0.0.1:1", true, true);
             config.tls.client_key_pem = Some(encrypted.clone().into_bytes());
-            config.tls.client_key_password = password.map(|p| p.to_string().into());
+            config.tls.client_key_password = password.map(str::to_string);
             let error = Session::open(config)
                 .await
                 .expect_err("an undecryptable client key must fail session open");
@@ -2030,7 +2042,10 @@ mod retry_config_tests {
         let proxy = build_proxy_config(None);
         assert!(proxy.url.is_none());
         let cfg = config_with_http(HttpConfig::default());
-        assert!(build_http_client_config(&cfg, None).proxy.url.is_none());
+        assert!(build_http_client_config(&cfg, None, None)
+            .proxy
+            .url
+            .is_none());
     }
 
     /// A public `ProxyConfig` with a URL (and optional auth / bypass)
@@ -2045,7 +2060,7 @@ mod retry_config_tests {
             bypass_hosts: Some("localhost,*.internal".to_string()),
             ..Default::default()
         });
-        let proxy = build_http_client_config(&cfg, None).proxy;
+        let proxy = build_http_client_config(&cfg, None, None).proxy;
         assert_eq!(
             proxy.url.as_deref(),
             Some("http://proxy.corp.example.com:8080")
@@ -2064,7 +2079,7 @@ mod retry_config_tests {
             request_timeout: Duration::from_millis(4500),
             ..HttpConfig::default()
         };
-        let hcc = build_http_client_config(&config_with_http(http), None);
+        let hcc = build_http_client_config(&config_with_http(http), None, None);
         assert_eq!(hcc.read_timeout, Duration::from_millis(4500));
     }
 

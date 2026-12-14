@@ -745,7 +745,9 @@ async fn client_identity_works_with_revocation() {
     let mtls_addr = spawn_tls_server(&fx.pki, true);
     let mut config = revocation_config(&fx.pki.root_pem);
     config.tls.client_cert_pem = Some(fx.pki.client_cert_pem.clone().into_bytes());
-    config.tls.client_key_pem = Some(fx.pki.client_key_pem.clone().into_bytes());
+    config.tls.client_key_pem = Some(zeroize::Zeroizing::new(
+        fx.pki.client_key_pem.clone().into_bytes(),
+    ));
     get(config.clone(), Some(false), mtls_addr)
         .await
         .expect("mTLS identity passes with revocation");
@@ -758,44 +760,23 @@ async fn client_identity_works_with_revocation() {
 }
 
 #[tokio::test]
-async fn encrypted_client_identity_works_with_revocation() {
-    // The revocation path builds its own rustls identity, so it decrypts the key itself.
+async fn prepared_client_identity_works_with_revocation() {
+    // Session::open decrypts once; the revocation verifier receives the same
+    // zeroizing plaintext key as the ordinary reqwest client.
     const PASSWORD: &str = "revocation-client-key-password";
     let fx = fixture(Some(Served::Good), Served::Good, "127.0.0.1");
     let mtls_addr = spawn_tls_server(&fx.pki, true);
     let encrypted = crate::util::pkcs8_key::tests::encrypt_pbkdf2(&fx.pki.client_key_der, PASSWORD);
+    let decrypted =
+        crate::util::pkcs8_key::decrypt_client_key_pem(encrypted.as_bytes(), Some(PASSWORD))
+            .unwrap()
+            .unwrap();
     let mut config = revocation_config(&fx.pki.root_pem);
     config.tls.client_cert_pem = Some(fx.pki.client_cert_pem.clone().into_bytes());
-    config.tls.client_key_pem = Some(encrypted.into_bytes());
-    config.tls.client_key_password = Some(PASSWORD.to_owned().into());
-    get(config.clone(), Some(false), mtls_addr)
+    config.tls.client_key_pem = Some(zeroize::Zeroizing::new(decrypted.as_bytes().to_vec()));
+    get(config, Some(false), mtls_addr)
         .await
-        .expect("an encrypted mTLS identity passes with revocation");
-
-    // Wrong and missing passwords fail in the revocation path's own identity build.
-    for (password, expected) in [
-        (
-            Some("wrong-password"),
-            "could not decrypt the mTLS client private key",
-        ),
-        (None, "client key password"),
-    ] {
-        let mut tls = config.tls.clone();
-        tls.client_key_password = password.map(|p| p.to_owned().into());
-        let err = client_config(&tls, false).expect_err("an undecryptable key is rejected");
-        assert_eq!(
-            err.code,
-            crate::kernel_error::ErrorCode::InvalidArgument,
-            "{err}"
-        );
-        assert!(err.message.contains(expected), "{err}");
-        let shown = format!("{err} {err:?}");
-        assert!(!shown.contains(PASSWORD), "password leaked: {shown}");
-        assert!(
-            !shown.contains("wrong-password"),
-            "password leaked: {shown}"
-        );
-    }
+        .expect("the prepared mTLS identity passes with revocation");
 }
 
 #[tokio::test]

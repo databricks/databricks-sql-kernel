@@ -582,10 +582,10 @@ KernelStatusCode kernel_session_config_set_tls_client_certificate(
     const uint8_t* key_pem, size_t key_len);
 
 /* Set the password (`len` UTF-8 bytes) for an encrypted PKCS#8 mTLS client
- * private key (PBES2: PBKDF2 or scrypt with AES-CBC, as written by
- * `openssl pkcs8 -topk8 -v2 aes-256-cbc`). Legacy PEM encryption (DEK-Info)
- * is rejected at session open. Ignored for an unencrypted key and when no
- * client certificate is set.
+ * private key (PBES2: PBKDF2-HMAC-SHA1/SHA-2 or scrypt with AES-CBC, as
+ * written by `openssl pkcs8 -topk8 -v2 aes-256-cbc`). Legacy PEM encryption
+ * (DEK-Info) is rejected at session open. Ignored for an unencrypted key and
+ * when no client certificate is set.
  *
  * The buffer is copied before this function returns, so the caller may wipe
  * it at once. A null pointer or zero length clears the password, so an empty

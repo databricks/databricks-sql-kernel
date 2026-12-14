@@ -19,9 +19,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - **C ABI:** External authentication can opt into native token federation with
   `kernel_session_config_set_auth_external_federation`.
 - Encrypted mTLS client keys: `TlsConfig::client_key_password` and the C ABI
-  `kernel_session_config_set_tls_client_key_password` decrypt an encrypted PKCS#8
-  (PBES2) client key on both TLS backends. Legacy `DEK-Info` PEM encryption is
-  rejected with `InvalidArgument`.
+  `kernel_session_config_set_tls_client_key_password` decrypt PBES2 PKCS#8 keys
+  (PBKDF2-HMAC-SHA1/SHA-2 or scrypt with AES-CBC) once for both TLS backends.
+  Legacy `DEK-Info` PEM encryption is rejected with `InvalidArgument`.
 
 ### Changed
 
