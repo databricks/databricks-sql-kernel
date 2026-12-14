@@ -323,6 +323,7 @@ impl Session {
         // reqwest silently ignores the identity for `http://` and sends the
         // bearer credential in cleartext.
         validate_mtls_endpoint_scheme(&config)?;
+        validate_mtls_client_identity_pair(&config)?;
         let client_key_pem = prepare_mtls_client_key(&config, client_key_password)?;
 
         // Install the tracing subscriber from the caller's LoggingConfig —
@@ -1100,6 +1101,25 @@ fn validate_mtls_endpoint_scheme(config: &SessionConfig) -> Result<()> {
     require_https_endpoint(config, "mTLS client identity")
 }
 
+/// Reject an incomplete identity before key preparation removes an unpaired
+/// private key from the internal HTTP configuration.
+fn validate_mtls_client_identity_pair(config: &SessionConfig) -> Result<()> {
+    match (
+        config.tls.client_cert_pem.is_some(),
+        config.tls.client_key_pem.is_some(),
+    ) {
+        (true, false) => Err(Error::invalid_argument().message(
+            "TlsConfig.client_cert_pem is set without client_key_pem; \
+             mTLS requires both the client certificate and its private key",
+        )),
+        (false, true) => Err(Error::invalid_argument().message(
+            "TlsConfig.client_key_pem is set without client_cert_pem; \
+             mTLS requires both the client certificate and its private key",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Prepare the mTLS key once before building any HTTP client. The public
 /// password is moved into a zeroizing temporary and removed from the session
 /// snapshot; the prepared PEM is also zeroized after the HTTP clients drop.
@@ -1788,6 +1808,46 @@ mod mtls_endpoint_tests {
                 error.message
             );
         }
+    }
+
+    #[tokio::test]
+    async fn session_open_rejects_key_without_certificate_before_dialing() {
+        let error = Session::open(config("https://127.0.0.1:1", false, true))
+            .await
+            .expect_err("a key without a certificate must fail before dialing");
+        assert_eq!(error.code, crate::kernel_error::ErrorCode::InvalidArgument);
+        assert!(
+            error
+                .message
+                .contains("client_key_pem is set without client_cert_pem"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("Failed to construct HTTP client"),
+            "the pairing error must precede HTTP client construction: {}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn session_open_rejects_certificate_without_key_before_dialing() {
+        let error = Session::open(config("https://127.0.0.1:1", true, false))
+            .await
+            .expect_err("a certificate without a key must fail before dialing");
+        assert_eq!(error.code, crate::kernel_error::ErrorCode::InvalidArgument);
+        assert!(
+            error
+                .message
+                .contains("client_cert_pem is set without client_key_pem"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("Failed to construct HTTP client"),
+            "the pairing error must precede HTTP client construction: {}",
+            error.message
+        );
     }
 
     #[tokio::test]

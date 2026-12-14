@@ -25,6 +25,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
+- **Breaking (Rust API):** `client::http::TlsConfig::from_public` is now crate-private, and `client_key_pem` accepts only prepared zeroizing PEM bytes.
 - Federation exchange now occurs on the first authenticated request rather than
   during preflight. Synchronous federation returns an error rather than skipping
   exchange when a current-thread runtime cannot drive it; use async headers there.
