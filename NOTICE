@@ -81,6 +81,11 @@ Project URL: https://github.com/Keats/jsonwebtoken
 Copyright: Copyright (c) 2015 Vincent Prouillet
 
 
+Package: libmimalloc-sys
+Project URL: https://github.com/purpleprotocol/mimalloc_rust
+Copyright: Copyright 2019 Octavian Oncescu; Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen
+
+
 Package: log
 Project URL: https://github.com/rust-lang/log
 Copyright: Copyright (c) 2014 The Rust Project Developers
@@ -89,6 +94,11 @@ Copyright: Copyright (c) 2014 The Rust Project Developers
 Package: lz4_flex
 Project URL: https://github.com/pseitz/lz4_flex
 Copyright: Copyright (c) 2020 Pascal Seitz
+
+
+Package: mimalloc
+Project URL: https://github.com/purpleprotocol/mimalloc_rust
+Copyright: Copyright 2019 Octavian Oncescu
 
 
 Package: napi

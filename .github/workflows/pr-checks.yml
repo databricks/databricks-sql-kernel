@@ -253,6 +253,9 @@ jobs:
         # versa.
         run: cargo clippy -p databricks-sql-kernel --no-default-features --features tls-rustls --all-targets -- -D warnings
 
+      - name: Unit tests (tls-rustls, mimalloc)
+        run: cargo test -p databricks-sql-kernel --no-default-features --features tls-rustls,mimalloc --lib
+
       - name: Tests (tls-rustls)
         # reqwest's `-no-provider` features make a client built outside the kernel's
         # builder panic, so the whole suite runs under tls-rustls.
