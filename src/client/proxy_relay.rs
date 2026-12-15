@@ -21,8 +21,9 @@
 //! fresh token on a blocking thread and forwards the `CONNECT` to the real
 //! proxy with `Proxy-Authorization: Negotiate <token>` in place of the relay
 //! credential. After a 2xx it copies bytes both ways; TLS stays end to end.
-//! The relay never retries and has no timeout of its own: reqwest's connect
-//! timeout bounds the caller's handshake. It stops, together with its
+//! The relay never retries. It bounds each handshake with the proxy by the
+//! session's connect timeout, the same timeout reqwest applies to the caller's
+//! handshake with the relay. It stops, together with its
 //! in-flight connections, when it is dropped.
 
 use super::http::ProxyConfig as HttpProxyConfig;
@@ -72,6 +73,7 @@ struct Relay {
     credential: String,
     upstream_host: String,
     upstream_port: u16,
+    connect_timeout: std::time::Duration,
 }
 
 impl ProxyRelay {
@@ -81,6 +83,7 @@ impl ProxyRelay {
         runtime: &tokio::runtime::Handle,
         source: NegotiateSource,
         proxy_url: &str,
+        connect_timeout: std::time::Duration,
     ) -> Result<Arc<Self>> {
         let url = reqwest::Url::parse(proxy_url).map_err(|e| {
             Error::invalid_argument().message(format!("Negotiate proxy URL is invalid: {e}"))
@@ -121,6 +124,7 @@ impl ProxyRelay {
             credential,
             upstream_host,
             upstream_port,
+            connect_timeout,
         });
         let task = runtime.spawn(serve(listener, relay));
         debug!("Negotiate proxy relay listening on 127.0.0.1:{port}");
@@ -180,66 +184,22 @@ async fn handle(mut downstream: TcpStream, relay: &Relay) {
         return;
     }
 
-    let source = relay.source.clone();
-    let token = match tokio::task::spawn_blocking(move || source.header()).await {
-        Ok(Ok(token)) => token,
-        Ok(Err(e)) => {
-            // The message names the Kerberos or callback reason, never token bytes.
-            warn!(
-                "Negotiate proxy relay: no token for CONNECT {}: {}",
-                request.target, e.message
-            );
-            reply(&mut downstream, 407).await;
-            return;
-        }
-        Err(e) => {
-            warn!("Negotiate proxy relay: token task failed: {e}");
-            reply(&mut downstream, 500).await;
-            return;
-        }
-    };
-    let Ok(token) = token.to_str() else {
-        reply(&mut downstream, 500).await;
-        return;
-    };
-
-    let mut upstream =
-        match TcpStream::connect((relay.upstream_host.as_str(), relay.upstream_port)).await {
-            Ok(upstream) => upstream,
-            Err(e) => {
+    let (mut upstream, tunnel_data) =
+        match tokio::time::timeout(relay.connect_timeout, open_tunnel(&request, relay)).await {
+            Ok(Ok(tunnel)) => tunnel,
+            Ok(Err(status)) => {
+                reply(&mut downstream, status).await;
+                return;
+            }
+            Err(_) => {
                 warn!(
-                    "Negotiate proxy relay: cannot connect to the proxy {}:{}: {e}",
-                    relay.upstream_host, relay.upstream_port
+                    "Negotiate proxy relay: CONNECT {} timed out after {:?}",
+                    request.target, relay.connect_timeout
                 );
-                reply(&mut downstream, 502).await;
+                reply(&mut downstream, 504).await;
                 return;
             }
         };
-    let forwarded = request.forward(token);
-    if upstream.write_all(forwarded.as_bytes()).await.is_err() {
-        reply(&mut downstream, 502).await;
-        return;
-    }
-    let Some((response, tunnel_data)) = read_head(&mut upstream).await else {
-        warn!(
-            "Negotiate proxy relay: the proxy closed CONNECT {} without a response",
-            request.target
-        );
-        reply(&mut downstream, 502).await;
-        return;
-    };
-    let Some(status) = parse_status(&response) else {
-        reply(&mut downstream, 502).await;
-        return;
-    };
-    if !(200..300).contains(&status) {
-        warn!(
-            "Negotiate proxy relay: the proxy answered CONNECT {} with {status}",
-            request.target
-        );
-        reply(&mut downstream, status).await;
-        return;
-    }
     if downstream
         .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
         .await
@@ -253,6 +213,61 @@ async fn handle(mut downstream: TcpStream, relay: &Relay) {
         return;
     }
     let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+}
+
+/// Create a token, connect to the proxy and send it the `CONNECT`. Returns
+/// the tunnel and any bytes read past the proxy's response head, or the
+/// status to answer the client with.
+async fn open_tunnel(
+    request: &Request<'_>,
+    relay: &Relay,
+) -> std::result::Result<(TcpStream, Vec<u8>), u16> {
+    let source = relay.source.clone();
+    let header = match tokio::task::spawn_blocking(move || source.header()).await {
+        Ok(Ok(header)) => header,
+        Ok(Err(e)) => {
+            // The message names the Kerberos or callback reason, never token bytes.
+            warn!(
+                "Negotiate proxy relay: no token for CONNECT {}: {}",
+                request.target, e.message
+            );
+            return Err(407);
+        }
+        Err(e) => {
+            warn!("Negotiate proxy relay: token task failed: {e}");
+            return Err(500);
+        }
+    };
+    let token = header.to_str().map_err(|_| 500_u16)?;
+    let mut upstream = TcpStream::connect((relay.upstream_host.as_str(), relay.upstream_port))
+        .await
+        .map_err(|e| {
+            warn!(
+                "Negotiate proxy relay: cannot connect to the proxy {}:{}: {e}",
+                relay.upstream_host, relay.upstream_port
+            );
+            502_u16
+        })?;
+    upstream
+        .write_all(request.forward(token).as_bytes())
+        .await
+        .map_err(|_| 502_u16)?;
+    let Some((response, tunnel_data)) = read_head(&mut upstream).await else {
+        warn!(
+            "Negotiate proxy relay: the proxy closed CONNECT {} without a response",
+            request.target
+        );
+        return Err(502);
+    };
+    let status = parse_status(&response).ok_or(502_u16)?;
+    if !(200..300).contains(&status) {
+        warn!(
+            "Negotiate proxy relay: the proxy answered CONNECT {} with {status}",
+            request.target
+        );
+        return Err(status);
+    }
+    Ok((upstream, tunnel_data))
 }
 
 /// A `CONNECT` request head: `<method> <target> <version>` and its headers.

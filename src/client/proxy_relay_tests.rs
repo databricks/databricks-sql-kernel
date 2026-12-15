@@ -179,6 +179,7 @@ async fn relay_for(proxy: &StubProxy, calls: &Arc<AtomicUsize>) -> Arc<ProxyRela
         &tokio::runtime::Handle::current(),
         counting_source(calls),
         &proxy.url,
+        Duration::from_secs(30),
     )
     .await
     .unwrap()
@@ -417,4 +418,52 @@ async fn volume_get_goes_through_the_relay_with_its_own_token() {
     assert!(!seen
         .origin_headers
         .contains(&"proxy-authorization".to_string()));
+}
+
+#[tokio::test]
+async fn bypass_hosts_connect_directly() {
+    let proxy = StubProxy::start(200, None).await;
+    let (origin, direct_hits) = direct_origin().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let relay = relay_for(&proxy, &calls).await;
+    let mut config = client_config(&relay);
+    config.proxy = relay.proxy_config(Some("127.0.0.1".to_string()));
+    let client = DatabricksHttpClient::with_default_retry(config).unwrap();
+    // The origin closes each connection at once; only where it went matters.
+    let _ = client.inner().get(&origin).send().await;
+    assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+    assert!(proxy.seen.lock().unwrap().connects.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn stalled_proxy_handshake_times_out() {
+    // Accepts every connection and never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let relay = ProxyRelay::start(
+        &tokio::runtime::Handle::current(),
+        counting_source(&calls),
+        &url,
+        Duration::from_millis(200),
+    )
+    .await
+    .unwrap();
+    let credential = base64::engine::general_purpose::STANDARD
+        .encode(format!("{RELAY_USER}:{}", relay.password));
+    let connect = format!(
+        "CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\
+         Proxy-Authorization: Basic {credential}\r\n\r\n"
+    );
+    let response = tokio::time::timeout(Duration::from_secs(5), raw_request(&relay, &connect))
+        .await
+        .expect("the relay must answer within its connect timeout");
+    assert!(response.starts_with("HTTP/1.1 504 "), "{response:?}");
 }

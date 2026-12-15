@@ -1239,7 +1239,8 @@ async fn start_negotiate_relay(
     }
     // `resolve` accepted the URL, so it is set.
     let url = proxy.url.as_deref().unwrap_or_default();
-    let relay = crate::client::proxy_relay::ProxyRelay::start(runtime, source, url).await?;
+    let relay =
+        crate::client::proxy_relay::ProxyRelay::start(runtime, source, url, timeout).await?;
     http_config.proxy = relay.proxy_config(proxy.bypass_hosts.clone());
     Ok(Some(relay))
 }
