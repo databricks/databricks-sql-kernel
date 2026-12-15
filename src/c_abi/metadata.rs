@@ -152,6 +152,14 @@ struct MetadataOperation {
 
 impl Drop for MetadataOperation {
     fn drop(&mut self) {
+        // Closing a pending operation cancels it, as cancel does, so a result
+        // the task stores afterwards is reported as cancelled.
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, MetadataState::Pending) {
+                *state = MetadataState::Cancelled(metadata_cancelled_error());
+            }
+        }
         self.task.abort();
     }
 }
@@ -265,8 +273,8 @@ where
                             discarded = Some(outcome);
                         }
                     }
-                    // A local cancel won, so the host sees Cancelled; report the
-                    // unread result the same way.
+                    // A local cancel or close won, so the host sees Cancelled;
+                    // report the unread result the same way.
                     if let Some(MetadataState::Succeeded(Some(mut stream))) = discarded {
                         stream.abandon_telemetry(&metadata_cancelled_error());
                     }
