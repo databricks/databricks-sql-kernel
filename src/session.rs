@@ -222,8 +222,8 @@ impl SessionInner {
         );
     }
 
-    /// Close a terminal metadata statement whose caller went away before a
-    /// result stream took ownership of it.
+    /// Close a metadata statement that no result stream will own, because its
+    /// caller went away or reading its result failed.
     pub(crate) fn dispatch_abandoned_close(&self, statement_id: String) {
         self.statement_cleanup.dispatch(
             &self.runtime_handle,

@@ -500,8 +500,9 @@ pub struct Metadata {
     session: Arc<SessionInner>,
 }
 
-/// Finalizes metadata telemetry as cancelled when a metadata future is dropped
-/// before reaching `finish_metadata_call`.
+/// Finalizes metadata telemetry when a metadata future is dropped before
+/// reaching `finish_metadata_call`: as cancelled, or as an internal error when a
+/// panic is unwinding the future.
 struct MetadataTelemetryGuard(Option<StatementTelemetry>);
 
 impl std::ops::Deref for MetadataTelemetryGuard {
@@ -515,8 +516,12 @@ impl std::ops::Deref for MetadataTelemetryGuard {
 impl Drop for MetadataTelemetryGuard {
     fn drop(&mut self) {
         if let Some(telemetry) = self.0.take() {
-            let cancelled = Error::cancelled().message("Metadata operation canceled");
-            telemetry.finalize(Some(&cancelled));
+            let error = if std::thread::panicking() {
+                Error::internal().message("panic in metadata operation")
+            } else {
+                Error::cancelled().message("Metadata operation canceled")
+            };
+            telemetry.finalize(Some(&error));
         }
     }
 }

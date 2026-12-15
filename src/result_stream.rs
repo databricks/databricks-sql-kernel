@@ -561,8 +561,8 @@ impl ResultStreamTelemetry {
 pub(crate) struct StatementCloseGuard {
     session: Arc<SessionInner>,
     statement_id: String,
-    /// Close on drop through the session's bounded cleanup, because the
-    /// execute holding this guard was abandoned.
+    /// Close on drop through the session's bounded cleanup. Cleared once a
+    /// result stream owns the statement, whose close keeps the direct spawn.
     bounded: bool,
 }
 
@@ -571,17 +571,15 @@ impl StatementCloseGuard {
         (!statement_id.is_empty()).then_some(Self {
             session,
             statement_id,
-            bounded: false,
+            bounded: true,
         })
     }
 
-    /// Guard for an execute in flight: dropped before it is disarmed means the
-    /// caller went away, so the close goes through the session's bounded cleanup.
-    pub(crate) fn for_execute(session: Arc<SessionInner>, statement_id: String) -> Option<Self> {
-        Self::new(session, statement_id).map(|mut guard| {
-            guard.bounded = true;
-            guard
-        })
+    /// Hand the statement to a result stream: dropping the stream is its
+    /// ordinary close, not abandonment cleanup.
+    fn owned_by_stream(mut self) -> Self {
+        self.bounded = false;
+        self
     }
 
     /// Give up ownership without closing, once another handle owns the statement.
@@ -668,7 +666,7 @@ impl ResultStream {
     ) -> Result<Self> {
         let close_guard = StatementCloseGuard::new(session, statement_id);
         let mut stream = Self::from_reader(reader).await?;
-        stream.close_guard = close_guard;
+        stream.close_guard = close_guard.map(StatementCloseGuard::owned_by_stream);
         Ok(stream)
     }
 
@@ -731,6 +729,15 @@ impl ResultStream {
         let metrics = self.reader_metrics();
         if let Some(telemetry) = &mut self.telemetry {
             telemetry.finish(metrics, error, true);
+        }
+    }
+
+    /// Finalize telemetry with `error` for a stream that will be dropped
+    /// unread, without stamping consumption latency.
+    pub(crate) fn abandon_telemetry(&mut self, error: &Error) {
+        let metrics = self.reader_metrics();
+        if let Some(telemetry) = &mut self.telemetry {
+            telemetry.finish(metrics, Some(error), false);
         }
     }
 

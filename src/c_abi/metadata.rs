@@ -265,7 +265,11 @@ where
                             discarded = Some(outcome);
                         }
                     }
-                    drop(discarded);
+                    // A local cancel won, so the host sees Cancelled; report the
+                    // unread result the same way.
+                    if let Some(MetadataState::Succeeded(Some(mut stream))) = discarded {
+                        stream.abandon_telemetry(&metadata_cancelled_error());
+                    }
                 });
                 ptr::write(
                     out,
@@ -279,8 +283,8 @@ where
 
 /// Poll a metadata operation without waiting. Pending and Succeeded return
 /// Success; Failed and Cancelled return their error code and populate the
-/// calling thread's last-error slot on every poll (SQLSTATE HY008 for
-/// Cancelled).
+/// calling thread's last-error slot on every poll. A local cancel reports
+/// SQLSTATE HY008; a server-side cancel keeps the server's error.
 ///
 /// # Safety
 /// `op` must be a live metadata operation; `out` must be writable. Close must
