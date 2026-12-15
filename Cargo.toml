@@ -266,8 +266,9 @@ tls-rustls = [
 # GSSAPI headers (`libkrb5-dev` on Debian/Ubuntu) and libclang, because
 # `libgssapi` generates its bindings at build time.
 proxy-negotiate = ["dep:libgssapi", "dep:cross-krb5"]
-# Covers Rust allocations only. C dependencies keep the libc allocator.
-# mimalloc uses initial-exec TLS, so enable this only in builds linked into an executable.
+# Sets the Rust global allocator, so it conflicts with any other `#[global_allocator]`
+# in the final binary. C dependencies keep the libc allocator. mimalloc uses
+# initial-exec TLS, so enable this only in builds linked into an executable.
 mimalloc = ["dep:mimalloc"]
 
 [lib]
