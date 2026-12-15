@@ -25,6 +25,8 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 - **C ABI:** External authentication can opt into native token federation with
   `kernel_session_config_set_auth_external_federation`.
+- Optional `mimalloc` Cargo feature (off by default) that makes mimalloc the
+  Rust global allocator.
 
 ### Changed
 
