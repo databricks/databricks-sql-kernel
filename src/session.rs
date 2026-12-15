@@ -70,7 +70,9 @@ use crate::metadata_v0::Metadata;
 use crate::reader::ResultReaderFactory;
 use crate::statement::executed_async::ExecutedAsyncStatement;
 use crate::statement::mutable::Statement;
-use crate::statement::timeout::TimeoutCleanupManager;
+use crate::statement::timeout::{
+    CleanupAction, StatementCleanupManager, ABANDONED_METADATA_CLEANUP,
+};
 use crate::telemetry::{DriverSystemConfiguration, OperationType, TelemetryRuntime};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -110,8 +112,9 @@ pub(crate) struct SessionInner {
     /// (e.g. the [`Drop`] impl below).
     runtime_handle: tokio::runtime::Handle,
 
-    /// Admission control for timeout cleanup.
-    timeout_cleanup: TimeoutCleanupManager,
+    /// Admission control for detached statement cleanup, shared with the
+    /// transport.
+    statement_cleanup: StatementCleanupManager,
 
     /// Tracing span tagged with `session_id`. Every public method
     /// enters this span via `let _g = self.inner.log_span.enter();`
@@ -216,10 +219,24 @@ impl SessionInner {
     }
 
     pub(crate) fn dispatch_timeout_cleanup(&self, statement_id: Option<String>) {
-        self.timeout_cleanup.dispatch(
+        self.statement_cleanup.dispatch(
             &self.runtime_handle,
             Arc::clone(&self.transport),
             statement_id,
+            CleanupAction::CancelAndClose,
+            "client query timeout",
+        );
+    }
+
+    /// Close a metadata statement that no result stream will own, because its
+    /// caller went away or reading its result failed.
+    pub(crate) fn dispatch_abandoned_close(&self, statement_id: String) {
+        self.statement_cleanup.dispatch(
+            &self.runtime_handle,
+            Arc::clone(&self.transport),
+            Some(statement_id),
+            CleanupAction::Close,
+            ABANDONED_METADATA_CLEANUP,
         );
     }
 
@@ -459,6 +476,8 @@ impl Session {
             runtime_handle.clone(),
         );
         sea.set_reader_factory(reader_factory, runtime_handle.clone());
+        let statement_cleanup = StatementCleanupManager::default();
+        sea.set_statement_cleanup(statement_cleanup.clone());
         let transport: Arc<dyn Transport> = sea;
 
         // 4. Mint the session on the server.
@@ -528,7 +547,7 @@ impl Session {
                 session_id: session_info.session_id,
                 config,
                 runtime_handle,
-                timeout_cleanup: TimeoutCleanupManager::default(),
+                statement_cleanup,
                 log_span,
                 telemetry,
                 feature_flags,
@@ -3712,11 +3731,23 @@ mod is_open_tests {
             .expect("stream exhausted")
             .is_none());
         drop(stream);
+        // Dropping a pending metadata future before completion still finalizes
+        // its telemetry event as Cancelled.
+        let metadata = session.metadata();
+        tokio::select! {
+            biased;
+            _ = metadata.list_catalogs() => panic!("dropped probe should not complete"),
+            _ = std::future::ready(()) => {}
+        }
         session.close().await.expect("close succeeds");
 
-        let metadata_log = exported_logs(&exporter)
-            .into_iter()
-            .find(|log| operation_type(log) == Some("LIST_CATALOGS"))
+        let logs = exported_logs(&exporter);
+        let metadata_log = logs
+            .iter()
+            .find(|log| {
+                operation_type(log) == Some("LIST_CATALOGS")
+                    && log["entry"]["sql_driver_log"].get("error_info").is_none()
+            })
             .expect("metadata event exported");
         let sql_log = &metadata_log["entry"]["sql_driver_log"];
         assert_eq!(
@@ -3732,6 +3763,13 @@ mod is_open_tests {
         assert!(
             sql_log.get("error_info").is_none(),
             "successful metadata call should not export error telemetry"
+        );
+        assert!(
+            logs.iter().any(|log| {
+                operation_type(log) == Some("LIST_CATALOGS")
+                    && log["entry"]["sql_driver_log"]["error_info"]["error_name"] == "Cancelled"
+            }),
+            "dropped pending metadata call should export Cancelled telemetry"
         );
     }
 
