@@ -9,6 +9,8 @@ cadences and may not move in lockstep with the crate.
 ## [Unreleased]
 
 ### Added
+- Optional `mimalloc` Cargo feature (off by default) that makes mimalloc the
+  Rust global allocator.
 
 ### Changed
 

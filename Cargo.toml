@@ -170,6 +170,7 @@ zeroize = "1.9"                                                                 
 # jsonwebtoken ships a ring-backed 10.x.
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] } # JWT signing (RS256/384/512, PS256/384/512, ES256/384); use_pem = PEM key loading (adds pem + simple_asn1, no TLS)
 pkcs8 = { version = "0.10", features = ["encryption", "pem", "std"] }            # PKCS#8 PEM parsing + PBES2 passphrase decryption
+mimalloc = { version = "0.1.52", optional = true }
 
 # Windows CryptoAPI for TLS certificate revocation (`src/client/tls_revocation.rs`).
 # `windows-sys` is already in the lock file; no new packages.
@@ -265,6 +266,9 @@ tls-rustls = [
 # GSSAPI headers (`libkrb5-dev` on Debian/Ubuntu) and libclang, because
 # `libgssapi` generates its bindings at build time.
 proxy-negotiate = ["dep:libgssapi", "dep:cross-krb5"]
+# Covers Rust allocations only. C dependencies keep the libc allocator.
+# mimalloc uses initial-exec TLS, so enable this only in builds linked into an executable.
+mimalloc = ["dep:mimalloc"]
 
 [lib]
 name = "databricks_sql_kernel"
