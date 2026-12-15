@@ -75,8 +75,10 @@ cancellation, Arrow result streaming, and ADBC metadata operations such as
 optional C interface and native Rust asynchronous submission and polling.
 
 Transaction control is opt-in through
-`adbc.databricks.ignore_transactions="false"`. Connections start with
-autocommit enabled; disable it before using `commit()` and `rollback()`.
+`adbc.databricks.ignore_transactions="false"` (default: `"true"`). Disabling
+autocommit under the default policy returns `NotImplemented`; `commit()` and
+`rollback()` with autocommit enabled (the initial state) return `InvalidState`
+under either policy.
 
 Partitioned execution, statistics, and progress reporting are not currently
 implemented.

@@ -230,9 +230,6 @@ impl adbc_core::Optionable for Connection {
         match key {
             OptionConnection::AutoCommit => {
                 let requested = bool::try_from(value)?;
-                if self.session()?.autocommit() == requested {
-                    return Ok(());
-                }
                 self.runtime
                     .block_on_safe(self.session()?.set_autocommit(requested))
                     .map_err(map_kernel_error)?;
@@ -440,7 +437,6 @@ mod tests {
                 let database = transaction_database(&server, ignored).await;
                 let mut connection = database.new_connection().unwrap();
                 assert_eq!(autocommit(&connection), "true");
-                connection.set_option(AutoCommit, true.into()).unwrap();
                 assert_eq!(
                     connection.commit().unwrap_err().status,
                     Status::InvalidState
@@ -450,6 +446,7 @@ mod tests {
                     Status::InvalidState
                 );
                 if ignored != Some(false) {
+                    connection.set_option(AutoCommit, true.into()).unwrap();
                     assert_eq!(
                         connection
                             .set_option(AutoCommit, false.into())
@@ -467,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn transaction_hooks_preserve_state_on_errors_and_skip_repeated_settings() {
+    fn transaction_hooks_forward_repeated_settings_and_preserve_cache_on_errors() {
         let runtime = RuntimeHandle::create().unwrap();
         runtime.block_on(async {
             let server = MockServer::start().await;
@@ -477,6 +474,20 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200))
                 .mount(&server)
                 .await;
+            let succeeded = ResponseTemplate::new(200).set_body_json(json!({
+                "statement_id": "stmt-txn", "status": {"state": "SUCCEEDED"},
+                "manifest": {
+                    "format": "ARROW_STREAM",
+                    "schema": {"column_count": 0, "columns": []},
+                    "total_chunk_count": 0
+                }
+            }));
+            let failed = ResponseTemplate::new(200).set_body_json(json!({
+                "statement_id": "stmt-txn",
+                "status": {"state": "FAILED", "sql_state": "25000", "error": {
+                    "error_code": "INVALID_STATE", "message": "transaction mode change rejected"
+                }}
+            }));
             let mut connection = database.new_connection().unwrap();
             for requested in [false, true] {
                 let sql = if requested {
@@ -487,12 +498,7 @@ mod tests {
                 let rejected = Mock::given(method("POST"))
                     .and(path("/api/2.0/sql/statements"))
                     .and(body_partial_json(json!({"statement": sql})))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                        "statement_id": "stmt-txn",
-                        "status": {"state": "FAILED", "sql_state": "25001", "error": {
-                            "error_code": "INVALID_STATE", "message": "transaction mode change rejected"
-                        }}
-                    })))
+                    .respond_with(failed.clone())
                     .expect(1)
                     .mount_as_scoped(&server)
                     .await;
@@ -500,51 +506,142 @@ mod tests {
                     .set_option(AutoCommit, requested.into())
                     .unwrap_err();
                 assert_eq!(error.status, Status::InvalidState);
-                assert_eq!(error.sqlstate, (*b"25001").map(|byte| byte as std::ffi::c_char));
+                assert_eq!(
+                    error.sqlstate,
+                    (*b"25000").map(|byte| byte as std::ffi::c_char)
+                );
+                assert!(error.message.contains("transaction mode change rejected"));
                 assert_eq!(autocommit(&connection), (!requested).to_string());
                 drop(rejected);
 
                 let accepted = Mock::given(method("POST"))
                     .and(path("/api/2.0/sql/statements"))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                        "statement_id": "stmt-txn", "status": {"state": "SUCCEEDED"},
-                        "manifest": {
-                            "format": "ARROW_STREAM",
-                            "schema": {"column_count": 0, "columns": []},
-                            "total_chunk_count": 0
-                        }
-                    })))
-                    .expect(if requested { 1 } else { 3 })
+                    .and(body_partial_json(json!({"statement": sql})))
+                    .respond_with(succeeded.clone())
+                    .expect(1)
                     .mount_as_scoped(&server)
                     .await;
-                connection
-                    .set_option(AutoCommit, requested.into())
-                    .unwrap();
-                connection
-                    .set_option(AutoCommit, requested.into())
-                    .unwrap();
+                connection.set_option(AutoCommit, requested.into()).unwrap();
                 assert_eq!(autocommit(&connection), requested.to_string());
+                drop(accepted);
+
+                let repeated = Mock::given(method("POST"))
+                    .and(path("/api/2.0/sql/statements"))
+                    .and(body_partial_json(json!({"statement": sql})))
+                    .respond_with(if requested {
+                        succeeded.clone()
+                    } else {
+                        failed.clone()
+                    })
+                    .expect(1)
+                    .mount_as_scoped(&server)
+                    .await;
+                let result = connection.set_option(AutoCommit, requested.into());
+                if requested {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.status, Status::InvalidState);
+                    assert_eq!(
+                        error.sqlstate,
+                        (*b"25000").map(|byte| byte as std::ffi::c_char)
+                    );
+                }
+                assert_eq!(autocommit(&connection), requested.to_string());
+                drop(repeated);
+
                 if !requested {
-                    connection.commit().unwrap();
-                    assert_eq!(autocommit(&connection), "false");
+                    let transaction_ends = Mock::given(method("POST"))
+                        .and(path("/api/2.0/sql/statements"))
+                        .respond_with(succeeded.clone())
+                        .expect(2)
+                        .mount_as_scoped(&server)
+                        .await;
                     connection.rollback().unwrap();
                     assert_eq!(autocommit(&connection), "false");
+                    connection.commit().unwrap();
+                    assert_eq!(autocommit(&connection), "false");
+                    drop(transaction_ends);
                 }
-                drop(accepted);
             }
-            let sql: Vec<String> = server.received_requests().await.unwrap().iter()
+            let sql: Vec<String> = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
                 .filter(|request| {
                     request.method == "POST" && request.url.path() == "/api/2.0/sql/statements"
                 })
                 .map(|request| {
                     request.body_json::<serde_json::Value>().unwrap()["statement"]
-                        .as_str().unwrap().to_owned()
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
                 })
                 .collect();
-            assert_eq!(sql, [
-                "SET AUTOCOMMIT = FALSE", "SET AUTOCOMMIT = FALSE", "COMMIT", "ROLLBACK",
-                "SET AUTOCOMMIT = TRUE", "SET AUTOCOMMIT = TRUE"
-            ]);
+            assert_eq!(
+                sql,
+                [
+                    "SET AUTOCOMMIT = FALSE",
+                    "SET AUTOCOMMIT = FALSE",
+                    "SET AUTOCOMMIT = FALSE",
+                    "ROLLBACK",
+                    "COMMIT",
+                    "SET AUTOCOMMIT = TRUE",
+                    "SET AUTOCOMMIT = TRUE",
+                    "SET AUTOCOMMIT = TRUE"
+                ]
+            );
+            drop(connection);
+            server.verify().await;
+        });
+    }
+
+    #[test]
+    fn malformed_set_response_preserves_cache_and_still_dispatches_reset() {
+        let runtime = RuntimeHandle::create().unwrap();
+        runtime.block_on(async {
+            let server = MockServer::start().await;
+            let database = transaction_database(&server, Some(false)).await;
+            let mut connection = database.new_connection().unwrap();
+            let malformed = Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .and(body_partial_json(
+                    json!({"statement": "SET AUTOCOMMIT = FALSE"}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let error = connection.set_option(AutoCommit, false.into()).unwrap_err();
+            assert_eq!(error.status, Status::InvalidData);
+            assert!(error.message.contains("Failed to parse execute response"));
+            assert_eq!(autocommit(&connection), "true");
+            drop(malformed);
+
+            Mock::given(method("DELETE"))
+                .and(path("/api/2.0/sql/statements/stmt-reset"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .and(body_partial_json(
+                    json!({"statement": "SET AUTOCOMMIT = TRUE"}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "statement_id": "stmt-reset", "status": {"state": "SUCCEEDED"},
+                    "manifest": {
+                        "format": "ARROW_STREAM",
+                        "schema": {"column_count": 0, "columns": []},
+                        "total_chunk_count": 0
+                    }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            connection.set_option(AutoCommit, true.into()).unwrap();
+            assert_eq!(autocommit(&connection), "true");
             drop(connection);
             server.verify().await;
         });
