@@ -37,6 +37,15 @@ Project URL: https://github.com/chronotope/chrono-tz
 Copyright: Copyright (c) 2016-2024 Benjamin Sago & the chronotope maintainers
 
 
+Package: libgssapi (optional, `proxy-negotiate` feature on Unix; links MIT Kerberos `libgssapi_krb5` on Linux and GSS.framework on macOS)
+Project URL: https://github.com/estokes/libgssapi
+Copyright: Copyright libgssapi Authors.
+
+Package: cross-krb5 (optional, `proxy-negotiate` feature on Windows; uses SSPI)
+Project URL: https://github.com/estokes/cross-krb5
+Copyright: Copyright cross-krb5 Authors.
+
+
 Package: dashmap
 Project URL: https://github.com/xacrimon/dashmap
 Copyright: Copyright (c) 2025 Joel Wejdenstål

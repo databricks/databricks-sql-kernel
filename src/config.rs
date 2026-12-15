@@ -1168,6 +1168,10 @@ pub struct ProxyConfig {
     /// (e.g. `"localhost,*.internal.corp,.example.com"`). Only applied
     /// when [`url`](Self::url) is set.
     pub bypass_hosts: Option<String>,
+
+    /// Proxy authentication scheme. [`ProxyAuth::Default`] keeps Basic
+    /// credentials (from [`username`](Self::username) or the URL) or none.
+    pub auth: ProxyAuth,
 }
 
 impl std::fmt::Debug for ProxyConfig {
@@ -1180,7 +1184,78 @@ impl std::fmt::Debug for ProxyConfig {
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("bypass_hosts", &self.bypass_hosts)
+            .field("auth", &self.auth)
             .finish()
+    }
+}
+
+/// How the kernel authenticates to the HTTP proxy in [`ProxyConfig::url`].
+///
+/// The Negotiate variants send `Proxy-Authorization: Negotiate <token>` on
+/// each `CONNECT` to the proxy, with a fresh token for every new proxy
+/// connection, and never to the server. They need an `http://` proxy URL and
+/// no Basic credentials. `Session::open` creates one token first and fails
+/// with `Unauthenticated` when it cannot. A proxy 407 fails the request.
+/// Negotiate never falls back to Basic, a direct connection or an
+/// environment proxy.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub enum ProxyAuth {
+    /// Basic credentials from the URL or `username` / `password`, or none.
+    #[default]
+    Default,
+    /// Kerberos with the ambient credentials (the credential cache, or the
+    /// Windows logon session). The target is `<service>@<host>`, by default
+    /// `HTTP@<proxy host>`, or `<service>/<host>@<realm>` when `realm` is set.
+    /// Requires the `proxy-negotiate` cargo feature.
+    Negotiate {
+        /// Service part of the target name. Default `HTTP`.
+        service: Option<String>,
+        /// Host part of the target name. Default: the proxy URL's host.
+        host: Option<String>,
+        /// Realm of the target name. Default: the Kerberos default realm.
+        realm: Option<String>,
+    },
+    /// Tokens from a caller callback (the Python binding). Needs no cargo
+    /// feature.
+    NegotiateCallback(NegotiateTokenCallback),
+}
+
+impl std::fmt::Debug for ProxyAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProxyAuth::Default => f.write_str("Default"),
+            ProxyAuth::Negotiate {
+                service,
+                host,
+                realm,
+            } => f
+                .debug_struct("Negotiate")
+                .field("service", service)
+                .field("host", host)
+                .field("realm", realm)
+                .finish(),
+            ProxyAuth::NegotiateCallback(_) => f.write_str("NegotiateCallback"),
+        }
+    }
+}
+
+/// Callback returning one raw (not base64) Kerberos or SPNEGO token for the
+/// proxy. It is called on a blocking thread for every new proxy connection,
+/// possibly concurrently, and must return a new token each time. An `Err` or
+/// an empty token fails that connection. The message must not contain token
+/// bytes.
+#[derive(Clone)]
+pub struct NegotiateTokenCallback(
+    pub(crate) std::sync::Arc<dyn Fn() -> std::result::Result<Vec<u8>, String> + Send + Sync>,
+);
+
+impl NegotiateTokenCallback {
+    /// Wrap a token-producing closure.
+    pub fn new(
+        f: impl Fn() -> std::result::Result<Vec<u8>, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(f))
     }
 }
 
