@@ -1335,16 +1335,17 @@ KernelStatusCode kernel_metadata_submit_procedure_columns(kernel_session_t* sess
                                                           kernel_metadata_operation_t** out);
 
 /* Poll without waiting. Pending and Succeeded return Success. Failed and
- * Cancelled return their error code and set the polling thread's last error
- * (SQLSTATE HY008 for Cancelled). Safe to call concurrently with cancel. */
+ * Cancelled return their error code and set the polling thread's last error.
+ * Cancelled covers a local cancel (SQLSTATE HY008) and a server-side cancel,
+ * which keeps the server's error. Safe to call concurrently with cancel. */
 KernelStatusCode kernel_metadata_operation_status(kernel_metadata_operation_t* op,
                                                   KernelStatementStatusKind* out);
 /* Transfer the owned lazy result stream once after status reports Succeeded.
  * The caller owns the returned stream and may drain and close it after closing
  * the operation (still before `kernel_session_close`). Pending or an
  * already-taken stream returns InvalidArgument. Failed and Cancelled return the
- * same code and last error as status (HY008 for Cancelled). Sets `*out` to NULL
- * on error when writable. */
+ * same code and last error as status. Sets `*out` to NULL on error when
+ * writable. */
 KernelStatusCode kernel_metadata_operation_get_result_stream(kernel_metadata_operation_t* op,
                                                              kernel_result_stream_t** out);
 /* Cancel a pending operation. Thread-safe with status polling and idempotent;

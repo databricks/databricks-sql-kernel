@@ -2718,6 +2718,29 @@ mod c_abi_operation {
     }
 
     #[test]
+    fn server_cancelled_metadata_reports_cancelled_with_the_server_error() {
+        let (rt, server, session) = start_c_abi();
+        rt.block_on(mount_execute_expecting_sql(
+            &server,
+            "SHOW CATALOGS",
+            json!({"statement_id": "stmt-test", "status": {"state": "CANCELED"}}).to_string(),
+        ));
+        unsafe {
+            let mut op = ptr::null_mut();
+            assert_eq!(
+                kernel_metadata_submit_list_catalogs(session.0, &mut op),
+                Code::Success
+            );
+            assert_eq!(await_terminal(op), (Status::Cancelled, Code::Cancelled));
+            // The server's diagnostics, not the local cancel's.
+            let error = last_error();
+            assert!(error.2.contains("Statement was canceled"), "{error:?}");
+            assert_eq!(assert_get_stream_err(op, Code::Cancelled), error);
+            assert_eq!(kernel_metadata_operation_close(op), Code::Success);
+        }
+    }
+
+    #[test]
     fn cancel_running_metadata_cancels_then_closes_the_known_statement() {
         let (rt, server, session) = start_c_abi();
         rt.block_on(mount_running(&server, "SHOW CATALOGS", "stmt-test"));

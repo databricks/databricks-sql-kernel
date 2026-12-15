@@ -31,7 +31,7 @@ use super::result::{into_raw_result_stream, kernel_result_stream_t};
 use super::session::kernel_session_t;
 use super::statement::KernelStatementStatusKind;
 use super::{block_on_ffi, catch_ffi, runtime, KernelStatusCode};
-use crate::kernel_error::{Error, Result};
+use crate::kernel_error::{Error, ErrorCode, Result};
 use crate::metadata_v0::{Identifier, LikePattern, Metadata};
 use crate::result_stream::ResultStream;
 use crate::session::Session;
@@ -141,7 +141,8 @@ enum MetadataState {
     Pending,
     Succeeded(Option<ResultStream>),
     Failed(Error),
-    Cancelled,
+    /// Cancelled locally or by the server; carries the error to report.
+    Cancelled(Error),
 }
 
 struct MetadataOperation {
@@ -235,6 +236,11 @@ where
                 let task = rt.spawn(async move {
                     let outcome = match AssertUnwindSafe(future).catch_unwind().await {
                         Ok(Ok(stream)) => MetadataState::Succeeded(Some(stream)),
+                        // A server-side cancel is a cancelled outcome, as it is for
+                        // async statements; keep its original diagnostics.
+                        Ok(Err(error)) if error.code == ErrorCode::Cancelled => {
+                            MetadataState::Cancelled(error)
+                        }
                         Ok(Err(error)) => MetadataState::Failed(error),
                         Err(panic) => {
                             let detail = super::panic_message(&panic);
@@ -306,9 +312,9 @@ pub unsafe extern "C" fn kernel_metadata_operation_status(
                 KernelStatementStatusKind::Failed,
                 store_and_code(error.clone()),
             ),
-            MetadataState::Cancelled => (
+            MetadataState::Cancelled(error) => (
                 KernelStatementStatusKind::Cancelled,
-                store_and_code(metadata_cancelled_error()),
+                store_and_code(error.clone()),
             ),
         };
         ptr::write(out, kind);
@@ -351,7 +357,7 @@ pub unsafe extern "C" fn kernel_metadata_operation_get_result_stream(
                     stream
                 }
                 MetadataState::Failed(error) => return store_and_code(error.clone()),
-                MetadataState::Cancelled => return store_and_code(metadata_cancelled_error()),
+                MetadataState::Cancelled(error) => return store_and_code(error.clone()),
             }
         };
         ptr::write(out, into_raw_result_stream(stream.schema(), stream));
@@ -377,7 +383,7 @@ pub unsafe extern "C" fn kernel_metadata_operation_cancel(
         };
         let mut state = op.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*state, MetadataState::Pending) {
-            *state = MetadataState::Cancelled;
+            *state = MetadataState::Cancelled(metadata_cancelled_error());
             op.task.abort();
         }
         KernelStatusCode::Success
