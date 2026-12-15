@@ -21,10 +21,10 @@
 //! fresh token on a blocking thread and forwards the `CONNECT` to the real
 //! proxy with `Proxy-Authorization: Negotiate <token>` in place of the relay
 //! credential. After a 2xx it copies bytes both ways; TLS stays end to end.
-//! The relay never retries. It bounds each handshake with the proxy by the
-//! session's connect timeout, the same timeout reqwest applies to the caller's
-//! handshake with the relay. It stops, together with its
-//! in-flight connections, when it is dropped.
+//! The relay never retries. It bounds the initial client request and each
+//! handshake with the proxy by the session's connect timeout, the same timeout
+//! reqwest applies to the caller's handshake with the relay. It stops, together
+//! with its in-flight connections, when it is dropped.
 
 use super::http::ProxyConfig as HttpProxyConfig;
 use super::proxy_negotiate::NegotiateSource;
@@ -168,7 +168,9 @@ async fn serve(listener: TcpListener, relay: Arc<Relay>) {
 }
 
 async fn handle(mut downstream: TcpStream, relay: &Relay) {
-    let Some((head, early_data)) = read_head(&mut downstream).await else {
+    let Ok(Some((head, early_data))) =
+        tokio::time::timeout(relay.connect_timeout, read_head(&mut downstream)).await
+    else {
         return;
     };
     let Some(request) = Request::parse(&head) else {

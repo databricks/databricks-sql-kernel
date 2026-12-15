@@ -437,6 +437,27 @@ async fn bypass_hosts_connect_directly() {
 }
 
 #[tokio::test]
+async fn idle_client_connection_is_closed() {
+    let proxy = StubProxy::start(200, None).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let relay = ProxyRelay::start(
+        &tokio::runtime::Handle::current(),
+        counting_source(&calls),
+        &proxy.url,
+        Duration::from_millis(200),
+    )
+    .await
+    .unwrap();
+    let mut socket = TcpStream::connect(("127.0.0.1", relay.port)).await.unwrap();
+    let mut byte = [0_u8; 1];
+    let bytes_read = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut byte))
+        .await
+        .expect("the relay must close idle connections within its connect timeout")
+        .unwrap();
+    assert_eq!(bytes_read, 0);
+}
+
+#[tokio::test]
 async fn stalled_proxy_handshake_times_out() {
     // Accepts every connection and never answers.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
