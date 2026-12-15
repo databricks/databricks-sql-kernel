@@ -501,7 +501,7 @@ impl Statement {
             self.last_valid = Some(valid.clone());
             self.last_closed = Some(Arc::clone(&closed));
             if self.abort_cleanup && !already_closed {
-                abort_close = StatementCloseGuard::new(
+                abort_close = StatementCloseGuard::for_execute(
                     Arc::clone(&self.session),
                     result.statement_id.clone(),
                 );

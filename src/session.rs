@@ -70,7 +70,9 @@ use crate::metadata_v0::Metadata;
 use crate::reader::ResultReaderFactory;
 use crate::statement::executed_async::ExecutedAsyncStatement;
 use crate::statement::mutable::Statement;
-use crate::statement::timeout::TimeoutCleanupManager;
+use crate::statement::timeout::{
+    CleanupAction, StatementCleanupManager, ABANDONED_METADATA_CLEANUP,
+};
 use crate::telemetry::{DriverSystemConfiguration, OperationType, TelemetryRuntime};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -110,8 +112,9 @@ pub(crate) struct SessionInner {
     /// (e.g. the [`Drop`] impl below).
     runtime_handle: tokio::runtime::Handle,
 
-    /// Admission control for timeout cleanup.
-    timeout_cleanup: TimeoutCleanupManager,
+    /// Admission control for detached statement cleanup, shared with the
+    /// transport.
+    statement_cleanup: StatementCleanupManager,
 
     /// Tracing span tagged with `session_id`. Every public method
     /// enters this span via `let _g = self.inner.log_span.enter();`
@@ -210,10 +213,24 @@ impl SessionInner {
     }
 
     pub(crate) fn dispatch_timeout_cleanup(&self, statement_id: Option<String>) {
-        self.timeout_cleanup.dispatch(
+        self.statement_cleanup.dispatch(
             &self.runtime_handle,
             Arc::clone(&self.transport),
             statement_id,
+            CleanupAction::CancelAndClose,
+            "client query timeout",
+        );
+    }
+
+    /// Close a terminal metadata statement whose caller went away before a
+    /// result stream took ownership of it.
+    pub(crate) fn dispatch_abandoned_close(&self, statement_id: String) {
+        self.statement_cleanup.dispatch(
+            &self.runtime_handle,
+            Arc::clone(&self.transport),
+            Some(statement_id),
+            CleanupAction::Close,
+            ABANDONED_METADATA_CLEANUP,
         );
     }
 
@@ -441,6 +458,8 @@ impl Session {
             runtime_handle.clone(),
         );
         sea.set_reader_factory(reader_factory, runtime_handle.clone());
+        let statement_cleanup = StatementCleanupManager::default();
+        sea.set_statement_cleanup(statement_cleanup.clone());
         let transport: Arc<dyn Transport> = sea;
 
         // 4. Mint the session on the server.
@@ -509,7 +528,7 @@ impl Session {
                 session_id: session_info.session_id,
                 config,
                 runtime_handle,
-                timeout_cleanup: TimeoutCleanupManager::default(),
+                statement_cleanup,
                 log_span,
                 telemetry,
                 feature_flags,

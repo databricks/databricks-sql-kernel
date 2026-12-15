@@ -46,7 +46,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 - Metadata calls close their server statements when they fail after the
   statement starts or when they are abandoned, including wildcard fan-out
-  siblings, primary-keys namespace lookups, and requests still in flight.
+  siblings, primary-keys namespace lookups, and requests still in flight. This
+  cleanup runs in the background under the same per-session limits as
+  query-timeout cleanup.
 
 
 ---

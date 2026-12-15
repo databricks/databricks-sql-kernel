@@ -561,6 +561,9 @@ impl ResultStreamTelemetry {
 pub(crate) struct StatementCloseGuard {
     session: Arc<SessionInner>,
     statement_id: String,
+    /// Close on drop through the session's bounded cleanup, because the
+    /// execute holding this guard was abandoned.
+    bounded: bool,
 }
 
 impl StatementCloseGuard {
@@ -568,6 +571,16 @@ impl StatementCloseGuard {
         (!statement_id.is_empty()).then_some(Self {
             session,
             statement_id,
+            bounded: false,
+        })
+    }
+
+    /// Guard for an execute in flight: dropped before it is disarmed means the
+    /// caller went away, so the close goes through the session's bounded cleanup.
+    pub(crate) fn for_execute(session: Arc<SessionInner>, statement_id: String) -> Option<Self> {
+        Self::new(session, statement_id).map(|mut guard| {
+            guard.bounded = true;
+            guard
         })
     }
 
@@ -590,6 +603,10 @@ impl Drop for StatementCloseGuard {
     fn drop(&mut self) {
         let stmt_id = std::mem::take(&mut self.statement_id);
         if stmt_id.is_empty() {
+            return;
+        }
+        if self.bounded {
+            self.session.dispatch_abandoned_close(stmt_id);
             return;
         }
         let transport = Arc::clone(self.session.transport());

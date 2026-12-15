@@ -28,6 +28,9 @@ use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
 use crate::metadata::sql::SqlCommandBuilder;
 use crate::reader::ResultReaderFactory;
+use crate::statement::timeout::{
+    CleanupAction, StatementCleanupManager, ABANDONED_METADATA_CLEANUP,
+};
 use crate::telemetry::{ExecutionResultFormat, StatementTelemetry};
 use crate::types::cloudfetch::CloudFetchLink;
 use crate::types::sea::{
@@ -99,24 +102,13 @@ struct ExecutionRequest {
     metadata_operation: Option<MetadataOperation>,
 }
 
-async fn cleanup_aborted_statement(
-    transport: Arc<dyn Transport>,
-    statement_id: String,
-    state: StatementState,
-) {
-    if statement_id.is_empty() || state == StatementState::Closed {
-        return;
-    }
-    if matches!(state, StatementState::Pending | StatementState::Running) {
-        if let Err(e) = transport.cancel_statement(&statement_id).await {
-            warn!("abandoned metadata statement {statement_id}: cancel failed: {e}");
-        }
-    }
-    if let Err(e) = transport.close_statement(&statement_id).await {
-        warn!(
-            "abandoned metadata statement {statement_id}: close failed: {e} \
-             (server reclaims on session close)"
-        );
+/// Cleanup for an abandoned metadata statement in `state`: cancel a statement
+/// that may still run, close a terminal one, and skip one already closed.
+fn abandoned_cleanup_action(state: StatementState) -> Option<CleanupAction> {
+    match state {
+        StatementState::Closed => None,
+        StatementState::Pending | StatementState::Running => Some(CleanupAction::CancelAndClose),
+        _ => Some(CleanupAction::Close),
     }
 }
 
@@ -283,6 +275,7 @@ pub(crate) struct SeaRestTransport {
     session_version: AtomicI64,
     reader_factory: OnceLock<ResultReaderFactory>,
     runtime_handle: OnceLock<RuntimeHandle>,
+    statement_cleanup: OnceLock<StatementCleanupManager>,
 }
 
 impl std::fmt::Debug for SeaRestTransport {
@@ -325,6 +318,7 @@ impl SeaRestTransport {
             session_version: AtomicI64::new(NO_SESSION_VERSION),
             reader_factory: OnceLock::new(),
             runtime_handle: OnceLock::new(),
+            statement_cleanup: OnceLock::new(),
         }
     }
 
@@ -336,6 +330,11 @@ impl SeaRestTransport {
     ) {
         let _ = self.reader_factory.set(reader_factory);
         let _ = self.runtime_handle.set(runtime_handle);
+    }
+
+    /// Share the session's bounded cleanup for abandoned metadata statements.
+    pub(crate) fn set_statement_cleanup(&self, cleanup: StatementCleanupManager) {
+        let _ = self.statement_cleanup.set(cleanup);
     }
 
     fn reader_factory(&self) -> Result<&ResultReaderFactory> {
@@ -753,11 +752,15 @@ impl SeaRestTransport {
     }
 
     fn spawn_statement_cleanup(&self, statement_id: String, state: StatementState) {
-        if statement_id.is_empty() || state == StatementState::Closed {
+        let Some(action) = abandoned_cleanup_action(state) else {
+            return;
+        };
+        if statement_id.is_empty() {
             return;
         }
-        let (Some(runtime), Ok(transport)) = (
+        let (Some(runtime), Some(cleanup), Ok(transport)) = (
             self.runtime_handle.get(),
+            self.statement_cleanup.get(),
             self.reader_factory()
                 .and_then(ResultReaderFactory::transport),
         ) else {
@@ -766,7 +769,13 @@ impl SeaRestTransport {
             );
             return;
         };
-        runtime.spawn(cleanup_aborted_statement(transport, statement_id, state));
+        cleanup.dispatch(
+            runtime,
+            transport,
+            Some(statement_id),
+            action,
+            ABANDONED_METADATA_CLEANUP,
+        );
     }
 
     fn build_execute_request(
@@ -944,21 +953,28 @@ impl SeaRestTransport {
             .reader_factory()
             .and_then(ResultReaderFactory::transport)
             .ok();
+        let cleanup = self.statement_cleanup.get().cloned();
+        let cleanup_runtime = runtime.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         // The POST keeps the caller's call context; cleanup after an abandoned
-        // POST is kernel-owned and runs without one.
+        // POST goes through the session's bounded cleanup, which runs without one.
         let post = tracing::Instrument::in_current_span(async move {
             let result = Self::send_execute_request(http_client, built, request.request_type).await;
             let Err(Ok(response)) = tx.send(result) else {
                 return;
             };
-            if let Some(transport) = transport {
-                crate::auth::call_context::without_call_context(cleanup_aborted_statement(
+            if let (Some(transport), Some(cleanup), Some(action)) = (
+                transport,
+                cleanup,
+                abandoned_cleanup_action(response.status.state),
+            ) {
+                cleanup.dispatch(
+                    &cleanup_runtime,
                     transport,
-                    response.statement_id,
-                    response.status.state,
-                ))
-                .await;
+                    Some(response.statement_id),
+                    action,
+                    ABANDONED_METADATA_CLEANUP,
+                );
             }
         });
         crate::auth::call_context::spawn_in_call_context(runtime, post);
