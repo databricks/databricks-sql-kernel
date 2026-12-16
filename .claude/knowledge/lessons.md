@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-16 -->
 
 ## Public API and bindings
 - L-0001 (4×, #250 #184 #372): Preserve public Rust compatibility: non-exhaustive structs need external builders, public enums need fallback arms, and breaking 1.x type changes require a major release.
@@ -72,6 +72,9 @@
 - L-0061 (1×, #466): Coalesce requests without holding locks across network calls: key attempts, share same-key errors/results, recheck after different-key waits, and detach work from individual waiter cancellation.
 - L-0062 (1×, #431): A non-consuming peek buffers errors as well as data for the next read. Test one-shot-error-then-EOF; optional enrichment must not silently turn server success into execution failure.
 - L-0063 (1×, #451): Cached terminal ExecuteResponse payloads must be complete and take-once. Clear on error, close, Drop, owner release, timeout and fresh status polls; document how terminal observations retain inline results.
+- L-0173 (1×, #554): In a Drop guard draining a oneshot, call rx.close() before try_recv() so a racing late send fails and the sender stays responsible for releasing the server resource.
+- L-0174 (2×, #554): Keep close guards armed across every await until the owning handle exists; disarm only where another path closes. Route all abandonment cleanup via the session's bounded cleanup manager, not raw spawns.
+- L-0175 (1×, #554): Close-of-pending must take the same locked Pending→Cancelled transition as cancel before aborting; map server ErrorCode::Cancelled to the Cancelled status kind across all async APIs.
 
 ## Arrow results and metadata
 - L-0064 (2×, #301 #373): Empty catalog/pattern semantics vary by metadata operation; test short-circuit ordering and avoid turning an empty request into catalog=None (all catalogs). GetFunctions accepts meaningful empty catalogs.
@@ -88,7 +91,7 @@
 ## Telemetry and logging
 - L-0074 (2×, #255 #266 #256): Mirror each telemetry field meaning and JSON type: proto int64 fields are strings while wrapper numbers stay numeric; stack_trace must not contain unrelated status codes.
 - L-0075 (1×, #272): Derive telemetry flags from the same parser as the operational code, such as CompressionCodec::from_manifest; duplicate classification logic drifts.
-- L-0076 (3×, #272 #274): Give terminal telemetry one owner: never finalize on resumable errors, record real error paths before Drop, and cover abandoned async handles without losing stream/CloudFetch metrics.
+- L-0076 (4×, #554 #272 #274): Give terminal telemetry one owner: never finalize on resumable errors, record real errors before Drop, cover abandoned handles, check thread::panicking() in Drop guards, and keep telemetry-emitting validation inside the guard.
 - L-0077 (2×, #272 #274): Use None for unmeasured counters/latencies, not placeholder zero. Initial-chunk latency belongs to chunk index 0, not the first concurrent completion.
 - L-0078 (1×, #272): Measure execution duration at terminal observation, not delayed Drop, which measures caller handle lifetime.
 - L-0079 (1×, #278): A custom tracing Layer must walk event_scope to include span fields; event.record alone differs from fmt::layer and loses query/statement context.
