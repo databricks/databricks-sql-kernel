@@ -516,6 +516,10 @@ pub struct CreateSessionResponse {
     pub session_id: String,
     #[serde(default)]
     pub session_version: Option<SessionVersion>,
+    /// Protocol version the server negotiated for this session (Thrift numbering,
+    /// V8 = 42248). Absent means no negotiation, which grants no capability.
+    #[serde(default)]
+    pub negotiated_protocol_version: Option<i64>,
 }
 
 /// Response from fetching result chunks.

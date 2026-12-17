@@ -32,15 +32,24 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const TARGET_KEY: &str = "backend_compute.all_purpose_cluster_compute.cluster_id";
 
 async fn server() -> MockServer {
+    server_negotiating(Some(42250), None).await
+}
+
+async fn server_negotiating(negotiated: Option<i64>, session_version: Option<i64>) -> MockServer {
     let server = MockServer::start().await;
+    let mut session = json!({"session_id":"raw-session"});
+    if let Some(version) = negotiated {
+        session["negotiated_protocol_version"] = json!(version);
+    }
+    if let Some(version) = session_version {
+        session["session_version"] = json!({"version_id": version});
+    }
     Mock::given(method("POST"))
         .and(path("/api/2.0/sql/sessions"))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("x-databricks-rt-session", "true")
-                .set_body_json(
-                    json!({"session_id":"raw-session", "negotiated_protocol_version":42250}),
-                ),
+                .set_body_json(session),
         )
         .mount(&server)
         .await;
@@ -1139,11 +1148,16 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
 }
 
 #[tokio::test]
-async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
+async fn unsupported_bindings_and_catalogs_reject_before_any_statement_dispatch() {
     let server = server().await;
     let session = open(&server, true).await;
-    for native in [false, true] {
-        for value in [TypedValue::Int64(1), TypedValue::Binary(vec![1, 2])] {
+    // Native arrays stay unavailable even at V10, and binary has no APC scalar form.
+    for (native, value) in [
+        (false, TypedValue::Binary(vec![1, 2])),
+        (true, TypedValue::Int64(1)),
+        (true, TypedValue::Binary(vec![1, 2])),
+    ] {
+        {
             let mut statement = session.statement();
             statement
                 .spec()
@@ -1222,6 +1236,68 @@ async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
         .iter()
         .any(|r| r.url.path().contains("statements")));
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn scalar_parameters_need_the_current_sessions_v8_negotiation() {
+    // `session_version` is a different counter and never grants the capability.
+    for (negotiated, session_version, allowed) in [
+        (None, None, false),
+        (None, Some(99), false),
+        (Some(42247), Some(99), false),
+        (Some(42248), None, true),
+        (Some(42250), Some(99), true),
+    ] {
+        let server = server_negotiating(negotiated, session_version).await;
+        let session = open(&server, false).await;
+        execute_body(&server, inline(vec![Some(7)], "ARROW_BATCH", false)).await;
+        for submit in [false, true] {
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT value FROM t WHERE a = ? AND b = ?");
+            statement.spec().param(1, TypedValue::Int64(5)).unwrap();
+            statement.spec().param(2, TypedValue::Null).unwrap();
+            if !allowed {
+                let error = if submit {
+                    statement.submit().await.err().unwrap()
+                } else {
+                    statement.execute().await.err().unwrap()
+                };
+                assert_eq!(error.sql_state.as_deref(), Some("HYC00"), "{error:?}");
+            } else if submit {
+                let mut executed = statement.submit().await.unwrap();
+                executed.close().await.unwrap();
+            } else {
+                let mut executed = statement.execute().await.unwrap();
+                executed.close().await.unwrap();
+            }
+            statement.close().await.unwrap();
+        }
+        let bodies: Vec<Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        if !allowed {
+            assert!(bodies.is_empty(), "{negotiated:?} dispatched {bodies:?}");
+        } else {
+            assert_eq!(bodies.len(), 2);
+            for body in &bodies {
+                assert_eq!(
+                    body["parameters"],
+                    json!([
+                        {"ordinal":1,"type":"BIGINT","value":"5"},
+                        {"ordinal":2,"type":"STRING","value":null}
+                    ])
+                );
+                assert!(body.get("parameter_sets").is_none());
+                assert!(body.get("warehouse_id").is_none());
+            }
+        }
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
