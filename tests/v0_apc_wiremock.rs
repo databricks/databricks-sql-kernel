@@ -1435,10 +1435,9 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
 async fn unsupported_bindings_and_catalogs_reject_before_any_statement_dispatch() {
     let server = server().await;
     let session = open(&server, true).await;
-    // Native arrays stay unavailable even at V10, and binary has no APC scalar form.
+    // Binary has no APC scalar or native-array form, including on a V10 session.
     for (native, value) in [
         (false, TypedValue::Binary(vec![1, 2])),
-        (true, TypedValue::Int64(1)),
         (true, TypedValue::Binary(vec![1, 2])),
     ] {
         {
