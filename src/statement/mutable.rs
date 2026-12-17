@@ -928,9 +928,10 @@ impl Statement {
                 .chain(self.spec.named_params.values())
                 .any(|value| matches!(value, TypedValue::Binary(_)))
                 || self.spec.raw_params.iter().any(|parameter| {
+                    let base = parameter.param_type.split(['<', '(']).next().unwrap_or("");
                     ["BINARY", "ARRAY", "MAP", "STRUCT"]
                         .iter()
-                        .any(|unsupported| parameter.param_type.eq_ignore_ascii_case(unsupported))
+                        .any(|unsupported| base.trim().eq_ignore_ascii_case(unsupported))
                 });
             if binary {
                 return Err(Error::not_implemented()
