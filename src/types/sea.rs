@@ -192,7 +192,7 @@ pub struct ResultManifest {
     /// It can therefore differ from the logical [`ResultSchema`]: native
     /// geospatial attachments use an untagged `struct<srid,wkb>`, while the
     /// structured schema still declares `GEOMETRY` / `GEOGRAPHY`.
-    #[serde(default, deserialize_with = "deserialize_base64_schema")]
+    #[serde(default, deserialize_with = "deserialize_base64_attachment")]
     pub arrow_schema: Option<Vec<u8>>,
     #[serde(default)]
     pub total_chunk_count: Option<i64>,
@@ -298,7 +298,9 @@ pub(crate) struct NativeArrowBatch {
     pub row_count: Option<i64>,
 }
 
-fn deserialize_base64_schema<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+pub(crate) fn deserialize_base64_schema<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<u8>>, D::Error>
 where
     D: Deserializer<'de>,
 {

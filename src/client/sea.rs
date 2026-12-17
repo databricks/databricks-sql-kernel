@@ -203,9 +203,21 @@ struct ApcExecuteResponse {
     statement_id: String,
     status: crate::types::sea::StatementStatus,
     #[serde(default)]
-    manifest: Option<crate::types::sea::ResultManifest>,
+    manifest: Option<ApcResultManifest>,
     #[serde(default)]
     result: Option<ApcResultData>,
+}
+
+/// APC must distinguish absent schema from an explicitly supplied empty schema.
+#[derive(serde::Deserialize)]
+struct ApcResultManifest {
+    #[serde(flatten)]
+    common: crate::types::sea::ResultManifest,
+    #[serde(
+        default,
+        deserialize_with = "crate::types::sea::deserialize_base64_schema"
+    )]
+    arrow_schema: Option<Vec<u8>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -566,7 +578,11 @@ impl SeaRestTransport {
             Ok(ExecuteResponse {
                 statement_id: response.statement_id,
                 status: response.status,
-                manifest: response.manifest,
+                manifest: response.manifest.map(|manifest| {
+                    let mut common = manifest.common;
+                    common.arrow_schema = manifest.arrow_schema;
+                    common
+                }),
                 result,
             })
         } else {

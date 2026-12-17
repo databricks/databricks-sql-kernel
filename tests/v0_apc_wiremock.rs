@@ -599,6 +599,35 @@ async fn initial_async_failures_reach_result_consumers_without_get() {
 }
 
 #[tokio::test]
+async fn supplied_empty_apc_arrow_schema_is_rejected_even_when_resultless() {
+    for format in ["ARROW_BATCH", "ARROW_STREAM"] {
+        for with_rows in [true, false] {
+            let server = server().await;
+            let session = open(&server, true).await;
+            let mut body = if with_rows {
+                inline(vec![Some(42)], format, false)
+            } else {
+                json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
+                    "manifest":{"format":format, "schema":{"column_count":0,"columns":[]}}})
+            };
+            body["manifest"]["arrow_schema"] = json!("");
+            execute_body(&server, body).await;
+            let mut statement = session.statement();
+            statement.spec().sql("unbound statement");
+            let error = statement
+                .execute()
+                .await
+                .err()
+                .expect("supplied empty physical schema must not yield a cursor");
+            assert_eq!(error.code, ErrorCode::DataLoss);
+            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn unfinished_and_malformed_results_fail_before_cursor_success() {
     let good = inline(vec![Some(1)], "ARROW_BATCH", false);
     let storage = MockServer::start().await;

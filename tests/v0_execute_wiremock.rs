@@ -3465,6 +3465,55 @@ async fn native_batch_requests(server: &MockServer) -> Vec<serde_json::Value> {
         .collect()
 }
 
+#[tokio::test]
+async fn warehouse_empty_arrow_schema_preserves_legacy_none_and_fallback() {
+    for values in [vec![], vec![42]] {
+        let server = MockServer::start().await;
+        mount_create_session(&server).await;
+        mount_close_any_statement(&server).await;
+        let expected_rows = values.len();
+        let batch = int64_batch("value", values);
+        let mut body: serde_json::Value =
+            serde_json::from_str(&succeeded_inline_body("warehouse-empty-schema", &batch)).unwrap();
+        body["manifest"]["arrow_schema"] = json!("");
+        if expected_rows == 0 {
+            body["manifest"]["total_chunk_count"] = json!(0);
+            body.as_object_mut().unwrap().remove("result");
+        }
+        let wire: databricks_sql_kernel::types::StatementExecutionResponse =
+            serde_json::from_value(body.clone()).unwrap();
+        assert!(
+            wire.manifest.unwrap().arrow_schema.is_none(),
+            "warehouse empty schema must deserialize as absent"
+        );
+        mount_execute(&server, body.to_string()).await;
+        let session = open_session(&server).await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT value");
+        let mut executed = statement.execute().await.unwrap();
+        assert_eq!(executed.schema().field(0).data_type(), &DataType::Int64);
+        let batches = drain(executed.result_stream_mut()).await;
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            expected_rows
+        );
+        if expected_rows != 0 {
+            assert_eq!(
+                batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                42
+            );
+        }
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
 #[test]
 fn scalar_execution_types_preserve_exhaustive_construction() {
     use databricks_sql_kernel::types::{ExecuteParams, ExecuteStatementRequest};
