@@ -502,6 +502,46 @@ mod tests {
         assert_eq!(tenant, "9f37a392-f0ae-4280-9796-f1864a10effc");
     }
 
+    /// With a host HTTP sender, the redirect probe fails before any client
+    /// sends a request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn azure_tenant_discovery_rejected_with_host_sender() {
+        use crate::client::host_http::tests::{respond, Recorder};
+        use crate::client::http::{DatabricksHttpClient, HttpClientConfig};
+        use std::sync::Arc;
+        use wiremock::MockServer;
+
+        let mock_server = MockServer::start().await;
+        let recorder = Recorder::new(|_| {
+            respond(
+                302,
+                &[(
+                    "location",
+                    "https://login.microsoftonline.com/t/oauth2/authorize",
+                )],
+                "",
+            )
+        });
+        let http_client = Arc::new(
+            DatabricksHttpClient::with_default_retry(HttpClientConfig::default())
+                .expect("http client")
+                .with_host_sender(Some(recorder.sender())),
+        );
+        let error = discover_tenant(&mock_server.uri(), &http_client)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::InvalidArgument);
+        assert!(
+            error
+                .message
+                .contains("Azure tenant discovery is not supported with a custom HTTP transport"),
+            "{}",
+            error.message
+        );
+        assert!(recorder.requests().is_empty());
+        assert!(mock_server.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn discover_tenant_errors_when_no_redirect() {
         // A 200 (no Location) means the workspace isn't Azure / isn't

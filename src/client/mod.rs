@@ -31,6 +31,7 @@
 //! [`transport`]: self::transport
 //! [`sea`]: self::sea
 
+pub(crate) mod host_http;
 pub mod http;
 pub(crate) mod proxy_negotiate;
 pub(crate) mod proxy_relay;

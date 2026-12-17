@@ -22,9 +22,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
   `kernel_metadata_operation_cancel`, and `kernel_metadata_operation_close`) for
   asynchronous catalog calls, with best-effort server statement cleanup on
   cancellation or close.
-
 - **C ABI:** External authentication can opt into native token federation with
   `kernel_session_config_set_auth_external_federation`.
+- C ABI: `kernel_session_config_set_http_callback` lets a host perform every HTTP request of a session (SQL API, OAuth, CloudFetch, telemetry and feature flags) through its own transport. While it is set, Volume file transfers and Azure tenant discovery are rejected.
 
 ### Changed
 

@@ -295,6 +295,25 @@ pub(super) fn maybe_wrap_exporter(
     ))
 }
 
+/// Wraps `exporter` in a circuit breaker of its own, outside the global registry. For an
+/// unmanaged per-session client whose transport is the session's own (a host HTTP sender):
+/// its failures must not open a breaker that other sessions' clients export through.
+pub(super) fn maybe_wrap_exporter_unshared(
+    host: &str,
+    config: &TelemetryConfig,
+    exporter: Arc<dyn TelemetryExporter>,
+) -> Arc<dyn TelemetryExporter> {
+    let Some(circuit_config) = CircuitBreakerConfig::from_telemetry_config(config) else {
+        return exporter;
+    };
+
+    Arc::new(CircuitBreakerTelemetryExporter {
+        inner: exporter,
+        host: host.to_string(),
+        breaker: Arc::new(CircuitBreaker::new(circuit_config)),
+    })
+}
+
 struct CircuitBreakerTelemetryExporter {
     inner: Arc<dyn TelemetryExporter>,
     host: String,
