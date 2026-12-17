@@ -272,6 +272,49 @@ async fn actual_inline_batches_ignore_deprecated_totals() {
 }
 
 #[tokio::test]
+async fn optional_native_row_count_is_checked_only_when_present() {
+    for row_count in [None, Some(3), Some(0), Some(-1)] {
+        let server = server().await;
+        let session = open(&server, true).await;
+        let mut body = inline(vec![Some(7), None, Some(9)], "ARROW_BATCH", false);
+        let native = &mut body["result"]["arrow_batches"][0];
+        match row_count {
+            Some(count) => native["row_count"] = json!(count),
+            None => {
+                native.as_object_mut().unwrap().remove("row_count");
+            }
+        }
+        execute_body(&server, body).await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT value");
+        let result = statement.execute().await;
+        if row_count.is_some_and(|count| count != 3) {
+            let error = result.err().expect("supplied inconsistent count must fail");
+            assert_eq!(error.code, ErrorCode::DataLoss);
+            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+        } else {
+            let mut executed = result.expect("omitted or correct count must preserve decoded rows");
+            let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap() else {
+                panic!("expected Arrow batch")
+            };
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(
+                values.iter().collect::<Vec<_>>(),
+                vec![Some(7), None, Some(9)]
+            );
+            assert!(executed.next_batch().await.unwrap().is_none());
+            executed.close().await.unwrap();
+        }
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
     for body in [
         inline(vec![], "ARROW_BATCH", false),

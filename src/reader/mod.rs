@@ -560,7 +560,7 @@ impl ResultReaderFactory {
                     compression,
                 )?;
                 let actual = batches.iter().map(|b| b.num_rows() as i64).sum::<i64>();
-                if native[0].row_count.unwrap_or(0) != actual
+                if native[0].row_count.is_some_and(|count| count != actual)
                     || result.inline_row_count.is_some_and(|count| count != actual)
                 {
                     return Err(malformed(
