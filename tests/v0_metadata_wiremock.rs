@@ -656,6 +656,137 @@ async fn apc_catalog_formats_normalize_only_explicit_native_results() {
 }
 
 #[tokio::test]
+async fn apc_catalog_wildcard_fanout_keeps_native_wire_contract_and_skips_42704() {
+    for format in ["ARROW_STREAM", "COLUMN_BASED_SET"] {
+        let server = MockServer::builder().start().await;
+        let session = open_apc_session(&server).await;
+        let catalogs = string_batch(vec![(
+            "TABLE_CAT",
+            vec![Some("comp_a"), Some("comp_gone"), Some("other")],
+        )]);
+        let tables = string_batch(vec![
+            ("TABLE_CAT", vec![Some("comp_a")]),
+            ("TABLE_SCHEM", vec![Some("default")]),
+            ("TABLE_NAME", vec![Some("t_a")]),
+            ("TABLE_TYPE", vec![Some("TABLE")]),
+            ("REMARKS", vec![None]),
+            ("TYPE_CAT", vec![None]),
+            ("TYPE_SCHEM", vec![None]),
+            ("TYPE_NAME", vec![None]),
+            ("SELF_REFERENCING_COL_NAME", vec![None]),
+            ("REF_GENERATION", vec![None]),
+        ]);
+        let good_sql = "SHOW TABLES IN CATALOG `comp_a` SCHEMA LIKE 'default' LIKE 't*'";
+        let gone_sql = "SHOW TABLES IN CATALOG `comp_gone` SCHEMA LIKE 'default' LIKE 't*'";
+        for (sql, body) in [
+            (
+                "SHOW CATALOGS",
+                apc_metadata_response(&catalogs, format, Some(true)),
+            ),
+            (good_sql, apc_metadata_response(&tables, format, Some(true))),
+            (
+                gone_sql,
+                failed_response_body("42704", "catalog dropped after enumeration"),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .and(body_partial_json(json!({"statement":sql})))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let mut stream = session
+            .metadata()
+            .list_tables(
+                Some(LikePattern::new("comp_%").unwrap()),
+                Some(LikePattern::new("default").unwrap()),
+                Some(LikePattern::new("t%").unwrap()),
+                Some(&["TABLE"]),
+            )
+            .await
+            .unwrap();
+        let batches = drain_stream(&mut stream).await;
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            1
+        );
+        assert_eq!(
+            batches[0]
+                .column_by_name("TABLE_CAT")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "comp_a"
+        );
+        assert_eq!(
+            batches[0]
+                .column_by_name("TABLE_NAME")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "t_a"
+        );
+        stream.close();
+        session.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let posts = requests
+            .iter()
+            .filter(|request| {
+                request.method.as_str() == "POST" && request.url.path() == "/api/2.0/sql/statements"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(posts.len(), 3, "unmatched catalog must not be queried");
+        for request in posts {
+            let body: serde_json::Value = request.body_json().unwrap();
+            let operation = if body["statement"] == "SHOW CATALOGS" {
+                "GetCatalogs"
+            } else {
+                "GetTables"
+            };
+            assert_eq!(body["format"], "ARROW_STREAM");
+            assert_eq!(body["disposition"], "INLINE_OR_EXTERNAL_LINKS");
+            assert_eq!(body["session_id"], "sess-test");
+            assert_eq!(
+                body["backend_compute"]["all_purpose_cluster_compute"]["cluster_id"],
+                "cluster-1"
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-databricks-metadata-operation-type")
+                    .unwrap(),
+                operation
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-databricks-require-thrift-native-metadata")
+                    .unwrap(),
+                "true"
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-databricks-sea-can-run-fully-sync")
+                    .unwrap(),
+                "true"
+            );
+            assert_eq!(request.headers.get("x-databricks-org-id").unwrap(), "123");
+            for absent in [
+                "warehouse_id",
+                "parameters",
+                "parameter_sets",
+                "wait_timeout",
+            ] {
+                assert!(body.get(absent).is_none(), "{absent}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn apc_native_columns_keep_kernel_schema_and_increment_ordinals_once() {
     for format in ["ARROW_STREAM", "COLUMN_BASED_SET"] {
         let server = MockServer::start().await;
