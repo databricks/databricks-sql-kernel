@@ -391,11 +391,7 @@ pub(crate) fn build_external_auth_config(
     if !Python::attach(|py| callable.bind(py).is_callable()) {
         return Err(PyValueError::new_err("header_provider must be callable"));
     }
-    let slot: HeaderProviderSlot = Arc::new(Mutex::new(Some(callable)));
-    let owner = Python::attach(|py| {
-        let slot = Arc::clone(&slot);
-        Py::new(py, HeaderProviderOwner { slot })
-    })?;
+    let (slot, link) = owned_callable(callable)?;
     let auth = AuthConfig::External(Box::new(HeaderProviderFn(move || {
         let slot = Arc::clone(&slot);
         // The GIL wait and the Python call are synchronous: run them on the
@@ -412,19 +408,33 @@ pub(crate) fn build_external_auth_config(
             }
         }
     })));
-    Ok((auth, ProviderLink(Some(owner))))
+    Ok((auth, link))
 }
 
-/// The `header_provider` callable; `None` once the cycle collector cleared it.
-type HeaderProviderSlot = Arc<Mutex<Option<Py<PyAny>>>>;
+/// A Python callable the kernel calls from Rust: the slot the Rust side reads,
+/// `None` once the cycle collector cleared it.
+pub(crate) type HeaderProviderSlot = Arc<Mutex<Option<Py<PyAny>>>>;
 
-/// The one Python object that reports the `header_provider` callable to the
-/// cycle collector. The kernel callback reads the same slot from Rust, which
-/// Python cannot see, so the callable's reference is attributed here.
+/// Parks `callable` where the kernel's Rust code can reach it and where the
+/// cycle collector can see it. Returns the slot the Rust side reads and the
+/// link the holder keeps.
+pub(crate) fn owned_callable(callable: Py<PyAny>) -> PyResult<(HeaderProviderSlot, ProviderLink)> {
+    let slot: HeaderProviderSlot = Arc::new(Mutex::new(Some(callable)));
+    let owner = Python::attach(|py| {
+        let slot = Arc::clone(&slot);
+        Py::new(py, HeaderProviderOwner { slot })
+    })?;
+    Ok((slot, ProviderLink(vec![owner])))
+}
+
+/// The one Python object that reports the kernel's Python callables (the
+/// `header_provider` and the Negotiate token callable) to the cycle collector.
+/// The kernel reads the same slots from Rust, which Python cannot see, so each
+/// callable's reference is attributed here.
 ///
 /// Every handle sharing the kernel session (`Session`, `Statement`,
 /// `ResultStream`, ...) holds a [`ProviderLink`] to this owner. A reachable
-/// handle therefore keeps the callable alive, and a cycle from the provider
+/// handle therefore keeps the callable alive, and a cycle from the callable
 /// back to any set of handles is collectable once none is reachable.
 #[pyclass(name = "_HeaderProviderOwner")]
 pub(crate) struct HeaderProviderOwner {
@@ -442,33 +452,41 @@ impl HeaderProviderOwner {
         Ok(())
     }
 
-    /// Runs only when every handle is unreachable; later provider calls (a
-    /// best-effort close) fail with `Unauthenticated`.
+    /// Runs only when every handle is unreachable; later callable calls (a
+    /// best-effort close) fail closed.
     fn __clear__(&mut self) {
         let callable = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         drop(callable);
     }
 }
 
-/// A handle's GC-visible reference to its session's [`HeaderProviderOwner`];
-/// empty unless `auth_type="external"`.
+/// A handle's GC-visible references to its session's [`HeaderProviderOwner`]s;
+/// empty unless the session has a Python callable.
 #[derive(Default)]
-pub(crate) struct ProviderLink(Option<Py<HeaderProviderOwner>>);
+pub(crate) struct ProviderLink(Vec<Py<HeaderProviderOwner>>);
 
 impl ProviderLink {
     /// The link for a child handle created from this one.
     pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
-        Self(self.0.as_ref().map(|owner| owner.clone_ref(py)))
+        Self(self.0.iter().map(|owner| owner.clone_ref(py)).collect())
+    }
+
+    /// Adds the owners of `other` to this link.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        self.0.extend(other.0);
     }
 
     /// For the holder's `__traverse__`.
     pub(crate) fn traverse(&self, visit: &PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.0)
+        for owner in &self.0 {
+            visit.call(owner)?;
+        }
+        Ok(())
     }
 
     /// For the holder's `__clear__`.
     pub(crate) fn clear(&mut self) {
-        self.0 = None;
+        self.0.clear();
     }
 }
 

@@ -25,7 +25,7 @@
 use crate::auth::AuthProvider;
 use crate::client::host_http::{HostErrorKind, HostSender, SendError};
 use crate::client::retry::{
-    calculate_backoff, is_certificate_verification_failure, is_socks_authentication_failure,
+    calculate_backoff, is_certificate_verification_failure, is_proxy_authentication_failure,
     RequestCategory, RequestType, RetryConfig, RetryStrategy,
 };
 use crate::kernel_error::{Error, Result};
@@ -1274,7 +1274,7 @@ impl DatabricksHttpClient {
                                 causes.join(": "),
                                 strategy.is_retryable_error(&e),
                                 is_certificate_verification_failure(&e)
-                                    || is_socks_authentication_failure(&e),
+                                    || is_proxy_authentication_failure(&e),
                             )
                         }
                         SendError::Host(ref host) => (

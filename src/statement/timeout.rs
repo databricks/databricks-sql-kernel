@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Client query-timeout primitives shared by the Rust and C-ABI surfaces.
+//! Client query-timeout primitives shared by the Rust and C-ABI surfaces, and
+//! the bounded detached cleanup that query timeouts and abandoned metadata
+//! statements share.
 
 use crate::client::Transport;
 use crate::kernel_error::{Error, ErrorCode, Result};
@@ -33,10 +35,10 @@ pub(crate) const CLIENT_QUERY_TIMEOUT_SQL_STATE: &str = "HYT00";
 pub(crate) const CLIENT_QUERY_TIMEOUT_STATUS_GRACE: Duration = Duration::from_secs(5);
 
 /// Maximum detached cleanup tasks per session.
-const MAX_CONCURRENT_TIMEOUT_CLEANUPS: usize = 64;
+const MAX_CONCURRENT_CLEANUPS: usize = 64;
 
-/// Independent budget for detached cancel and close.
-const TIMEOUT_CLEANUP_BUDGET: Duration = Duration::from_secs(30);
+/// Independent budget for one detached cleanup.
+const CLEANUP_BUDGET: Duration = Duration::from_secs(30);
 
 /// Convert a public relative timeout into one absolute monotonic deadline.
 ///
@@ -81,30 +83,47 @@ pub(crate) fn is_client_query_timeout(error: &Error) -> bool {
         && !error.retryable
 }
 
-/// Per-session admission control for detached cleanup.
-pub(crate) struct TimeoutCleanupManager {
+/// Log label for cleanup of a metadata statement whose caller went away.
+pub(crate) const ABANDONED_METADATA_CLEANUP: &str = "abandoned metadata statement";
+
+/// What detached cleanup does with a server statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CleanupAction {
+    /// Cancel, then close: the statement may still be running.
+    CancelAndClose,
+    /// Close only: the statement already reached a terminal state.
+    Close,
+}
+
+/// Per-session admission control for detached statement cleanup. Clones share
+/// one capacity.
+#[derive(Clone)]
+pub(crate) struct StatementCleanupManager {
     permits: Arc<tokio::sync::Semaphore>,
 }
 
-impl Default for TimeoutCleanupManager {
+impl Default for StatementCleanupManager {
     fn default() -> Self {
-        Self::with_capacity(MAX_CONCURRENT_TIMEOUT_CLEANUPS)
+        Self::with_capacity(MAX_CONCURRENT_CLEANUPS)
     }
 }
 
-impl TimeoutCleanupManager {
+impl StatementCleanupManager {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             permits: Arc::new(tokio::sync::Semaphore::new(capacity)),
         }
     }
 
-    /// Spawn best-effort cleanup without waiting for capacity.
+    /// Spawn best-effort cleanup without waiting for capacity. `reason` labels
+    /// the cleanup's log events.
     pub(crate) fn dispatch(
         &self,
         runtime: &tokio::runtime::Handle,
         transport: Arc<dyn Transport>,
         statement_id: Option<String>,
+        action: CleanupAction,
+        reason: &'static str,
     ) {
         let Some(statement_id) = statement_id.filter(|id| !id.is_empty()) else {
             return;
@@ -114,42 +133,48 @@ impl TimeoutCleanupManager {
             Err(_) => {
                 warn!(
                     statement_id = %statement_id,
-                    max_concurrent = MAX_CONCURRENT_TIMEOUT_CLEANUPS,
-                    "client query-timeout cleanup saturated; dropping best-effort cancel/close"
+                    reason,
+                    max_concurrent = MAX_CONCURRENT_CLEANUPS,
+                    "detached statement cleanup saturated; dropping best-effort cleanup"
                 );
                 return;
             }
         };
 
-        runtime.spawn(async move {
-            let _permit = permit;
-            let cleanup = async {
-                if let Err(error) = transport.cancel_statement(&statement_id).await {
+        // The kernel owns this cleanup, so it runs without a caller's call context.
+        runtime.spawn(crate::auth::call_context::without_call_context(
+            async move {
+                let _permit = permit;
+                let cleanup = async {
+                    if action == CleanupAction::CancelAndClose {
+                        if let Err(error) = transport.cancel_statement(&statement_id).await {
+                            warn!(
+                                statement_id = %statement_id,
+                                reason,
+                                error = %error,
+                                "detached cancel failed; continuing best-effort close"
+                            );
+                        }
+                    }
+                    if let Err(error) = transport.close_statement(&statement_id).await {
+                        warn!(
+                            statement_id = %statement_id,
+                            reason,
+                            error = %error,
+                            "detached close failed; server will reclaim the statement"
+                        );
+                    }
+                };
+                if tokio::time::timeout(CLEANUP_BUDGET, cleanup).await.is_err() {
                     warn!(
                         statement_id = %statement_id,
-                        error = %error,
-                        "client query-timeout cancel failed; continuing best-effort close"
+                        reason,
+                        budget_ms = CLEANUP_BUDGET.as_millis(),
+                        "detached statement cleanup exceeded its background budget"
                     );
                 }
-                if let Err(error) = transport.close_statement(&statement_id).await {
-                    warn!(
-                        statement_id = %statement_id,
-                        error = %error,
-                        "client query-timeout close failed; server will reclaim the statement"
-                    );
-                }
-            };
-            if tokio::time::timeout(TIMEOUT_CLEANUP_BUDGET, cleanup)
-                .await
-                .is_err()
-            {
-                warn!(
-                    statement_id = %statement_id,
-                    budget_ms = TIMEOUT_CLEANUP_BUDGET.as_millis(),
-                    "client query-timeout cleanup exceeded its background budget"
-                );
-            }
-        });
+            },
+        ));
     }
 }
 
@@ -201,10 +226,18 @@ mod tests {
 
     #[test]
     fn cleanup_admission_is_bounded_and_non_blocking() {
-        let manager = TimeoutCleanupManager::with_capacity(1);
+        let manager = StatementCleanupManager::with_capacity(1);
         let permit = Arc::clone(&manager.permits).try_acquire_owned().unwrap();
         assert!(Arc::clone(&manager.permits).try_acquire_owned().is_err());
         drop(permit);
         assert!(Arc::clone(&manager.permits).try_acquire_owned().is_ok());
+    }
+
+    #[test]
+    fn cleanup_clones_share_one_capacity() {
+        let manager = StatementCleanupManager::with_capacity(1);
+        let clone = manager.clone();
+        let _permit = Arc::clone(&manager.permits).try_acquire_owned().unwrap();
+        assert!(Arc::clone(&clone.permits).try_acquire_owned().is_err());
     }
 }

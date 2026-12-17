@@ -86,7 +86,7 @@ impl ResultReaderFactory {
 
     /// Readers hold a strong reference so an open result stream keeps the
     /// transport alive for its own chunk fetches.
-    fn transport(&self) -> Result<Arc<dyn Transport>> {
+    pub(crate) fn transport(&self) -> Result<Arc<dyn Transport>> {
         self.client.upgrade().ok_or_else(|| {
             Error::invalid_state()
                 .message("transport was dropped before the result reader was created")
