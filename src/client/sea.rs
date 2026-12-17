@@ -939,9 +939,7 @@ impl SeaRestTransport {
             }
             if !scalar.parameters.is_empty() && !self.supports_scalar_parameters() {
                 return Err(Error::not_implemented()
-                    .message(
-                        "APC bound parameters require negotiated protocol version V8 or later",
-                    )
+                    .message("APC bound parameters require negotiated protocol version V8 or later")
                     .with_sql_state("HYC00"));
             }
             if sql.len() > 16 * 1024 * 1024 {
