@@ -14,4 +14,5 @@
 
 //! Internal kernel utilities shared across modules.
 
+pub(crate) mod pkcs8_key;
 pub(crate) mod runtime;

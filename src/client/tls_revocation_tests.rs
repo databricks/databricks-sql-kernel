@@ -97,6 +97,7 @@ pub(crate) struct Pki {
     leaf_key_der: Vec<u8>,
     client_cert_pem: String,
     client_key_pem: String,
+    client_key_der: Vec<u8>,
 }
 
 fn ca_params(common_name: &str, serial: u64) -> CertificateParams {
@@ -160,6 +161,7 @@ fn build_pki(leaf_cdp: Option<Vec<String>>, intermediate_cdp: String, san: &str)
         // The mTLS identity presents the client leaf, then its intermediate.
         client_cert_pem: format!("{}{}", client_cert.pem(), intermediate_cert.pem()),
         client_key_pem: client_key.serialize_pem(),
+        client_key_der: client_key.serialize_der(),
     }
 }
 
@@ -743,7 +745,9 @@ async fn client_identity_works_with_revocation() {
     let mtls_addr = spawn_tls_server(&fx.pki, true);
     let mut config = revocation_config(&fx.pki.root_pem);
     config.tls.client_cert_pem = Some(fx.pki.client_cert_pem.clone().into_bytes());
-    config.tls.client_key_pem = Some(fx.pki.client_key_pem.clone().into_bytes());
+    config.tls.client_key_pem = Some(zeroize::Zeroizing::new(
+        fx.pki.client_key_pem.clone().into_bytes(),
+    ));
     get(config.clone(), Some(false), mtls_addr)
         .await
         .expect("mTLS identity passes with revocation");
@@ -753,6 +757,26 @@ async fn client_identity_works_with_revocation() {
     get(config, Some(false), mtls_addr)
         .await
         .expect_err("the mTLS server rejects a client without an identity");
+}
+
+#[tokio::test]
+async fn prepared_client_identity_works_with_revocation() {
+    // Session::open decrypts once; the revocation verifier receives the same
+    // zeroizing plaintext key as the ordinary reqwest client.
+    const PASSWORD: &str = "revocation-client-key-password";
+    let fx = fixture(Some(Served::Good), Served::Good, "127.0.0.1");
+    let mtls_addr = spawn_tls_server(&fx.pki, true);
+    let encrypted = crate::util::pkcs8_key::tests::encrypt_pbkdf2(&fx.pki.client_key_der, PASSWORD);
+    let decrypted =
+        crate::util::pkcs8_key::decrypt_client_key_pem(encrypted.as_bytes(), Some(PASSWORD))
+            .unwrap()
+            .unwrap();
+    let mut config = revocation_config(&fx.pki.root_pem);
+    config.tls.client_cert_pem = Some(fx.pki.client_cert_pem.clone().into_bytes());
+    config.tls.client_key_pem = Some(zeroize::Zeroizing::new(decrypted.as_bytes().to_vec()));
+    get(config, Some(false), mtls_addr)
+        .await
+        .expect("the prepared mTLS identity passes with revocation");
 }
 
 #[tokio::test]

@@ -14,6 +14,8 @@ changes go in the root `NEXT_CHANGELOG.md`.
 ### Added
 
 - `Session` accepts `proxy_url`, `proxy_bypass_hosts` and `proxy_negotiate_token` (a callable returning a Kerberos token as `bytes`) to authenticate to an HTTP proxy with `Proxy-Authorization: Negotiate`. The wheel links no GSSAPI library.
+- `Session(..., tls_client_key_password=None)`: the password for an encrypted
+  PKCS#8 `tls_client_key`.
 
 ### Changed
 

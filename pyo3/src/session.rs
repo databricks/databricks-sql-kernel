@@ -428,6 +428,8 @@ impl Session {
     /// `tls_skip_hostname_verify` disables the hostname check;
     /// `tls_client_cert` + `tls_client_key` (both PEM bytes) configure
     /// mutual TLS. The two mTLS fields must be set together.
+    /// `tls_client_key_password` (`str`) decrypts an encrypted PKCS#8
+    /// `tls_client_key`; it is ignored for an unencrypted key.
     ///
     /// Proxy: `proxy_url` (`http://` or `https://`) overrides the
     /// `HTTPS_PROXY` / `NO_PROXY` environment variables, with
@@ -516,6 +518,7 @@ impl Session {
         tls_skip_hostname_verify=false,
         tls_client_cert=None,
         tls_client_key=None,
+        tls_client_key_password=None,
         proxy_url=None,
         proxy_bypass_hosts=None,
         proxy_negotiate_token=None,
@@ -589,6 +592,7 @@ impl Session {
         tls_skip_hostname_verify: bool,
         tls_client_cert: Option<Vec<u8>>,
         tls_client_key: Option<Vec<u8>>,
+        tls_client_key_password: Option<String>,
         proxy_url: Option<String>,
         proxy_bypass_hosts: Option<String>,
         proxy_negotiate_token: Option<Py<PyAny>>,
@@ -744,6 +748,7 @@ impl Session {
             tls.skip_hostname_verification = tls_skip_hostname_verify;
             tls.client_cert_pem = tls_client_cert;
             tls.client_key_pem = tls_client_key;
+            tls.client_key_password = tls_client_key_password;
             Some(tls)
         } else {
             None

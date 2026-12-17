@@ -22,12 +22,16 @@ changes go in their respective binding's NEXT_CHANGELOG.
   `kernel_metadata_operation_cancel`, and `kernel_metadata_operation_close`) for
   asynchronous catalog calls, with best-effort server statement cleanup on
   cancellation or close.
-
 - **C ABI:** External authentication can opt into native token federation with
   `kernel_session_config_set_auth_external_federation`.
+- Encrypted mTLS client keys: `TlsConfig::client_key_password` and the C ABI
+  `kernel_session_config_set_tls_client_key_password` decrypt PBES2 PKCS#8 keys
+  (PBKDF2-HMAC-SHA1/SHA-2 or scrypt with AES-CBC) once for both TLS backends.
+  Legacy `DEK-Info` PEM encryption is rejected with `InvalidArgument`.
 
 ### Changed
 
+- **Breaking (Rust API):** `client::http::TlsConfig::from_public` is now crate-private, and `client_key_pem` accepts only prepared zeroizing PEM bytes.
 - Federation exchange now occurs on the first authenticated request rather than
   during preflight. Synchronous federation returns an error rather than skipping
   exchange when a current-thread runtime cannot drive it; use async headers there.

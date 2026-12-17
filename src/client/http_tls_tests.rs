@@ -33,6 +33,13 @@ pub(super) fn test_client(
     config: HttpClientConfig,
     overall_timeout: Duration,
 ) -> DatabricksHttpClient {
+    try_test_client(config, overall_timeout).unwrap()
+}
+
+fn try_test_client(
+    config: HttpClientConfig,
+    overall_timeout: Duration,
+) -> Result<DatabricksHttpClient> {
     let retry = RetryConfig {
         max_retries: 2,
         min_wait: Duration::from_millis(1),
@@ -47,7 +54,6 @@ pub(super) fn test_client(
             (RequestCategory::CloudFetch, retry),
         ]),
     )
-    .unwrap()
 }
 
 pub(super) async fn download_cloudfetch_chunk(

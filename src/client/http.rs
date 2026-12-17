@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
+use zeroize::Zeroizing;
 
 /// Build an `Error` for a transport-level non-2xx HTTP response, parsing
 /// the SEA error envelope out of the response body when present.
@@ -225,10 +226,10 @@ pub struct TlsConfig {
     /// [`Self::client_key_pem`]; the builder rejects one-without-the-
     /// other.
     pub client_cert_pem: Option<Vec<u8>>,
-    /// PEM-encoded private key for the mTLS client certificate.
-    /// Populated from [`crate::config::TlsConfig::client_key_pem`].
+    /// Prepared PEM-encoded private key for the mTLS client certificate.
+    /// Decryption happens once in `Session::open`; copies are zeroized on drop.
     /// Secret material — redacted in `Debug`.
-    pub client_key_pem: Option<Vec<u8>>,
+    pub client_key_pem: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// The revocation mode for a client, from the public options: `None` when checking is
@@ -317,7 +318,10 @@ impl TlsConfig {
     /// **force-disable** a permissive mode if a future internal
     /// default were ever to flip lenient. Cost: an extra `Some(false)`
     /// in `RUST_LOG=debug` output for default sessions.
-    pub fn from_public(cfg: &crate::config::TlsConfig) -> Self {
+    pub(crate) fn from_public(
+        cfg: &crate::config::TlsConfig,
+        client_key_pem: Option<Zeroizing<Vec<u8>>>,
+    ) -> Self {
         Self {
             enabled: None,
             allow_self_signed: Some(cfg.accept_self_signed),
@@ -325,7 +329,7 @@ impl TlsConfig {
             trusted_certificate_path: None,
             trusted_certificate_pem: cfg.custom_ca_cert.clone(),
             client_cert_pem: cfg.client_cert_pem.clone(),
-            client_key_pem: cfg.client_key_pem.clone(),
+            client_key_pem,
         }
     }
 }
@@ -435,8 +439,10 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
         .ok_or_else(|| Error::internal().message("no rustls crypto provider is installed"))?;
     CertifiedKey::from_der(certs, key, provider).map_err(|e| invalid(&e))?;
 
-    // rustls's `from_pem` wants key + cert in one PEM buffer.
-    let mut combined = Vec::with_capacity(key_pem.len() + cert_pem.len() + 1);
+    // rustls's `from_pem` wants key + cert in one PEM buffer. It holds the
+    // plaintext key, so wipe it on drop.
+    let mut combined =
+        zeroize::Zeroizing::new(Vec::with_capacity(key_pem.len() + cert_pem.len() + 1));
     combined.extend_from_slice(key_pem);
     // Guard against a missing trailing newline between the two PEM
     // blocks, which would glue `-----END ... KEY----------BEGIN ...`
@@ -746,7 +752,7 @@ impl DatabricksHttpClient {
         // a partial handshake we should attempt.
         match (&config.tls.client_cert_pem, &config.tls.client_key_pem) {
             (Some(cert), Some(key)) => {
-                let identity = build_mtls_identity(cert, key)?;
+                let identity = build_mtls_identity(cert, key.as_slice())?;
                 builder = builder.identity(identity);
                 debug!(
                     "Configured mTLS client identity ({} cert bytes)",
@@ -2089,10 +2095,13 @@ lGrv15pBcePj
             skip_hostname_verification: true,
             client_cert_pem: Some(b"cert-bytes".to_vec()),
             client_key_pem: Some(b"key-bytes".to_vec()),
+            client_key_password: Some("key-password".to_string()),
             check_certificate_revocation: Some(true),
             accept_undetermined_certificate_revocation: Some(true),
         };
-        let internal = TlsConfig::from_public(&public);
+        let internal = TlsConfig::from_public(&public, Some(Zeroizing::new(b"key-bytes".to_vec())));
+        let debug = format!("{internal:?}");
+        assert!(!debug.contains("key-password"), "password leaked: {debug}");
         assert_eq!(internal.allow_self_signed, Some(true));
         assert_eq!(internal.allow_hostname_mismatch, Some(true));
         assert_eq!(
@@ -2100,7 +2109,10 @@ lGrv15pBcePj
             Some(b"pem-bytes".to_vec())
         );
         assert_eq!(internal.client_cert_pem, Some(b"cert-bytes".to_vec()));
-        assert_eq!(internal.client_key_pem, Some(b"key-bytes".to_vec()));
+        assert_eq!(
+            internal.client_key_pem.as_deref().map(Vec::as_slice),
+            Some(b"key-bytes".as_slice())
+        );
         // `enabled` and `trusted_certificate_path` stay at internal
         // defaults — the public surface doesn't expose them.
         assert!(internal.enabled.is_none());
@@ -2116,7 +2128,7 @@ lGrv15pBcePj
         // relying on `TlsConfig::default()` must still get strict TLS
         // — `None` here would inherit the (hypothetical) lenient
         // default, `Some(false)` overrides it.
-        let internal = TlsConfig::from_public(&crate::config::TlsConfig::default());
+        let internal = TlsConfig::from_public(&crate::config::TlsConfig::default(), None);
         assert_eq!(internal.allow_self_signed, Some(false));
         assert_eq!(internal.allow_hostname_mismatch, Some(false));
         assert!(internal.trusted_certificate_pem.is_none());
@@ -2138,7 +2150,7 @@ lGrv15pBcePj
             ..crate::config::TlsConfig::default()
         };
         let config = HttpClientConfig {
-            tls: TlsConfig::from_public(&public),
+            tls: TlsConfig::from_public(&public, None),
             ..HttpClientConfig::default()
         };
         let client = DatabricksHttpClient::new(config, default_retry_configs());
@@ -2157,7 +2169,7 @@ lGrv15pBcePj
             ..crate::config::TlsConfig::default()
         };
         let config = HttpClientConfig {
-            tls: TlsConfig::from_public(&public),
+            tls: TlsConfig::from_public(&public, None),
             ..HttpClientConfig::default()
         };
         let client = DatabricksHttpClient::new(config, default_retry_configs());
@@ -2187,7 +2199,7 @@ lGrv15pBcePj
         let key_only = HttpClientConfig {
             tls: TlsConfig {
                 client_cert_pem: None,
-                client_key_pem: Some(b"key".to_vec()),
+                client_key_pem: Some(Zeroizing::new(b"key".to_vec())),
                 ..TlsConfig::default()
             },
             ..HttpClientConfig::default()
@@ -2206,23 +2218,13 @@ lGrv15pBcePj
             .self_signed(&cert_key)
             .unwrap();
         let cert_pem = cert.pem().into_bytes();
-        let key_der = cert_key.serialize_der();
-        let encrypted_key_pem = pkcs8::PrivateKeyInfo::try_from(key_der.as_slice())
-            .unwrap()
-            .encrypt(&mut rsa::rand_core::OsRng, "mtls-test-passphrase")
-            .unwrap()
-            .to_pem("ENCRYPTED PRIVATE KEY", pkcs8::LineEnding::LF)
-            .unwrap();
-
-        for key_pem in [
-            cert_pem.clone(),
-            Vec::new(),
-            encrypted_key_pem.as_bytes().to_vec(),
-        ] {
+        let missing_key =
+            "no unencrypted private key found in TlsConfig.client_key_pem (expected PKCS#8, PKCS#1, or SEC1 PEM)";
+        for key_pem in [cert_pem.clone(), Vec::new()] {
             let config = HttpClientConfig {
                 tls: TlsConfig {
                     client_cert_pem: Some(cert_pem.clone()),
-                    client_key_pem: Some(key_pem),
+                    client_key_pem: Some(Zeroizing::new(key_pem)),
                     ..TlsConfig::default()
                 },
                 ..HttpClientConfig::default()
@@ -2230,11 +2232,8 @@ lGrv15pBcePj
             let err = DatabricksHttpClient::new(config, default_retry_configs()).unwrap_err();
             assert_eq!(err.code, crate::kernel_error::ErrorCode::InvalidArgument);
             assert!(
-                err.message.contains(
-                    "no unencrypted private key found in TlsConfig.client_key_pem \
-                     (expected PKCS#8, PKCS#1, or SEC1 PEM)"
-                ),
-                "unexpected missing-key diagnostic: {err}"
+                err.message.contains(missing_key),
+                "unexpected diagnostic: {err}"
             );
         }
     }
@@ -2251,7 +2250,7 @@ lGrv15pBcePj
         let config = HttpClientConfig {
             tls: TlsConfig {
                 client_cert_pem: Some(combined_pem.clone()),
-                client_key_pem: Some(combined_pem),
+                client_key_pem: Some(Zeroizing::new(combined_pem)),
                 ..TlsConfig::default()
             },
             ..HttpClientConfig::default()
@@ -2271,7 +2270,9 @@ lGrv15pBcePj
         let config = HttpClientConfig {
             tls: TlsConfig {
                 client_cert_pem: Some(pem("CERTIFICATE").into_bytes()),
-                client_key_pem: Some(pem(&format!("{} KEY", "PRIVATE")).into_bytes()),
+                client_key_pem: Some(Zeroizing::new(
+                    pem(&format!("{} KEY", "PRIVATE")).into_bytes(),
+                )),
                 ..TlsConfig::default()
             },
             ..HttpClientConfig::default()
@@ -2291,7 +2292,7 @@ lGrv15pBcePj
         let config = HttpClientConfig {
             tls: TlsConfig {
                 client_cert_pem: Some(cert.pem().into_bytes()),
-                client_key_pem: Some(other_key.serialize_pem().into_bytes()),
+                client_key_pem: Some(Zeroizing::new(other_key.serialize_pem().into_bytes())),
                 ..TlsConfig::default()
             },
             ..HttpClientConfig::default()

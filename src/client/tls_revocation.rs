@@ -665,7 +665,8 @@ pub(crate) fn client_config(tls: &TlsConfig, accept_undetermined: bool) -> Resul
             let chain = CertificateDer::pem_slice_iter(cert)
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(tls_error)?;
-            let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key).map_err(tls_error)?;
+            let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key.as_slice())
+                .map_err(tls_error)?;
             builder
                 .with_client_auth_cert(chain, key)
                 .map_err(tls_error)?
