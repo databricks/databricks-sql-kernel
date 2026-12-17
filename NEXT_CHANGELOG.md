@@ -14,10 +14,14 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - URL-selected all-purpose cluster SEA sessions with unbound execution, multiple
   compressed inline Arrow batches, Arrow streams, logical-schema columnar results,
   external complete IPC streams, targeted continuation/first fetch, and genuine
-  resultless commands. Bound parameters, native arrays, and remote catalogs still
-  fail explicitly. Deprecated APC totals never hide or truncate decoded rows.
+  resultless commands. Bound parameters and native arrays still fail explicitly. Deprecated APC totals never hide or truncate decoded rows.
   Inline payload windows include the consumer, queue, and fetch/decode in flight;
   existing CloudFetch download, compression, retry, and refresh policy is retained.
+- APC support for existing remote metadata APIs, with native SHOW classification,
+  Arrow-stream/columnar decoding, canonical native normalization, and unchanged
+  non-native/procedure reshaping. Procedure SELECTs and current-namespace lookups
+  retain their ordinary-SQL format and header distinctions. No public metadata or
+  async interface is added; ODBC-specific projections remain in the driver.
 - **C ABI:** `kernel_session_is_all_purpose_cluster` reports the frozen target
   kind after session open without a server request. Existing result interfaces
   and warehouse routing are unchanged.
