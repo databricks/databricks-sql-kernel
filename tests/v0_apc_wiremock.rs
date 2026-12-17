@@ -564,48 +564,63 @@ fn c_abi_reports_frozen_target_locally_and_checks_nulls() {
     use std::ffi::CString;
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let server = runtime.block_on(server());
-    unsafe {
-        let mut out = false;
-        assert_eq!(
-            kernel_session_is_all_purpose_cluster(std::ptr::null(), &mut out),
-            KernelStatusCode::InvalidArgument
-        );
-        let mut config = std::ptr::null_mut();
-        assert_eq!(
-            kernel_session_config_new(&mut config),
-            KernelStatusCode::Success
-        );
-        let host = CString::new(server.uri()).unwrap();
-        let path = CString::new("/o/123/cluster-1").unwrap();
-        let token = CString::new("test-token").unwrap();
-        assert_eq!(
-            kernel_session_config_set_http_path(config, host.as_ptr(), path.as_ptr()),
-            KernelStatusCode::Success
-        );
-        assert_eq!(
-            kernel_session_config_set_auth_pat(config, token.as_ptr()),
-            KernelStatusCode::Success
-        );
-        let mut session = std::ptr::null_mut();
-        assert_eq!(
-            kernel_session_open(config, &mut session),
-            KernelStatusCode::Success
-        );
-        assert_eq!(
-            kernel_session_is_all_purpose_cluster(session, std::ptr::null_mut()),
-            KernelStatusCode::InvalidArgument
-        );
-        for _ in 0..2 {
+    runtime.block_on(async {
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/warehouses/wh/sessions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"session_id":"warehouse-session"})),
+            )
+            .mount(&server)
+            .await;
+    });
+    for apc in [true, false] {
+        let before = runtime.block_on(server.received_requests()).unwrap().len();
+        unsafe {
+            let mut out = !apc;
             assert_eq!(
-                kernel_session_is_all_purpose_cluster(session, &mut out),
+                kernel_session_is_all_purpose_cluster(std::ptr::null(), &mut out),
+                KernelStatusCode::InvalidArgument
+            );
+            let mut config = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_config_new(&mut config),
                 KernelStatusCode::Success
             );
-            assert!(out);
+            let host = CString::new(server.uri()).unwrap();
+            let path = CString::new("/o/123/cluster-1").unwrap();
+            let token = CString::new("test-token").unwrap();
+            let status = if apc {
+                kernel_session_config_set_http_path(config, host.as_ptr(), path.as_ptr())
+            } else {
+                let warehouse = CString::new("wh").unwrap();
+                kernel_session_config_set_warehouse(config, host.as_ptr(), warehouse.as_ptr())
+            };
+            assert_eq!(status, KernelStatusCode::Success);
+            assert_eq!(
+                kernel_session_config_set_auth_pat(config, token.as_ptr()),
+                KernelStatusCode::Success
+            );
+            let mut session = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_open(config, &mut session),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_is_all_purpose_cluster(session, std::ptr::null_mut()),
+                KernelStatusCode::InvalidArgument
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    kernel_session_is_all_purpose_cluster(session, &mut out),
+                    KernelStatusCode::Success
+                );
+                assert_eq!(out, apc);
+            }
+            assert_eq!(
+                runtime.block_on(server.received_requests()).unwrap().len(),
+                before + 1
+            );
+            assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
         }
-        assert_eq!(
-            runtime.block_on(server.received_requests()).unwrap().len(),
-            1
-        );
-        assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
     }
 }

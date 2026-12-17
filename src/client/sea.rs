@@ -182,6 +182,38 @@ struct BatchRequest<'a> {
     statement: ExecuteStatementRequest,
     #[serde(skip_serializing_if = "slice_is_empty")]
     parameter_sets: &'a [StatementParameterSet],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend_compute: Option<serde_json::Value>,
+}
+
+#[derive(serde::Serialize)]
+struct ApcSessionRequest<'a> {
+    backend_compute: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<&'a str>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    session_confs: &'a HashMap<String, String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ApcExecuteResponse {
+    #[serde(default)]
+    statement_id: String,
+    status: crate::types::sea::StatementStatus,
+    #[serde(default)]
+    manifest: Option<crate::types::sea::ResultManifest>,
+    #[serde(default)]
+    result: Option<ApcResultData>,
+}
+
+#[derive(serde::Deserialize)]
+struct ApcResultData {
+    #[serde(flatten)]
+    common: crate::types::sea::ResultData,
+    #[serde(default)]
+    arrow_batches: Option<Vec<crate::types::sea::NativeArrowBatch>>,
 }
 
 fn slice_is_empty<T>(values: &&[T]) -> bool {
@@ -498,12 +530,44 @@ impl SeaRestTransport {
             next_chunk_internal_link: result.next_chunk_internal_link,
             external_links,
             inline_arrow_data: result.attachment,
-            inline_arrow_batches: result.arrow_batches,
+            inline_arrow_batches: None,
             inline_chunk_index: result.chunk_index,
             inline_row_offset: result.row_offset,
             inline_row_count: result.row_count,
             inline_next_chunk_index: result.next_chunk_index,
         })
+    }
+
+    fn parse_response(body: &[u8], apc: bool, phase: &str) -> Result<ExecuteResponse> {
+        if apc {
+            let response: ApcExecuteResponse = serde_json::from_slice(body).map_err(|_| {
+                Error::data_loss()
+                    .message(format!("malformed APC {phase} response"))
+                    .with_sql_state("HY000")
+            })?;
+            let result = response
+                .result
+                .map(|result| {
+                    let mut converted = Self::convert_result_data(result.common)?;
+                    converted.inline_arrow_batches = result.arrow_batches;
+                    Ok::<_, Error>(converted)
+                })
+                .transpose()?;
+            Ok(ExecuteResponse {
+                statement_id: response.statement_id,
+                status: response.status,
+                manifest: response.manifest,
+                result,
+            })
+        } else {
+            let response = serde_json::from_slice(body).map_err(|e| {
+                Error::data_loss().message(format!(
+                    "Failed to parse {phase} response: {e} - body: {}",
+                    String::from_utf8_lossy(body)
+                ))
+            })?;
+            Self::convert_response(response)
+        }
     }
 
     /// Fetch and decode a statement status without materialising any result data.
@@ -546,19 +610,7 @@ impl SeaRestTransport {
             .await
             .map_err(|e| Error::network_error().message(format!("Failed to read response: {e}")))?;
 
-        let sea_response: StatementExecutionResponse =
-            serde_json::from_slice(&body).map_err(|e| {
-                if self.is_all_purpose_cluster() {
-                    Error::data_loss()
-                        .message("malformed APC statement result response")
-                        .with_sql_state("HY000")
-                } else {
-                    Error::data_loss().message(format!(
-                        "Failed to parse status response: {e} - body: {}",
-                        String::from_utf8_lossy(&body)
-                    ))
-                }
-            })?;
+        let sea_response = Self::parse_response(&body, self.is_all_purpose_cluster(), "status")?;
 
         if session_attribution == SessionAttribution::Current {
             self.observe_session_version(sea_response.status.session_version);
@@ -569,7 +621,7 @@ impl SeaRestTransport {
             sea_response.statement_id, sea_response.status.state
         );
 
-        Self::convert_response(sea_response)
+        Ok(sea_response)
     }
 
     /// Fetch statement status for callers that expose the status directly.
@@ -864,7 +916,6 @@ impl SeaRestTransport {
         };
         let request_body = ExecuteStatementRequest {
             warehouse_id,
-            backend_compute: self.backend_compute(),
             statement: sql.to_string(),
             session_id,
             session_version: self.current_session_version(),
@@ -922,6 +973,7 @@ impl SeaRestTransport {
         let request_body = BatchRequest {
             statement: request_body,
             parameter_sets: &params.parameter_sets,
+            backend_compute: self.backend_compute(),
         };
         builder
             .json(&request_body)
@@ -943,26 +995,14 @@ impl SeaRestTransport {
             .await
             .map_err(|e| Error::network_error().message(format!("Failed to read response: {e}")))?;
 
-        let sea_response: StatementExecutionResponse =
-            serde_json::from_slice(&body).map_err(|e| {
-                if all_purpose_cluster {
-                    Error::data_loss()
-                        .message("malformed APC execute response")
-                        .with_sql_state("HY000")
-                } else {
-                    Error::data_loss().message(format!(
-                        "Failed to parse execute response: {e} - body: {}",
-                        String::from_utf8_lossy(&body)
-                    ))
-                }
-            })?;
+        let sea_response = Self::parse_response(&body, all_purpose_cluster, "execute")?;
 
         debug!(
             "Execute response: statement_id={}, status={:?}",
             sea_response.statement_id, sea_response.status.state
         );
 
-        Self::convert_response(sea_response)
+        Ok(sea_response)
     }
 
     /// Call the execute statement API endpoint (without polling or reader creation).
@@ -1526,27 +1566,31 @@ impl Transport for SeaRestTransport {
             session_config.insert("can_cloud_download".to_string(), "false".to_string());
         }
 
-        let request_body = CreateSessionRequest {
-            warehouse_id: None,
-            backend_compute: self.backend_compute(),
-            catalog: catalog.map(|s| s.to_string()),
-            schema: schema.map(|s| s.to_string()),
-            session_confs: session_config,
-            execution_mode: (!self.is_all_purpose_cluster()).then_some(SessionExecutionMode::Fast),
-        };
-
         debug!("Creating session at {}", url);
 
-        let request = self
+        let builder = self
             .http_client
             .inner()
             .request(Method::POST, &url)
-            .header("Content-Type", "application/json")
-            .json(&request_body)
-            .build()
-            .map_err(|e| {
-                Error::invalid_argument().message(format!("Failed to build request: {e}"))
-            })?;
+            .header("Content-Type", "application/json");
+        let builder = match self.backend_compute() {
+            Some(backend_compute) => builder.json(&ApcSessionRequest {
+                backend_compute,
+                catalog,
+                schema,
+                session_confs: &session_config,
+            }),
+            None => builder.json(&CreateSessionRequest {
+                warehouse_id: None,
+                catalog: catalog.map(str::to_owned),
+                schema: schema.map(str::to_owned),
+                session_confs: session_config,
+                execution_mode: SessionExecutionMode::Fast,
+            }),
+        };
+        let request = builder.build().map_err(|e| {
+            Error::invalid_argument().message(format!("Failed to build request: {e}"))
+        })?;
 
         let response = self
             .http_client
@@ -2758,7 +2802,6 @@ mod tests {
             next_chunk_internal_link: None,
             external_links: None,
             data_array: None,
-            arrow_batches: None,
             attachment: None,
         };
 
@@ -2779,7 +2822,6 @@ mod tests {
             next_chunk_internal_link: None,
             external_links: None,
             data_array: None,
-            arrow_batches: None,
             attachment: Some(test_data.clone()),
         };
 

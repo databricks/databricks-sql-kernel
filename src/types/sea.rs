@@ -288,13 +288,11 @@ pub struct ResultData {
     /// Present when server returns inline results instead of CloudFetch.
     #[serde(default, deserialize_with = "deserialize_base64_attachment")]
     pub attachment: Option<Vec<u8>>,
-    #[serde(default)]
-    pub arrow_batches: Option<Vec<NativeArrowBatch>>,
 }
 
 /// One bare Arrow IPC record-batch message; the schema lives in the manifest.
 #[derive(Debug, Clone, Deserialize)]
-pub struct NativeArrowBatch {
+pub(crate) struct NativeArrowBatch {
     #[serde(default, deserialize_with = "deserialize_base64_attachment")]
     pub batch: Option<Vec<u8>>,
     #[serde(default)]
@@ -413,8 +411,6 @@ pub(crate) struct StatementParameterSet {
 pub struct ExecuteStatementRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warehouse_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backend_compute: Option<serde_json::Value>,
     pub statement: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -505,15 +501,12 @@ pub struct CreateSessionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warehouse_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub backend_compute: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub session_confs: HashMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_mode: Option<SessionExecutionMode>,
+    pub execution_mode: SessionExecutionMode,
 }
 
 /// Response from session creation.
@@ -588,11 +581,10 @@ mod tests {
         confs.insert("USE_CACHED_RESULT".to_string(), "false".to_string());
         let req = CreateSessionRequest {
             warehouse_id: None,
-            backend_compute: None,
             catalog: None,
             schema: None,
             session_confs: confs,
-            execution_mode: Some(SessionExecutionMode::Fast),
+            execution_mode: SessionExecutionMode::Fast,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -618,7 +610,6 @@ mod tests {
     fn test_execute_statement_request_serialization() {
         let req = ExecuteStatementRequest {
             warehouse_id: Some("abc123".to_string()),
-            backend_compute: None,
             statement: "SELECT 1".to_string(),
             session_id: Some("session-1".to_string()),
             session_version: None,
@@ -646,7 +637,6 @@ mod tests {
     fn test_execute_statement_request_serializes_query_tags_as_array() {
         let req = ExecuteStatementRequest {
             warehouse_id: Some("abc123".to_string()),
-            backend_compute: None,
             statement: "SELECT 1".to_string(),
             session_id: Some("session-1".to_string()),
             session_version: None,
