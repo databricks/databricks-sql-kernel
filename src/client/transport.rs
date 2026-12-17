@@ -313,6 +313,12 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether this session permits native parameter sets. SQL eligibility and
+    /// the caller's independent batching opt-in are not transport policy.
+    fn supports_native_parameter_sets(&self) -> bool {
+        false
+    }
+
     // --- Session Management ---
 
     /// Create a new session with the given catalog/schema context.

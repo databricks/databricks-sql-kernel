@@ -16,8 +16,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
   external complete IPC streams, targeted continuation/first fetch, and genuine
   resultless commands. Bound scalar parameters run only when the current session's
   CreateSession `negotiated_protocol_version` is at least V8 (42248), and fail
-  with `HYC00` before dispatch otherwise; binary and complex parameters, native
-  arrays, and remote catalogs still fail explicitly.
+  with `HYC00` before dispatch otherwise. Explicit native parameter sets require
+  V10 (42250), preflight all sets before submission, preserve nested wire bindings
+  and report faithful aggregate affected-row counts when available. Native opt-in,
+  SQL eligibility and array outcomes remain caller policy. Binary and complex
+  parameters and remote catalogs still fail explicitly.
   Deprecated APC totals never hide or truncate decoded rows.
   Inline payload windows include the consumer, queue, and fetch/decode in flight;
   existing CloudFetch download, compression, retry, and refresh policy is retained.
