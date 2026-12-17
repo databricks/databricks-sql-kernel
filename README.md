@@ -82,6 +82,18 @@ target kind. This local query performs no I/O and transfers no ownership. It
 requires a live session and must not run concurrently with session close.
 The existing Arrow C Data result interface and teardown ordering are unchanged.
 
+The PyO3 `Session(..., http_path=...)` and Node.js
+`openSession({ hostName, httpPath })` entry points use the same parser and
+inherit these bounded APC behaviors and rejection boundaries. Their existing
+parameter conversion, error mapping, client identity, authentication, TLS, and
+retry settings remain in place. APC acceptance by the parser does not establish
+server admission for either binding's real client identity.
+
+The APC-derived org header is added only to SEA requests, not authentication,
+storage, telemetry, or connector-service requests. Required signed-storage
+headers are left intact. Existing warehouse `?o=` org-header behavior on those
+other request categories is preserved for compatibility.
+
 ## Community and support
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to propose changes. Participation is

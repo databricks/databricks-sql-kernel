@@ -80,6 +80,7 @@ pub struct ConnectionConfig {
     /// every request. Populated automatically from the `?o=` query
     /// parameter when constructing via
     /// [`ConnectionConfig::from_http_path`].
+    /// APC restricts its derived header to SEA; warehouse paths retain legacy scope.
     pub org_id: Option<String>,
 
     /// The effective port applied by [`ConnectionConfig::with_port`]: the

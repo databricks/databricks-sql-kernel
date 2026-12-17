@@ -768,6 +768,30 @@ impl ExecutedAsyncStatement {
         result
     }
 
+    fn check_apc_terminal_error(&self) -> Result<()> {
+        if !self.session.transport().is_all_purpose_cluster()
+            || !self.terminal_observed.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let status = self
+            .latest_status
+            .lock()
+            .map_err(|_| Error::internal().message("statement status lock poisoned"))?
+            .clone();
+        let response = ExecuteResponse {
+            statement_id: self.statement_id.clone(),
+            status,
+            manifest: None,
+            result: None,
+        };
+        match StatementStatus::from_sea_response(&response) {
+            StatementStatus::Failed(error) => Err(error),
+            StatementStatus::Cancelled => Err(self.cancelled_error(&response.status)),
+            _ => Ok(()),
+        }
+    }
+
     /// Block until the server reaches a terminal state, then return
     /// the result stream. Internally polls using the session's
     /// [`crate::client::TransportConfig`] cadence and ceiling.
@@ -789,6 +813,7 @@ impl ExecutedAsyncStatement {
         let span = self.session.log_span().clone();
         let result = async {
             self.check_read_validity()?;
+            self.check_apc_terminal_error()?;
             if let Some(response) = self.take_pending_result() {
                 return self.materialise_result(response).await;
             }
@@ -959,6 +984,7 @@ impl ExecutedAsyncStatement {
         let span = self.session.log_span().clone();
         let result = async {
             self.check_read_validity()?;
+            self.check_apc_terminal_error()?;
             let response = match self.take_pending_result() {
                 Some(response) => response,
                 None => {

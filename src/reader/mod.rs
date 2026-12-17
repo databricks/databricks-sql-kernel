@@ -435,8 +435,18 @@ impl ResultReaderFactory {
         ) {
             return Err(Error::invalid_state().message("APC statement has not succeeded"));
         }
+        let result = response.result.as_ref();
+        if result.is_some_and(|r| {
+            r.inline_row_offset.is_some_and(|offset| offset != 0)
+                || r.inline_chunk_index.is_some_and(|index| index != 0)
+                || r.inline_row_count.is_some_and(|count| count < 0)
+        }) {
+            return Err(malformed(
+                "APC initial result must start at offset and chunk zero with a nonnegative row count",
+            ));
+        }
         let Some(manifest) = response.manifest.as_ref() else {
-            return if response.result.as_ref().is_none_or(|r| {
+            return if result.is_none_or(|r| {
                 r.inline_arrow_data.is_none()
                     && r.inline_arrow_batches.as_ref().is_none_or(|b| b.is_empty())
                     && r.external_links
@@ -482,7 +492,6 @@ impl ResultReaderFactory {
                 ))
             }
         };
-        let result = response.result.as_ref();
         if result.is_some_and(|r| {
             r.inline_next_chunk_index.is_some()
                 || r.next_chunk_internal_link.is_some()
@@ -501,19 +510,17 @@ impl ResultReaderFactory {
                     .is_some_and(|b| !b.is_empty())
         });
         if manifest.schema.column_count == 0 && !has_payload {
+            if result.is_some_and(|r| r.inline_row_count.is_some_and(|count| count != 0)) {
+                return Err(malformed(
+                    "APC resultless command has a nonzero result row count",
+                ));
+            }
             return Ok(Box::new(EmptyReader::new(
                 physical.unwrap_or_else(|| Arc::new(Schema::empty())),
             )));
         }
         let result = result
             .ok_or_else(|| unsupported("APC manifest-only Arrow results are not supported"))?;
-        if result.inline_row_offset.is_some_and(|offset| offset != 0)
-            || result.inline_chunk_index.is_some_and(|index| index != 0)
-        {
-            return Err(malformed(
-                "APC initial result must start at offset and chunk zero",
-            ));
-        }
         let schema = physical
             .ok_or_else(|| malformed("APC Arrow result is missing manifest.arrow_schema"))?;
         let compression = match manifest.result_compression.as_deref() {

@@ -548,6 +548,16 @@ impl SeaRestTransport {
             let result = response
                 .result
                 .map(|result| {
+                    if result
+                        .common
+                        .data_array
+                        .as_ref()
+                        .is_some_and(|rows| !rows.is_empty())
+                    {
+                        return Err(Error::data_loss()
+                            .message("APC Arrow response contains unexpected JSON result data")
+                            .with_sql_state("HY000"));
+                    }
                     let mut converted = Self::convert_result_data(result.common)?;
                     converted.inline_arrow_batches = result.arrow_batches;
                     Ok::<_, Error>(converted)

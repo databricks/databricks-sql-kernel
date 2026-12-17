@@ -1024,6 +1024,37 @@ mod send_sync_tests {
     }
 
     #[test]
+    fn apc_connection_paths_keep_shared_target_and_privacy() {
+        for path in [
+            "/o/123/cluster-1",
+            "o/123/cluster-1",
+            "/sql/protocolv1/o/123/cluster-1",
+            "sql/protocolv1/o/123/cluster-1",
+        ] {
+            let connection =
+                connection_config("https://example.invalid".into(), path, 8443).unwrap();
+            assert_eq!(connection.host, "https://example.invalid:8443");
+            assert!(connection.warehouse_id.is_empty());
+            assert_eq!(connection.org_id.as_deref(), Some("123"));
+        }
+        let error = connection_config(
+            "https://example.invalid".into(),
+            "/o/123/sensitive/extra",
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(error.sql_state.as_deref(), Some("HY009"));
+        assert!(!error.message.contains("sensitive"));
+        let warehouse = connection_config(
+            "https://example.invalid".into(),
+            "/sql/1.0/warehouses/wh",
+            0,
+        )
+        .unwrap();
+        assert_eq!(warehouse.warehouse_id, "wh");
+    }
+
+    #[test]
     fn telemetry_kwargs_reject_zero_required_fields() {
         assert!(build_telemetry_config(TelemetryKwargs {
             batch_size: Some(0),

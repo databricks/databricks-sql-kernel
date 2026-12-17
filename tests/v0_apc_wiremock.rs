@@ -164,6 +164,18 @@ fn target_paths_are_strict_and_errors_do_not_echo_input() {
 }
 
 #[tokio::test]
+async fn deferred_builder_path_errors_preserve_structural_diagnostics() {
+    let error = Session::builder()
+        .http_path("example.invalid", "/o/123/sensitive/extra")
+        .open()
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    assert_eq!(error.sql_state.as_deref(), Some("HY009"));
+    assert!(!error.message.contains("sensitive"));
+}
+
+#[tokio::test]
 async fn actual_inline_batches_ignore_deprecated_totals() {
     for format in ["ARROW_BATCH", "ARROW_STREAM"] {
         for compressed in [false, true] {
@@ -265,8 +277,10 @@ async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
         inline(vec![], "ARROW_BATCH", false),
         json!({"statement_id":"raw-statement","status":{"state":"CLOSED"}}),
         json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"manifest":{"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}}}),
+        json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"result":{"data_array":[],"row_count":0,"row_offset":0,"chunk_index":0}}),
+        json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"manifest":{"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}},"result":{"row_count":0,"row_offset":0,"chunk_index":0}}),
     ] {
-        let expected_columns = usize::from(body.get("result").is_some());
+        let expected_columns = usize::from(body["result"].get("arrow_batches").is_some());
         let server = server().await;
         let session = open(&server, true).await;
         execute_body(&server, body).await;
@@ -285,6 +299,89 @@ async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
         executed.close().await.unwrap();
         statement.close().await.unwrap();
         session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn resultless_initial_metadata_is_validated_before_empty_success() {
+    for manifest in [
+        None,
+        Some(json!({"format":"ARROW_BATCH", "schema":{"column_count":0,"columns":[]}})),
+    ] {
+        for (field, value) in [
+            ("row_count", 1),
+            ("row_count", -1),
+            ("row_offset", 1),
+            ("row_offset", -1),
+            ("chunk_index", 1),
+            ("chunk_index", -1),
+        ] {
+            let server = server().await;
+            let session = open(&server, false).await;
+            let mut body = json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"}, "result":{"row_count":0,"row_offset":0,"chunk_index":0}});
+            if let Some(manifest) = &manifest {
+                body["manifest"] = manifest.clone();
+            }
+            body["result"][field] = json!(value);
+            execute_body(&server, body).await;
+            let mut statement = session.statement();
+            statement.spec().sql("resultless command");
+            let error = statement
+                .execute()
+                .await
+                .err()
+                .expect("invalid initial metadata must not return an empty cursor");
+            assert_eq!(error.code, ErrorCode::DataLoss, "{field}={value}");
+            assert_eq!(error.sql_state.as_deref(), Some("HY000"), "{field}={value}");
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn initial_async_failures_reach_result_consumers_without_get() {
+    for state in ["FAILED", "CANCELED"] {
+        for wait in [false, true] {
+            let server = server().await;
+            let session = open(&server, true).await;
+            // A synchronous rejection can omit statement_id because no statement opened.
+            execute_body(&server, json!({"status":{"state":state, "sql_state":"42P01", "error":{"error_code":"TABLE_OR_VIEW_NOT_FOUND","message":"missing table"}, "display_message":"server terminal detail"}})).await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT * FROM missing_table");
+            let executed = statement.submit().await.unwrap();
+            let error = if wait {
+                executed.await_result().await
+            } else {
+                executed.fetch_result().await
+            }
+            .err()
+            .expect("terminal failure must remain an error");
+            assert_eq!(
+                error.code,
+                if state == "FAILED" {
+                    ErrorCode::SqlError
+                } else {
+                    ErrorCode::Cancelled
+                }
+            );
+            if state == "FAILED" {
+                assert_eq!(error.sql_state.as_deref(), Some("42P01"));
+            }
+            assert_eq!(
+                error.display_message.as_deref(),
+                Some("server terminal detail")
+            );
+            assert!(!server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.method.as_str() == "GET"));
+            executed.close().await.unwrap();
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+        }
     }
 }
 
@@ -322,6 +419,16 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
         "manifest":{"format":"ARROW_BATCH"}}),
         "HY000",
     ));
+    for manifest in [
+        None,
+        Some(json!({"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}})),
+    ] {
+        let mut body = json!({"status":{"state":"SUCCEEDED"},"result":{"data_array":[["x"]]}});
+        if let Some(manifest) = manifest {
+            body["manifest"] = manifest;
+        }
+        cases.push((body, "HY000"));
+    }
     let mut manifest_only = good.clone();
     manifest_only.as_object_mut().unwrap().remove("result");
     cases.push((manifest_only, "HYC00"));
