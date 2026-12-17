@@ -20,22 +20,19 @@ fn malformed(message: &str) -> Error {
     Error::data_loss().message(message).with_sql_state("HY000")
 }
 
-fn physical_schema(manifest: &ResultManifest) -> Result<SchemaRef> {
-    if !matches!(manifest.format.as_str(), "ARROW_BATCH" | "ARROW_STREAM") {
-        return Err(if manifest.format == "COLUMN_BASED_SET" {
-            Error::not_implemented()
-                .message("APC column-based results are not supported")
-                .with_sql_state("HYC00")
-        } else {
-            malformed("unknown APC result format")
-        });
+pub(super) fn physical_schema(manifest: &ResultManifest) -> Result<SchemaRef> {
+    if !matches!(
+        manifest.format.as_str(),
+        "ARROW_BATCH" | "ARROW_STREAM" | "COLUMN_BASED_SET"
+    ) {
+        return Err(malformed("unknown APC result format"));
     }
     if manifest.schema.column_count < 0
         || manifest.schema.column_count as usize != manifest.schema.columns.len()
     {
         return Err(malformed("inconsistent APC manifest column count"));
     }
-    match manifest.arrow_schema.as_deref() {
+    let physical = match manifest.arrow_schema.as_deref() {
         Some(bytes) if !bytes.is_empty() => {
             let mut reader = StreamReader::try_new(Cursor::new(bytes), None)
                 .map_err(|_| malformed("invalid APC manifest.arrow_schema"))?;
@@ -43,17 +40,20 @@ fn physical_schema(manifest: &ResultManifest) -> Result<SchemaRef> {
             if schema.fields().len() != manifest.schema.columns.len() || reader.next().is_some() {
                 return Err(malformed("inconsistent APC manifest.arrow_schema"));
             }
-            Ok(schema)
+            Some(schema)
         }
-        None if manifest.schema.column_count == 0 => Ok(Arc::new(Schema::empty())),
-        Some(_) => Err(malformed("empty APC manifest.arrow_schema")),
-        None => Err(malformed(
-            "APC Arrow result is missing manifest.arrow_schema",
-        )),
+        Some(_) => return Err(malformed("empty APC manifest.arrow_schema")),
+        None => None,
+    };
+    if manifest.format == "COLUMN_BASED_SET" {
+        return super::columnar::schema(manifest);
     }
+    physical
+        .or_else(|| (manifest.schema.column_count == 0).then(|| Arc::new(Schema::empty())))
+        .ok_or_else(|| malformed("APC Arrow result is missing manifest.arrow_schema"))
 }
 
-fn compression(manifest: &ResultManifest) -> Result<CompressionCodec> {
+pub(super) fn compression(manifest: &ResultManifest) -> Result<CompressionCodec> {
     match manifest.result_compression.as_deref() {
         None | Some("NONE") => Ok(CompressionCodec::None),
         Some("LZ4_FRAME") => Ok(CompressionCodec::Lz4Frame),
@@ -63,6 +63,7 @@ fn compression(manifest: &ResultManifest) -> Result<CompressionCodec> {
 
 fn has_payload(result: &ExecuteResultData) -> bool {
     result.inline_arrow_data.is_some()
+        || result.columnar_data.is_some()
         || result
             .inline_arrow_batches
             .as_ref()
@@ -104,7 +105,29 @@ fn decode_inline(
         return Err(malformed("APC internal link is missing next_chunk_index"));
     }
     let compression = compression(manifest)?;
+    if manifest.format != "COLUMN_BASED_SET" && result.columnar_data.is_some() {
+        return Err(malformed(
+            "APC Arrow page contains unexpected columnar_data",
+        ));
+    }
     let batches = match manifest.format.as_str() {
+        "COLUMN_BASED_SET" => {
+            if result.inline_arrow_data.is_some()
+                || result
+                    .inline_arrow_batches
+                    .as_ref()
+                    .is_some_and(|b| !b.is_empty())
+            {
+                return Err(malformed(
+                    "APC columnar page contains unexpected Arrow payload",
+                ));
+            }
+            let data = result
+                .columnar_data
+                .as_ref()
+                .ok_or_else(|| malformed("APC page is missing columnar_data"))?;
+            vec![super::columnar::decode(data, schema.clone())?]
+        }
         "ARROW_BATCH" => {
             if result.inline_arrow_data.is_some() {
                 return Err(malformed(
@@ -263,7 +286,7 @@ impl ResultReaderFactory {
             };
         };
         let schema = physical_schema(manifest)?;
-        let codec = compression(manifest)?;
+        compression(manifest)?;
         if manifest.schema.column_count == 0
             && result.is_none_or(|r| {
                 !has_payload(r)
@@ -298,12 +321,14 @@ impl ResultReaderFactory {
             result = Some(&page.1);
         }
         let result = result.expect("initial result or first fetch");
+        let codec = compression(page_manifest)?;
         if let Some(links) = result
             .external_links
             .as_ref()
             .filter(|links| !links.is_empty())
         {
             if result.inline_arrow_data.is_some()
+                || result.columnar_data.is_some()
                 || result
                     .inline_arrow_batches
                     .as_ref()
@@ -316,28 +341,30 @@ impl ResultReaderFactory {
                     "CloudFetch is disabled, but APC returned cloud-storage result links",
                 ));
             }
-            let mut offset = 0_i64;
-            for link in links {
-                if link.chunk_index < 0
-                    || link.row_offset != offset
-                    || link.row_count < 0
-                    || link
-                        .next_chunk_index
-                        .is_some_and(|next| next <= link.chunk_index)
-                {
-                    return Err(malformed("inconsistent APC external cursor"));
-                }
-                offset = offset
-                    .checked_add(link.row_count)
-                    .ok_or_else(|| malformed("APC row offset overflow"))?;
-            }
-            return self.create_cloudfetch_reader(
-                statement_id,
-                links,
-                None,
-                codec,
+            let fetcher = Arc::new(super::apc_external::ApcExternalFetcher::new(
+                self.transport()?,
+                statement_id.to_string(),
                 session_attribution,
+                links.clone(),
+                schema.clone(),
+                codec,
+            )?);
+            let downloader = Arc::new(
+                ChunkDownloader::new(
+                    self.http_client.clone(),
+                    codec,
+                    self.config.speed_threshold_mbps,
+                )
+                .with_apc_schema(schema.clone()),
             );
+            let provider = StreamingCloudFetchProvider::new(
+                self.config.clone(),
+                fetcher,
+                downloader,
+                None,
+                self.runtime_handle.clone(),
+            );
+            return Ok(Box::new(CloudFetchResultReader::new(provider)));
         }
         let initial = decode_inline(page_manifest, result, 0, 0)?;
         let source = Arc::new(ApcInlineSource {

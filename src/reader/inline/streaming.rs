@@ -1088,6 +1088,57 @@ mod tests {
         assert_eq!(total, 9);
     }
 
+    #[tokio::test]
+    async fn payload_window_includes_consumer_queue_and_inflight_fetch() {
+        for window in [1, 2, 4] {
+            let chunks = (1..10)
+                .map(|index| MockChunk {
+                    bytes: build_ipc_bytes(&[index as i32]),
+                    chunk_index: index,
+                    row_offset: index,
+                    row_count: 1,
+                    next_chunk_index: (index < 9).then_some(index + 1),
+                })
+                .collect();
+            let mock = MockSource::new(chunks);
+            let provider = InlineStreamingProvider::new(
+                mock.clone(),
+                "bounded",
+                &build_ipc_bytes(&[0]),
+                0,
+                0,
+                1,
+                Some(1),
+                CompressionCodec::None,
+                window,
+                None,
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while mock.call_count() < window - 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                mock.call_count(),
+                window - 1,
+                "window {window} includes initial payload"
+            );
+            let mut batches = 0;
+            while provider.next_batch().await.unwrap().is_some() {
+                batches += 1;
+            }
+            assert_eq!(batches, 10);
+            assert_eq!(mock.call_count(), 9);
+        }
+    }
+
     /// Backpressure regression guard (PR #71 round-2, B-1).
     ///
     /// Pulls one batch (draining the initial chunk's only batch),

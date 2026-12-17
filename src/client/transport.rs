@@ -193,6 +193,7 @@ pub(crate) struct ExecuteResultData {
     /// Present when server returns inline results instead of CloudFetch.
     pub(crate) inline_arrow_data: Option<Vec<u8>>,
     pub(crate) inline_arrow_batches: Option<Vec<crate::types::sea::NativeArrowBatch>>,
+    pub(crate) columnar_data: Option<crate::reader::columnar::ColumnarData>,
     /// Per-chunk metadata for the inline-Arrow streaming path. Only
     /// meaningful when `inline_arrow_data` is `Some(_)`. The
     /// `inline_next_chunk_index` field is the signal: `Some(N)` →
@@ -217,7 +218,8 @@ impl ExecuteResponse {
                     || result
                         .inline_arrow_batches
                         .as_ref()
-                        .is_some_and(|b| !b.is_empty()))
+                        .is_some_and(|b| !b.is_empty())
+                    || result.columnar_data.is_some())
                 && result.inline_next_chunk_index.is_none()
         })
     }

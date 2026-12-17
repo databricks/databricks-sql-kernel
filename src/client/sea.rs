@@ -226,6 +226,8 @@ struct ApcResultData {
     common: crate::types::sea::ResultData,
     #[serde(default)]
     arrow_batches: Option<Vec<crate::types::sea::NativeArrowBatch>>,
+    #[serde(default)]
+    columnar_data: Option<crate::reader::columnar::ColumnarData>,
 }
 
 fn slice_is_empty<T>(values: &&[T]) -> bool {
@@ -543,6 +545,7 @@ impl SeaRestTransport {
             external_links,
             inline_arrow_data: result.attachment,
             inline_arrow_batches: None,
+            columnar_data: None,
             inline_chunk_index: result.chunk_index,
             inline_row_offset: result.row_offset,
             inline_row_count: result.row_count,
@@ -563,6 +566,7 @@ impl SeaRestTransport {
         }
         let mut converted = Self::convert_result_data(result.common)?;
         converted.inline_arrow_batches = result.arrow_batches;
+        converted.columnar_data = result.columnar_data;
         Ok(converted)
     }
 
@@ -1956,17 +1960,8 @@ impl Transport for SeaRestTransport {
         row_offset: i64,
         session_attribution: SessionAttribution,
     ) -> Result<ChunkLinkFetchResult> {
-        let mut url =
+        let url =
             self.result_chunks_url(statement_id, chunk_index, row_offset, session_attribution);
-        if self.is_all_purpose_cluster() {
-            url = self.target_query(format!(
-                "{}/statements/{}/result/chunks/{}?row_offset={}",
-                self.statement_read_base_url(session_attribution),
-                statement_id,
-                chunk_index,
-                row_offset,
-            ))?;
-        }
 
         debug!("Getting result chunks at {}", url);
 

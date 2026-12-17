@@ -20,7 +20,9 @@
 //! - `InlineArrowProvider`: Handles inline Arrow data embedded in responses
 
 mod apc;
+mod apc_external;
 pub mod cloudfetch;
+pub(crate) mod columnar;
 pub mod inline;
 pub mod post_processor;
 #[cfg(test)]
@@ -2193,6 +2195,7 @@ mod tests {
                 // continuation is missing.
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(0),
@@ -2236,6 +2239,7 @@ mod tests {
                 // `total_chunk_count`, the guard erroneously fired.
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),
@@ -2270,6 +2274,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 // Critical: row_count missing on an
@@ -2305,6 +2310,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: None,
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),
@@ -2353,6 +2359,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(0),
@@ -2411,6 +2418,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),
