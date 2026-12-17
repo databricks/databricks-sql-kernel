@@ -260,6 +260,7 @@ userinfo replaced by `***`.
 | `username` | Proxy basic-auth (SOCKS5: RFC 1929) username. Overrides credentials embedded in `url`. | `None` |
 | `password` | Proxy basic-auth password. Ignored unless `username` is set. Redacted in `Debug`. | `None` |
 | `bypass_hosts` | Comma-separated hosts/domains to bypass the proxy, e.g. `localhost,*.internal.corp,.example.com`. | `None` |
+| `auth` | `ProxyAuth::Default` (Basic from `username` or the URL, or none), `ProxyAuth::Negotiate { service, host, realm }` (Kerberos with the ambient credentials; target `HTTP@<proxy host>` by default, `service/host@realm` when `realm` is set) or `ProxyAuth::NegotiateCallback` (tokens from a caller callback). Negotiate sends a fresh token on every `CONNECT` to the proxy and never to the server. It needs an `http://` `url` and no Basic credentials (`InvalidArgument`). Session open fails with `Unauthenticated` when no token can be created. A proxy 407 fails the request, with no fallback. `Negotiate` needs the cargo feature `proxy-negotiate`. C ABI: `kernel_session_config_set_proxy_negotiate`. Python: `proxy_negotiate_token`. | `Default` |
 
 ## `TlsConfig` — TLS / SSL (optional)
 

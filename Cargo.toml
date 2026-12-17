@@ -178,11 +178,16 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # `tls-rustls` on Windows only. Loads the OS trust store for the revocation verifier (see
 # `src/client/tls_revocation.rs`), the same store reqwest's `rustls-tls-native-roots` loads.
 rustls-native-certs = { version = "0.8", optional = true }
+# `proxy-negotiate` on Windows: Kerberos tokens through SSPI. MIT/Apache-2.0.
+cross-krb5 = { version = "0.5", optional = true, default-features = false }
 
 # `pthread_sigmask` for kernel-owned runtime threads (`src/util/runtime.rs`).
 # Already in the graph through tokio, so no new crate is added.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# `proxy-negotiate` on Unix: Kerberos tokens through GSSAPI (MIT Kerberos
+# `libgssapi_krb5` on Linux, GSS.framework on macOS). MIT.
+libgssapi = { version = "0.11", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
@@ -253,6 +258,13 @@ tls-rustls = [
     "dep:webpki-roots",
     "dep:rustls-native-certs",
 ]
+# Kerberos (`Proxy-Authorization: Negotiate`) proxy authentication for
+# `ProxyAuth::Negotiate`; without it `Negotiate` is rejected as unsupported.
+# `ProxyAuth::NegotiateCallback` works either way. Links `libgssapi` on Unix
+# and `cross-krb5` (SSPI) on Windows. Unix builds with this feature need the
+# GSSAPI headers (`libkrb5-dev` on Debian/Ubuntu) and libclang, because
+# `libgssapi` generates its bindings at build time.
+proxy-negotiate = ["dep:libgssapi", "dep:cross-krb5"]
 
 [lib]
 name = "databricks_sql_kernel"

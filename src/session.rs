@@ -70,7 +70,9 @@ use crate::metadata_v0::Metadata;
 use crate::reader::ResultReaderFactory;
 use crate::statement::executed_async::ExecutedAsyncStatement;
 use crate::statement::mutable::Statement;
-use crate::statement::timeout::TimeoutCleanupManager;
+use crate::statement::timeout::{
+    CleanupAction, StatementCleanupManager, ABANDONED_METADATA_CLEANUP,
+};
 use crate::telemetry::{DriverSystemConfiguration, OperationType, TelemetryRuntime};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -111,8 +113,9 @@ pub(crate) struct SessionInner {
     /// (e.g. the [`Drop`] impl below).
     runtime_handle: tokio::runtime::Handle,
 
-    /// Admission control for timeout cleanup.
-    timeout_cleanup: TimeoutCleanupManager,
+    /// Admission control for detached statement cleanup, shared with the
+    /// transport.
+    statement_cleanup: StatementCleanupManager,
 
     /// Tracing span tagged with `session_id`. Every public method
     /// enters this span via `let _g = self.inner.log_span.enter();`
@@ -157,6 +160,12 @@ pub(crate) struct SessionInner {
     /// a Private Preview feature; setting this `false` opts in.
     ignore_transactions: bool,
     storage: Arc<crate::volume::Storage>,
+
+    /// Negotiate proxy relay every client of this session connects through.
+    /// It stops when the last handle that holds the session is dropped, after
+    /// `Session::close` or the drop cleanup has sent `DeleteSession` and
+    /// flushed telemetry.
+    proxy_relay: Option<Arc<crate::client::proxy_relay::ProxyRelay>>,
 }
 
 impl SessionInner {
@@ -211,10 +220,24 @@ impl SessionInner {
     }
 
     pub(crate) fn dispatch_timeout_cleanup(&self, statement_id: Option<String>) {
-        self.timeout_cleanup.dispatch(
+        self.statement_cleanup.dispatch(
             &self.runtime_handle,
             Arc::clone(&self.transport),
             statement_id,
+            CleanupAction::CancelAndClose,
+            "client query timeout",
+        );
+    }
+
+    /// Close a metadata statement that no result stream will own, because its
+    /// caller went away or reading its result failed.
+    pub(crate) fn dispatch_abandoned_close(&self, statement_id: String) {
+        self.statement_cleanup.dispatch(
+            &self.runtime_handle,
+            Arc::clone(&self.transport),
+            Some(statement_id),
+            CleanupAction::Close,
+            ABANDONED_METADATA_CLEANUP,
         );
     }
 
@@ -249,8 +272,16 @@ impl SessionInner {
             return; // already closed / closing
         }
         let transport = Arc::clone(&self.transport);
+        // The delete and the telemetry flush still go through the Negotiate
+        // relay.
+        let proxy_relay = self.proxy_relay.clone();
+        let telemetry = proxy_relay.as_ref().map(|_| self.telemetry.connection());
         self.runtime_handle.spawn(async move {
             let _ = transport.delete_session().await;
+            if let Some(telemetry) = telemetry {
+                telemetry.finish().await;
+            }
+            drop(proxy_relay);
         });
     }
 }
@@ -380,7 +411,7 @@ impl Session {
 
         // 1. HTTP client — built before auth so OAuth providers can use
         //    it for OIDC discovery / token endpoint calls.
-        let http_client_config = build_http_client_config(&config, org_id, client_key_pem);
+        let mut http_client_config = build_http_client_config(&config, org_id, client_key_pem);
         // Checked before the client-construction wrapping below, so the
         // configuration error keeps its InvalidArgument category.
         let revocation = crate::client::http::revocation_mode(
@@ -390,6 +421,10 @@ impl Session {
         crate::client::http::check_revocation_support(&http_client_config.tls, revocation)?;
         validate_revocation_endpoint_scheme(&config, revocation)?;
         let retry_configs = build_retry_configs_for_session(&config);
+        // Negotiate: create one token first, then point every client built
+        // from this config at the relay.
+        let proxy_relay =
+            start_negotiate_relay(&config, &mut http_client_config, &runtime_handle).await?;
         // The CloudFetch retry settings disable retries, so Volume transfers
         // use the SQL ones.
         let storage_retry = retry_configs[&RequestCategory::Sea].clone();
@@ -447,6 +482,8 @@ impl Session {
             runtime_handle.clone(),
         );
         sea.set_reader_factory(reader_factory, runtime_handle.clone());
+        let statement_cleanup = StatementCleanupManager::default();
+        sea.set_statement_cleanup(statement_cleanup.clone());
         let transport: Arc<dyn Transport> = sea;
 
         // 4. Mint the session on the server.
@@ -494,6 +531,7 @@ impl Session {
             config.driver_system_configuration.clone(),
             http_client,
             session_info.session_id.clone(),
+            proxy_relay.is_some(),
         ));
         telemetry
             .connection()
@@ -515,7 +553,7 @@ impl Session {
                 session_id: session_info.session_id,
                 config,
                 runtime_handle,
-                timeout_cleanup: TimeoutCleanupManager::default(),
+                statement_cleanup,
                 log_span,
                 telemetry,
                 feature_flags,
@@ -525,6 +563,7 @@ impl Session {
                 autocommit: std::sync::atomic::AtomicBool::new(true),
                 ignore_transactions: defaults.ignore_transactions,
                 storage,
+                proxy_relay,
             }),
         })
     }
@@ -1216,6 +1255,8 @@ fn build_proxy_config(proxy: Option<&ProxyConfig>) -> HttpProxyConfig {
         username,
         password,
         bypass_hosts,
+        // Negotiate is applied by `start_negotiate_relay`.
+        auth: _,
     } = proxy.clone();
     HttpProxyConfig {
         url,
@@ -1223,6 +1264,53 @@ fn build_proxy_config(proxy: Option<&ProxyConfig>) -> HttpProxyConfig {
         password,
         bypass_hosts,
     }
+}
+
+/// With Negotiate proxy auth, create one token (bounded by the connect
+/// timeout), start the relay and point `http_config` at it. Returns `None`
+/// for [`ProxyAuth::Default`](crate::config::ProxyAuth::Default).
+async fn start_negotiate_relay(
+    config: &SessionConfig,
+    http_config: &mut HttpClientConfig,
+    runtime: &tokio::runtime::Handle,
+) -> Result<Option<Arc<crate::client::proxy_relay::ProxyRelay>>> {
+    let Some(proxy) = config.proxy.as_ref() else {
+        return Ok(None);
+    };
+    let Some(source) = crate::client::proxy_negotiate::NegotiateSource::resolve(
+        proxy.url.as_deref(),
+        proxy.username.as_deref(),
+        proxy.password.as_deref(),
+        &proxy.auth,
+    )?
+    else {
+        return Ok(None);
+    };
+    let preflight = source.clone();
+    let timeout = http_config.connect_timeout;
+    match tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || preflight.header()),
+    )
+    .await
+    {
+        Ok(Ok(token)) => drop(token?),
+        Ok(Err(e)) => {
+            return Err(Error::internal().message(format!("Negotiate proxy token task failed: {e}")))
+        }
+        Err(_) => {
+            return Err(Error::timeout().message(format!(
+                "Negotiate proxy authentication failed: no token within {}s",
+                timeout.as_secs_f64()
+            )))
+        }
+    }
+    // `resolve` accepted the URL, so it is set.
+    let url = proxy.url.as_deref().unwrap_or_default();
+    let relay =
+        crate::client::proxy_relay::ProxyRelay::start(runtime, source, url, timeout).await?;
+    http_config.proxy = relay.proxy_config(proxy.bypass_hosts.clone());
+    Ok(Some(relay))
 }
 
 /// End-to-end wall-clock budget for downloading a single CloudFetch
@@ -3767,11 +3855,23 @@ mod is_open_tests {
             .expect("stream exhausted")
             .is_none());
         drop(stream);
+        // Dropping a pending metadata future before completion still finalizes
+        // its telemetry event as Cancelled.
+        let metadata = session.metadata();
+        tokio::select! {
+            biased;
+            _ = metadata.list_catalogs() => panic!("dropped probe should not complete"),
+            _ = std::future::ready(()) => {}
+        }
         session.close().await.expect("close succeeds");
 
-        let metadata_log = exported_logs(&exporter)
-            .into_iter()
-            .find(|log| operation_type(log) == Some("LIST_CATALOGS"))
+        let logs = exported_logs(&exporter);
+        let metadata_log = logs
+            .iter()
+            .find(|log| {
+                operation_type(log) == Some("LIST_CATALOGS")
+                    && log["entry"]["sql_driver_log"].get("error_info").is_none()
+            })
             .expect("metadata event exported");
         let sql_log = &metadata_log["entry"]["sql_driver_log"];
         assert_eq!(
@@ -3787,6 +3887,13 @@ mod is_open_tests {
         assert!(
             sql_log.get("error_info").is_none(),
             "successful metadata call should not export error telemetry"
+        );
+        assert!(
+            logs.iter().any(|log| {
+                operation_type(log) == Some("LIST_CATALOGS")
+                    && log["entry"]["sql_driver_log"]["error_info"]["error_name"] == "Cancelled"
+            }),
+            "dropped pending metadata call should export Cancelled telemetry"
         );
     }
 
