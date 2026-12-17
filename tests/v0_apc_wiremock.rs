@@ -37,15 +37,24 @@ async fn storage_server() -> MockServer {
 }
 
 async fn server() -> MockServer {
+    server_negotiating(Some(42250), None).await
+}
+
+async fn server_negotiating(negotiated: Option<i64>, session_version: Option<i64>) -> MockServer {
     let server = MockServer::start().await;
+    let mut session = json!({"session_id":"raw-session"});
+    if let Some(version) = negotiated {
+        session["negotiated_protocol_version"] = json!(version);
+    }
+    if let Some(version) = session_version {
+        session["session_version"] = json!({"version_id": version});
+    }
     Mock::given(method("POST"))
         .and(path("/api/2.0/sql/sessions"))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("x-databricks-rt-session", "true")
-                .set_body_json(
-                    json!({"session_id":"raw-session", "negotiated_protocol_version":42250}),
-                ),
+                .set_body_json(session),
         )
         .mount(&server)
         .await;
@@ -1462,11 +1471,16 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
 }
 
 #[tokio::test]
-async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
+async fn unsupported_bindings_and_catalogs_reject_before_any_statement_dispatch() {
     let server = server().await;
     let session = open(&server, true).await;
-    for native in [false, true] {
-        for value in [TypedValue::Int64(1), TypedValue::Binary(vec![1, 2])] {
+    // Native arrays stay unavailable even at V10, and binary has no APC scalar form.
+    for (native, value) in [
+        (false, TypedValue::Binary(vec![1, 2])),
+        (true, TypedValue::Int64(1)),
+        (true, TypedValue::Binary(vec![1, 2])),
+    ] {
+        {
             let mut statement = session.statement();
             statement
                 .spec()
@@ -1501,6 +1515,29 @@ async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
                 Some("HYC00")
             );
         }
+    }
+    // Raw typed bindings, as the C ABI binder sends them, reject binary and complex types
+    // even with parameterized type text.
+    for param_type in [
+        "BINARY",
+        "binary",
+        "VARBINARY",
+        "ARRAY<INT>",
+        "MAP<STRING,INT>",
+        "STRUCT<a:INT>",
+        "VARIANT",
+        "GEOGRAPHY",
+        "GEOMETRY",
+        " gEoMeTrY (3857) ",
+    ] {
+        let mut statement = session.statement();
+        statement.spec().sql("INSERT INTO t VALUES (?)").param_raw(
+            None,
+            param_type,
+            Some("x".into()),
+        );
+        let error = statement.execute().await.err().unwrap();
+        assert_eq!(error.sql_state.as_deref(), Some("HYC00"), "{param_type}");
     }
     let metadata = session.metadata();
     assert_eq!(
@@ -1545,6 +1582,104 @@ async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
         .iter()
         .any(|r| r.url.path().contains("statements")));
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn scalar_parameters_need_the_current_sessions_v8_negotiation() {
+    // `session_version` is a different counter and never grants the capability.
+    for (negotiated, session_version, allowed) in [
+        (None, None, false),
+        (None, Some(99), false),
+        (Some(42247), Some(99), false),
+        (Some(42248), None, true),
+        (Some(42250), Some(99), true),
+    ] {
+        let server = server_negotiating(negotiated, session_version).await;
+        let session = open(&server, false).await;
+        execute_body(&server, inline(vec![Some(7)], "ARROW_BATCH", false)).await;
+        for submit in [false, true] {
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT ?, ?, ?, ?, ?, ?, ?, ?");
+            for (index, value) in [
+                TypedValue::Int64(5),
+                TypedValue::Null,
+                TypedValue::Variant(r#"{"k":[1,null,"x"]}"#.into()),
+                TypedValue::Geography {
+                    wkt: "POINT(1 2)".into(),
+                    srid: Some(4326),
+                    wkb: None,
+                },
+                TypedValue::Geometry {
+                    wkt: "LINESTRING(0 0,1 1)".into(),
+                    srid: Some(3857),
+                    wkb: None,
+                },
+                TypedValue::Interval("INTERVAL '1' DAY".into()),
+                TypedValue::Decimal {
+                    value: "-123.4567".into(),
+                    precision: 12,
+                    scale: 4,
+                },
+                TypedValue::TimestampNtz(
+                    chrono::NaiveDate::from_ymd_opt(2026, 5, 7)
+                        .unwrap()
+                        .and_hms_micro_opt(12, 0, 0, 123_456)
+                        .unwrap(),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                statement.spec().param(index + 1, value).unwrap();
+            }
+            if !allowed {
+                let error = if submit {
+                    statement.submit().await.err().unwrap()
+                } else {
+                    statement.execute().await.err().unwrap()
+                };
+                assert_eq!(error.sql_state.as_deref(), Some("HYC00"), "{error:?}");
+            } else if submit {
+                let executed = statement.submit().await.unwrap();
+                executed.close().await.unwrap();
+            } else {
+                let executed = statement.execute().await.unwrap();
+                executed.close().await.unwrap();
+            }
+            statement.close().await.unwrap();
+        }
+        let bodies: Vec<Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        if !allowed {
+            assert!(bodies.is_empty(), "{negotiated:?} dispatched {bodies:?}");
+        } else {
+            assert_eq!(bodies.len(), 2);
+            for body in &bodies {
+                assert_eq!(
+                    body["parameters"],
+                    json!([
+                        {"ordinal":1,"type":"BIGINT","value":"5"},
+                        {"ordinal":2,"type":"STRING","value":null},
+                        {"ordinal":3,"type":"STRING","value":r#"{"k":[1,null,"x"]}"#},
+                        {"ordinal":4,"type":"STRING","value":"POINT(1 2)"},
+                        {"ordinal":5,"type":"STRING","value":"LINESTRING(0 0,1 1)"},
+                        {"ordinal":6,"type":"INTERVAL","value":"INTERVAL '1' DAY"},
+                        {"ordinal":7,"type":"DECIMAL(12,4)","value":"-123.4567"},
+                        {"ordinal":8,"type":"TIMESTAMP_NTZ","value":"2026-05-07 12:00:00.123456"}
+                    ])
+                );
+                assert!(body.get("parameter_sets").is_none());
+                assert!(body.get("warehouse_id").is_none());
+            }
+        }
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

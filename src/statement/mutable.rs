@@ -912,15 +912,41 @@ impl Statement {
         &self,
         wait_timeout_secs: Option<&str>,
     ) -> Result<(String, ExecutionParams)> {
-        if self.session.transport().is_all_purpose_cluster()
-            && (!self.spec.positional_params.is_empty()
-                || !self.spec.named_params.is_empty()
-                || !self.spec.raw_params.is_empty()
-                || !self.spec.parameter_sets.is_empty())
-        {
-            return Err(Error::not_implemented()
-                .message("APC bound parameters and native arrays are not supported")
-                .with_sql_state("HYC00"));
+        if self.session.transport().is_all_purpose_cluster() {
+            // Scalar capability is checked against the session's negotiated protocol
+            // version when the request is built; binary and complex values and native
+            // arrays have no APC wire form.
+            if !self.spec.parameter_sets.is_empty() {
+                return Err(Error::not_implemented()
+                    .message("APC native parameter arrays are not supported")
+                    .with_sql_state("HYC00"));
+            }
+            let binary = self
+                .spec
+                .positional_params
+                .iter()
+                .chain(self.spec.named_params.values())
+                .any(|value| matches!(value, TypedValue::Binary(_)))
+                || self.spec.raw_params.iter().any(|parameter| {
+                    let base = parameter.param_type.split(['<', '(']).next().unwrap_or("");
+                    [
+                        "BINARY",
+                        "VARBINARY",
+                        "ARRAY",
+                        "MAP",
+                        "STRUCT",
+                        "VARIANT",
+                        "GEOGRAPHY",
+                        "GEOMETRY",
+                    ]
+                    .iter()
+                    .any(|unsupported| base.trim().eq_ignore_ascii_case(unsupported))
+                });
+            if binary {
+                return Err(Error::not_implemented()
+                    .message("APC binary and complex parameters are not supported")
+                    .with_sql_state("HYC00"));
+            }
         }
         build_execute_params(&self.spec, wait_timeout_secs)
     }

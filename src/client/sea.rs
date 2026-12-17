@@ -57,6 +57,10 @@ const SEA_SYNC_METADATA_HEADER: &str = "x-databricks-sea-can-run-fully-sync";
 const REALTIME_SESSION_HEADER: &str = "x-databricks-rt-session";
 /// DBSQL omits session versions, while server-issued FAST versions start at 1.
 const NO_SESSION_VERSION: i64 = 0;
+/// A CreateSession response without `negotiated_protocol_version` negotiated nothing.
+const NO_NEGOTIATED_PROTOCOL_VERSION: i64 = 0;
+/// First negotiated protocol version (V8) that accepts native scalar parameters on APC.
+const APC_SCALAR_PARAMETERS_PROTOCOL_VERSION: i64 = 42248;
 
 /// Identifies the Thrift metadata operation represented by a SEA SQL
 /// statement. The server uses this together with
@@ -320,6 +324,8 @@ pub(crate) struct SeaRestTransport {
     config: TransportConfig,
     session_route: OnceLock<SessionRoute>,
     session_version: AtomicI64,
+    /// The protocol version the server negotiated for this transport's one session.
+    negotiated_protocol_version: AtomicI64,
     reader_factory: OnceLock<ResultReaderFactory>,
     runtime_handle: OnceLock<RuntimeHandle>,
     statement_cleanup: OnceLock<StatementCleanupManager>,
@@ -363,6 +369,7 @@ impl SeaRestTransport {
             config,
             session_route: OnceLock::new(),
             session_version: AtomicI64::new(NO_SESSION_VERSION),
+            negotiated_protocol_version: AtomicI64::new(NO_NEGOTIATED_PROTOCOL_VERSION),
             reader_factory: OnceLock::new(),
             runtime_handle: OnceLock::new(),
             statement_cleanup: OnceLock::new(),
@@ -449,6 +456,13 @@ impl SeaRestTransport {
     fn current_session_version(&self) -> Option<SessionVersion> {
         let version_id = self.session_version.load(Ordering::SeqCst);
         (version_id != NO_SESSION_VERSION).then_some(SessionVersion { version_id })
+    }
+
+    /// Whether the current session's negotiation allows native scalar parameters.
+    /// `session_version` is a different counter and grants nothing.
+    fn supports_scalar_parameters(&self) -> bool {
+        self.negotiated_protocol_version.load(Ordering::SeqCst)
+            >= APC_SCALAR_PARAMETERS_PROTOCOL_VERSION
     }
 
     fn observe_session_version(&self, version: Option<SessionVersion>) {
@@ -918,9 +932,14 @@ impl SeaRestTransport {
                     .message("APC remote catalogs are not supported")
                     .with_sql_state("HYC00"));
             }
-            if !scalar.parameters.is_empty() || !params.parameter_sets.is_empty() {
+            if !params.parameter_sets.is_empty() {
                 return Err(Error::not_implemented()
-                    .message("APC bound parameters and native arrays are not supported")
+                    .message("APC native parameter arrays are not supported")
+                    .with_sql_state("HYC00"));
+            }
+            if !scalar.parameters.is_empty() && !self.supports_scalar_parameters() {
+                return Err(Error::not_implemented()
+                    .message("APC bound parameters require negotiated protocol version V8 or later")
                     .with_sql_state("HYC00"));
             }
             if sql.len() > 16 * 1024 * 1024 {
@@ -1670,6 +1689,12 @@ impl Transport for SeaRestTransport {
             Error::invalid_state().message("SQL transport already created a session")
         })?;
         self.observe_session_version(session_response.session_version);
+        self.negotiated_protocol_version.store(
+            session_response
+                .negotiated_protocol_version
+                .unwrap_or(NO_NEGOTIATED_PROTOCOL_VERSION),
+            Ordering::SeqCst,
+        );
 
         debug!("Created session: {}", session_response.session_id);
 
