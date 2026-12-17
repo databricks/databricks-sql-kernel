@@ -1576,7 +1576,9 @@ async fn scalar_parameters_need_the_current_sessions_v8_negotiation() {
         execute_body(&server, inline(vec![Some(7)], "ARROW_BATCH", false)).await;
         for submit in [false, true] {
             let mut statement = session.statement();
-            statement.spec().sql("SELECT value FROM t WHERE a = ? AND b = ?");
+            statement
+                .spec()
+                .sql("SELECT value FROM t WHERE a = ? AND b = ?");
             statement.spec().param(1, TypedValue::Int64(5)).unwrap();
             statement.spec().param(2, TypedValue::Null).unwrap();
             if !allowed {
@@ -1587,10 +1589,10 @@ async fn scalar_parameters_need_the_current_sessions_v8_negotiation() {
                 };
                 assert_eq!(error.sql_state.as_deref(), Some("HYC00"), "{error:?}");
             } else if submit {
-                let mut executed = statement.submit().await.unwrap();
+                let executed = statement.submit().await.unwrap();
                 executed.close().await.unwrap();
             } else {
-                let mut executed = statement.execute().await.unwrap();
+                let executed = statement.execute().await.unwrap();
                 executed.close().await.unwrap();
             }
             statement.close().await.unwrap();
