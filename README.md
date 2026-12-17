@@ -73,9 +73,25 @@ APC supports unbound SQL with multiple/compressed inline `ARROW_BATCH` batches,
 complete IPC streams, and genuine resultless commands. Manifest-only results
 start with a targeted chunk-zero/row-offset-zero fetch. Continuation uses server
 chunk indices and actual per-page row counts, never deprecated manifest totals
-or chunk lists. Scalar bindings, native arrays, and remote catalogs still return
-`HYC00`; malformed result data and unknown formats return `DataLoss` with `HY000`.
+or chunk lists. Scalar bindings require the current session's CreateSession
+`negotiated_protocol_version` to be at least V8 (42248); native parameter sets
+require V10 (42250). Missing or older negotiation and binary/complex bindings
+return `HYC00` before dispatch. Native sets are preflighted together and preserve
+nested bindings and aggregate or unknown affected-row counts without replay.
+Native opt-in, SQL eligibility and parameter-array outcomes remain consumer policy.
+Malformed result data and unknown formats return `DataLoss` with `HY000`.
 Local metadata remains available.
+
+The existing remote metadata APIs also support APC. Native SHOW operations request
+`ARROW_STREAM` and preserve their operation/native headers; the P2 reader accepts
+returned Arrow attachments or logical-schema `COLUMN_BASED_SET` vectors.
+Procedure/procedure-column SELECTs keep ordinary `ARROW_BATCH`, their operation
+header, no require-native header, and their established result reshaping. Metadata
+execution retains the fully-sync advisory. Current-catalog/schema lookups remain
+ordinary SQL without metadata headers. Native normalization runs only on explicitly
+native metadata after shared result post-processing; canonical kernel schemas,
+including the 23-column GetColumns schema, stay separate from ODBC projections.
+No public metadata or async interface is added.
 Client-visible ODBC behavior also requires a matching driver consumer and
 server admission for its real identity; local tests do not establish admission.
 

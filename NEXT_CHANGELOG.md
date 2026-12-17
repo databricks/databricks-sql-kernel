@@ -20,10 +20,15 @@ changes go in their respective binding's NEXT_CHANGELOG.
   V10 (42250), preflight all sets before submission, preserve nested wire bindings
   and report faithful aggregate affected-row counts when available. Native opt-in,
   SQL eligibility and array outcomes remain caller policy. Binary and complex
-  parameters and remote catalogs still fail explicitly.
+  parameters still fail explicitly.
   Deprecated APC totals never hide or truncate decoded rows.
   Inline payload windows include the consumer, queue, and fetch/decode in flight;
   existing CloudFetch download, compression, retry, and refresh policy is retained.
+- APC support for existing remote metadata APIs, with native SHOW classification,
+  Arrow-stream/columnar decoding, canonical native normalization, and unchanged
+  non-native/procedure reshaping. Procedure SELECTs and current-namespace lookups
+  retain their ordinary-SQL format and header distinctions. No public metadata or
+  async interface is added; ODBC-specific projections remain in the driver.
 - **C ABI:** `kernel_session_is_all_purpose_cluster` reports the frozen target
   kind after session open without a server request. Existing result interfaces
   and warehouse routing are unchanged.

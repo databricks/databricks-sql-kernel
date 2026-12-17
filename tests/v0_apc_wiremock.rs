@@ -20,8 +20,8 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use databricks_sql_kernel::{
-    AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, Identifier, LikePattern,
-    ResultBatch, ResultConfig, Session, StatementStatus, TypedValue,
+    AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, LikePattern, ResultBatch,
+    ResultConfig, Session, StatementStatus, TypedValue,
 };
 use serde_json::{json, Value};
 use std::io::Write;
@@ -1471,7 +1471,7 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
 }
 
 #[tokio::test]
-async fn unsupported_bindings_and_catalogs_reject_before_any_statement_dispatch() {
+async fn unsupported_bindings_reject_and_local_empty_metadata_skip_statement_dispatch() {
     let server = server().await;
     let session = open(&server, true).await;
     // Binary has no APC scalar or native-array form, including on a V10 session.
@@ -1534,36 +1534,6 @@ async fn unsupported_bindings_and_catalogs_reject_before_any_statement_dispatch(
         assert_eq!(error.sql_state.as_deref(), Some("HYC00"), "{param_type}");
     }
     let metadata = session.metadata();
-    assert_eq!(
-        metadata
-            .list_catalogs()
-            .await
-            .err()
-            .unwrap()
-            .sql_state
-            .as_deref(),
-        Some("HYC00")
-    );
-    assert_eq!(
-        metadata
-            .primary_keys(None, None, Identifier::new("t").unwrap())
-            .await
-            .err()
-            .unwrap()
-            .sql_state
-            .as_deref(),
-        Some("HYC00")
-    );
-    assert_eq!(
-        metadata
-            .functions(None, None, None)
-            .await
-            .err()
-            .unwrap()
-            .sql_state
-            .as_deref(),
-        Some("HYC00")
-    );
     let mut empty = metadata
         .list_columns(None, None, Some(LikePattern::new("").unwrap()), None)
         .await

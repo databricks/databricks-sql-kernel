@@ -929,11 +929,6 @@ impl SeaRestTransport {
         metadata_operation: Option<MetadataOperation>,
     ) -> Result<reqwest::Request> {
         if self.is_all_purpose_cluster() {
-            if metadata_operation.is_some() {
-                return Err(Error::not_implemented()
-                    .message("APC remote catalogs are not supported")
-                    .with_sql_state("HYC00"));
-            }
             if !params.parameter_sets.is_empty() && !self.supports_native_parameter_sets() {
                 return Err(Error::not_implemented()
                     .message("APC native parameter sets require negotiated protocol version V10 or later")
@@ -975,7 +970,9 @@ impl SeaRestTransport {
             catalog: scalar.catalog.clone(),
             schema: scalar.schema.clone(),
             disposition: "INLINE_OR_EXTERNAL_LINKS".to_string(),
-            format: if self.is_all_purpose_cluster() {
+            format: if self.is_all_purpose_cluster()
+                && !metadata_operation.is_some_and(MetadataOperation::supports_thrift_native)
+            {
                 "ARROW_BATCH"
             } else {
                 "ARROW_STREAM"
