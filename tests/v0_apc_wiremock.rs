@@ -315,6 +315,67 @@ async fn optional_native_row_count_is_checked_only_when_present() {
 }
 
 #[tokio::test]
+async fn arrow_stream_counts_and_initial_positions_match_decoded_rows() {
+    for values in [vec![Some(7), None, Some(9)], vec![]] {
+        let actual = values.len() as i64;
+        for (row_count, row_offset, chunk_index, valid) in [
+            (None, None, None, true),
+            (Some(actual), Some(0), Some(0), true),
+            (Some(actual + 1), Some(0), Some(0), false),
+            (Some(0), Some(0), Some(0), actual == 0),
+            (Some(-1), Some(0), Some(0), false),
+            (Some(actual), Some(1), Some(0), false),
+            (Some(actual), Some(-1), Some(0), false),
+            (Some(actual), Some(0), Some(1), false),
+            (Some(actual), Some(0), Some(-1), false),
+        ] {
+            let server = server().await;
+            let session = open(&server, true).await;
+            let mut body = inline(values.clone(), "ARROW_STREAM", false);
+            for (name, value) in [
+                ("row_count", row_count),
+                ("row_offset", row_offset),
+                ("chunk_index", chunk_index),
+            ] {
+                match value {
+                    Some(value) => body["result"][name] = json!(value),
+                    None => {
+                        body["result"].as_object_mut().unwrap().remove(name);
+                    }
+                }
+            }
+            execute_body(&server, body).await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT value");
+            let result = statement.execute().await;
+            if valid {
+                let mut executed = result.expect("matching or omitted metadata must preserve rows");
+                let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap()
+                else {
+                    panic!("expected Arrow batch")
+                };
+                let decoded = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                assert_eq!(decoded.iter().collect::<Vec<_>>(), values);
+                assert!(executed.next_batch().await.unwrap().is_none());
+                executed.close().await.unwrap();
+            } else {
+                let error = result
+                    .err()
+                    .expect("inconsistent supplied metadata must not yield a cursor");
+                assert_eq!(error.code, ErrorCode::DataLoss);
+                assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+            }
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
     for body in [
         inline(vec![], "ARROW_BATCH", false),

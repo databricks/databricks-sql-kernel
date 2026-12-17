@@ -528,7 +528,7 @@ impl ResultReaderFactory {
             Some("LZ4_FRAME") => CompressionCodec::Lz4Frame,
             _ => return Err(malformed("unknown APC Arrow compression codec")),
         };
-        let batches = match manifest.format.as_str() {
+        let (batches, native_row_count) = match manifest.format.as_str() {
             "ARROW_BATCH" => {
                 if result.inline_arrow_data.is_some() {
                     return Err(malformed(
@@ -559,15 +559,7 @@ impl ResultReaderFactory {
                     bytes,
                     compression,
                 )?;
-                let actual = batches.iter().map(|b| b.num_rows() as i64).sum::<i64>();
-                if native[0].row_count.is_some_and(|count| count != actual)
-                    || result.inline_row_count.is_some_and(|count| count != actual)
-                {
-                    return Err(malformed(
-                        "APC Arrow batch row_count does not match decoded rows",
-                    ));
-                }
-                batches
+                (batches, native[0].row_count)
             }
             "ARROW_STREAM" => {
                 if result
@@ -584,8 +576,11 @@ impl ResultReaderFactory {
                     .ok_or_else(|| {
                         unsupported("APC manifest-only Arrow results are not supported")
                     })?;
-                cloudfetch::parse_arrow_ipc(bytes, compression)
-                    .map_err(|e| malformed(&format!("invalid APC Arrow attachment: {e}")))?
+                (
+                    cloudfetch::parse_arrow_ipc(bytes, compression)
+                        .map_err(|e| malformed(&format!("invalid APC Arrow attachment: {e}")))?,
+                    None,
+                )
             }
             _ => unreachable!("validated Arrow format"),
         };
@@ -597,6 +592,16 @@ impl ResultReaderFactory {
         if batches.len() != 1 {
             return Err(unsupported(
                 "APC multiple inline Arrow batches are not supported",
+            ));
+        }
+        let actual = batches.iter().map(|b| b.num_rows() as i64).sum::<i64>();
+        if [native_row_count, result.inline_row_count]
+            .into_iter()
+            .flatten()
+            .any(|count| count != actual)
+        {
+            return Err(malformed(
+                "APC Arrow batch row_count does not match decoded rows",
             ));
         }
         if batches
