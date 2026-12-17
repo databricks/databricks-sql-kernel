@@ -2289,6 +2289,31 @@ pub unsafe extern "C" fn kernel_session_is_all_purpose_cluster(
     KernelStatusCode::Success
 }
 
+/// Read current-session protocol support for native parameter sets without I/O.
+/// Caller opt-in and SQL eligibility are separate from protocol support.
+///
+/// # Safety
+/// `session` must be a live handle returned by `kernel_session_open`, not yet
+/// consumed by `kernel_session_close`. `out` must be writable and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_supports_native_parameter_sets(
+    session: *const kernel_session_t,
+    out: *mut bool,
+) -> KernelStatusCode {
+    crate::c_abi::error::clear_error();
+    if session.is_null() || out.is_null() {
+        crate::c_abi::error::store_error(Error::invalid_argument().message(
+            "kernel_session_supports_native_parameter_sets: session and out must be non-null",
+        ));
+        return KernelStatusCode::InvalidArgument;
+    }
+    std::ptr::write(
+        out,
+        (&*(session as *const Session)).supports_native_parameter_sets(),
+    );
+    KernelStatusCode::Success
+}
+
 /// Actively validate the session against the server by round-tripping a
 /// lightweight `SELECT 1` test query (result discarded). This is the
 /// I/O-performing complement of [`kernel_session_is_open`]: where that is
@@ -2474,6 +2499,25 @@ pub unsafe extern "C" fn kernel_session_rollback(
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn native_parameter_set_capability_rejects_null_handles() {
+        let mut supported = false;
+        unsafe {
+            assert_eq!(
+                kernel_session_supports_native_parameter_sets(std::ptr::null(), &mut supported),
+                KernelStatusCode::InvalidArgument
+            );
+            assert!(!supported);
+            assert_eq!(
+                kernel_session_supports_native_parameter_sets(
+                    std::ptr::null(),
+                    std::ptr::null_mut()
+                ),
+                KernelStatusCode::InvalidArgument
+            );
+        }
+    }
 
     #[test]
     fn auth_headers_catches_panics_and_stores_internal_error() {

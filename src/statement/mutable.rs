@@ -913,27 +913,39 @@ impl Statement {
         wait_timeout_secs: Option<&str>,
     ) -> Result<(String, ExecutionParams)> {
         if self.session.transport().is_all_purpose_cluster() {
-            // Scalar capability is checked against the session's negotiated protocol
-            // version when the request is built; binary and complex values and native
-            // arrays have no APC wire form.
-            if !self.spec.parameter_sets.is_empty() {
+            // Check the entire batch before conversion or dispatch. Scalar
+            // negotiation is checked when the request is built.
+            if !self.spec.parameter_sets.is_empty()
+                && !self.session.transport().supports_native_parameter_sets()
+            {
                 return Err(Error::not_implemented()
-                    .message("APC native parameter arrays are not supported")
+                    .message("APC native parameter sets require negotiated protocol version V10 or later")
                     .with_sql_state("HYC00"));
             }
-            let binary = self
+            let unsupported = |positional: &[TypedValue],
+                               named: &HashMap<String, TypedValue>,
+                               raw: &[StatementParameter]| {
+                positional
+                    .iter()
+                    .chain(named.values())
+                    .any(|value| matches!(value, TypedValue::Binary(_)))
+                    || raw.iter().any(|parameter| {
+                        let base = parameter.param_type.split(['<', '(']).next().unwrap_or("");
+                        ["BINARY", "ARRAY", "MAP", "STRUCT"]
+                            .iter()
+                            .any(|unsupported| base.trim().eq_ignore_ascii_case(unsupported))
+                    })
+            };
+            if unsupported(
+                &self.spec.positional_params,
+                &self.spec.named_params,
+                &self.spec.raw_params,
+            ) || self
                 .spec
-                .positional_params
+                .parameter_sets
                 .iter()
-                .chain(self.spec.named_params.values())
-                .any(|value| matches!(value, TypedValue::Binary(_)))
-                || self.spec.raw_params.iter().any(|parameter| {
-                    let base = parameter.param_type.split(['<', '(']).next().unwrap_or("");
-                    ["BINARY", "ARRAY", "MAP", "STRUCT"]
-                        .iter()
-                        .any(|unsupported| base.trim().eq_ignore_ascii_case(unsupported))
-                });
-            if binary {
+                .any(|set| unsupported(&set.positional, &set.named, &set.raw))
+            {
                 return Err(Error::not_implemented()
                     .message("APC binary and complex parameters are not supported")
                     .with_sql_state("HYC00"));

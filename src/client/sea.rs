@@ -61,6 +61,8 @@ const NO_SESSION_VERSION: i64 = 0;
 const NO_NEGOTIATED_PROTOCOL_VERSION: i64 = 0;
 /// First negotiated protocol version (V8) that accepts native scalar parameters on APC.
 const APC_SCALAR_PARAMETERS_PROTOCOL_VERSION: i64 = 42248;
+/// First negotiated protocol version (V10) that accepts native parameter sets on APC.
+const APC_NATIVE_PARAMETER_SETS_PROTOCOL_VERSION: i64 = 42250;
 
 /// Identifies the Thrift metadata operation represented by a SEA SQL
 /// statement. The server uses this together with
@@ -932,9 +934,9 @@ impl SeaRestTransport {
                     .message("APC remote catalogs are not supported")
                     .with_sql_state("HYC00"));
             }
-            if !params.parameter_sets.is_empty() {
+            if !params.parameter_sets.is_empty() && !self.supports_native_parameter_sets() {
                 return Err(Error::not_implemented()
-                    .message("APC native parameter arrays are not supported")
+                    .message("APC native parameter sets require negotiated protocol version V10 or later")
                     .with_sql_state("HYC00"));
             }
             if !scalar.parameters.is_empty() && !self.supports_scalar_parameters() {
@@ -1602,6 +1604,12 @@ fn derive_chunk_fetch_result(chunks_response: GetChunksResponse) -> Result<Chunk
 impl Transport for SeaRestTransport {
     fn is_all_purpose_cluster(&self) -> bool {
         matches!(self.target, ComputeTarget::AllPurposeCluster(_))
+    }
+
+    fn supports_native_parameter_sets(&self) -> bool {
+        !self.is_all_purpose_cluster()
+            || self.negotiated_protocol_version.load(Ordering::SeqCst)
+                >= APC_NATIVE_PARAMETER_SETS_PROTOCOL_VERSION
     }
 
     async fn create_session(
