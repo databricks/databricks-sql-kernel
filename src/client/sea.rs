@@ -24,6 +24,7 @@ use crate::client::{
     ExecuteResultData, ExecutionTimeout, InlineChunkFetchResult, SessionAttribution, SessionInfo,
     Transport, TransportConfig,
 };
+use crate::config::ComputeTarget;
 use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
 use crate::metadata::sql::SqlCommandBuilder;
@@ -181,6 +182,50 @@ struct BatchRequest<'a> {
     statement: ExecuteStatementRequest,
     #[serde(skip_serializing_if = "slice_is_empty")]
     parameter_sets: &'a [StatementParameterSet],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend_compute: Option<serde_json::Value>,
+}
+
+#[derive(serde::Serialize)]
+struct ApcSessionRequest<'a> {
+    backend_compute: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<&'a str>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    session_confs: &'a HashMap<String, String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ApcExecuteResponse {
+    #[serde(default)]
+    statement_id: String,
+    status: crate::types::sea::StatementStatus,
+    #[serde(default)]
+    manifest: Option<ApcResultManifest>,
+    #[serde(default)]
+    result: Option<ApcResultData>,
+}
+
+/// APC must distinguish absent schema from an explicitly supplied empty schema.
+#[derive(serde::Deserialize)]
+struct ApcResultManifest {
+    #[serde(flatten)]
+    common: crate::types::sea::ResultManifest,
+    #[serde(
+        default,
+        deserialize_with = "crate::types::sea::deserialize_base64_schema"
+    )]
+    arrow_schema: Option<Vec<u8>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ApcResultData {
+    #[serde(flatten)]
+    common: crate::types::sea::ResultData,
+    #[serde(default)]
+    arrow_batches: Option<Vec<crate::types::sea::NativeArrowBatch>>,
 }
 
 fn slice_is_empty<T>(values: &&[T]) -> bool {
@@ -269,7 +314,7 @@ fn timeout_query_id(params: &ExecutionParams) -> Option<String> {
 pub(crate) struct SeaRestTransport {
     http_client: Arc<DatabricksHttpClient>,
     host: String,
-    warehouse_id: String,
+    target: ComputeTarget,
     config: TransportConfig,
     session_route: OnceLock<SessionRoute>,
     session_version: AtomicI64,
@@ -282,7 +327,7 @@ impl std::fmt::Debug for SeaRestTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SeaRestTransport")
             .field("host", &self.host)
-            .field("warehouse_id", &self.warehouse_id)
+            .field("target", &self.target)
             .field("config", &self.config)
             .field("session_version", &self.current_session_version())
             .field(
@@ -306,13 +351,13 @@ impl SeaRestTransport {
     pub fn new(
         http_client: Arc<DatabricksHttpClient>,
         host: impl Into<String>,
-        warehouse_id: impl Into<String>,
+        target: impl Into<ComputeTarget>,
         config: TransportConfig,
     ) -> Self {
         Self {
             http_client,
             host: host.into(),
-            warehouse_id: warehouse_id.into(),
+            target: target.into(),
             config,
             session_route: OnceLock::new(),
             session_version: AtomicI64::new(NO_SESSION_VERSION),
@@ -352,12 +397,42 @@ impl SeaRestTransport {
         }
     }
 
+    fn warehouse_id(&self) -> Option<&str> {
+        match &self.target {
+            ComputeTarget::Warehouse(id) => Some(id),
+            ComputeTarget::AllPurposeCluster(_) => None,
+        }
+    }
+
+    fn backend_compute(&self) -> Option<serde_json::Value> {
+        match &self.target {
+            ComputeTarget::AllPurposeCluster(id) => Some(serde_json::json!({
+                "all_purpose_cluster_compute": { "cluster_id": id }
+            })),
+            ComputeTarget::Warehouse(_) => None,
+        }
+    }
+
+    fn target_query(&self, url: String) -> Result<String> {
+        if let ComputeTarget::AllPurposeCluster(id) = &self.target {
+            let mut url = reqwest::Url::parse(&url)
+                .map_err(|_| Error::invalid_argument().message("invalid SEA URL"))?;
+            url.query_pairs_mut()
+                .append_pair("backend_compute.all_purpose_cluster_compute.cluster_id", id);
+            Ok(url.into())
+        } else {
+            Ok(url)
+        }
+    }
+
     fn warehouse_sessions_url(&self) -> String {
-        format!(
-            "{}/api/2.0/sql/warehouses/{}/sessions",
-            self.host.trim_end_matches('/'),
-            self.warehouse_id
-        )
+        match self.warehouse_id() {
+            Some(id) => format!(
+                "{}/api/2.0/sql/warehouses/{id}/sessions",
+                self.host.trim_end_matches('/')
+            ),
+            None => format!("{}/sessions", self.base_url()),
+        }
     }
 
     fn statement_read_base_url(&self, session_attribution: SessionAttribution) -> String {
@@ -467,11 +542,58 @@ impl SeaRestTransport {
             next_chunk_internal_link: result.next_chunk_internal_link,
             external_links,
             inline_arrow_data: result.attachment,
+            inline_arrow_batches: None,
             inline_chunk_index: result.chunk_index,
             inline_row_offset: result.row_offset,
             inline_row_count: result.row_count,
             inline_next_chunk_index: result.next_chunk_index,
         })
+    }
+
+    fn parse_response(body: &[u8], apc: bool, phase: &str) -> Result<ExecuteResponse> {
+        if apc {
+            let response: ApcExecuteResponse = serde_json::from_slice(body).map_err(|_| {
+                Error::data_loss()
+                    .message(format!("malformed APC {phase} response"))
+                    .with_sql_state("HY000")
+            })?;
+            let result = response
+                .result
+                .map(|result| {
+                    if result
+                        .common
+                        .data_array
+                        .as_ref()
+                        .is_some_and(|rows| !rows.is_empty())
+                    {
+                        return Err(Error::data_loss()
+                            .message("APC Arrow response contains unexpected JSON result data")
+                            .with_sql_state("HY000"));
+                    }
+                    let mut converted = Self::convert_result_data(result.common)?;
+                    converted.inline_arrow_batches = result.arrow_batches;
+                    Ok::<_, Error>(converted)
+                })
+                .transpose()?;
+            Ok(ExecuteResponse {
+                statement_id: response.statement_id,
+                status: response.status,
+                manifest: response.manifest.map(|manifest| {
+                    let mut common = manifest.common;
+                    common.arrow_schema = manifest.arrow_schema;
+                    common
+                }),
+                result,
+            })
+        } else {
+            let response = serde_json::from_slice(body).map_err(|e| {
+                Error::data_loss().message(format!(
+                    "Failed to parse {phase} response: {e} - body: {}",
+                    String::from_utf8_lossy(body)
+                ))
+            })?;
+            Self::convert_response(response)
+        }
     }
 
     /// Fetch and decode a statement status without materialising any result data.
@@ -483,11 +605,14 @@ impl SeaRestTransport {
         statement_id: &str,
         session_attribution: SessionAttribution,
     ) -> Result<ExecuteResponse> {
-        let url = format!(
+        let mut url = self.target_query(format!(
             "{}/statements/{}",
             self.statement_read_base_url(session_attribution),
             statement_id
-        );
+        ))?;
+        if self.is_all_purpose_cluster() {
+            url.push_str("&row_offset=0");
+        }
 
         debug!("Getting statement status at {}", url);
 
@@ -511,13 +636,7 @@ impl SeaRestTransport {
             .await
             .map_err(|e| Error::network_error().message(format!("Failed to read response: {e}")))?;
 
-        let sea_response: StatementExecutionResponse =
-            serde_json::from_slice(&body).map_err(|e| {
-                Error::data_loss().message(format!(
-                    "Failed to parse status response: {e} - body: {}",
-                    String::from_utf8_lossy(&body)
-                ))
-            })?;
+        let sea_response = Self::parse_response(&body, self.is_all_purpose_cluster(), "status")?;
 
         if session_attribution == SessionAttribution::Current {
             self.observe_session_version(sea_response.status.session_version);
@@ -528,7 +647,7 @@ impl SeaRestTransport {
             sea_response.statement_id, sea_response.status.state
         );
 
-        Self::convert_response(sea_response)
+        Ok(sea_response)
     }
 
     /// Fetch statement status for callers that expose the status directly.
@@ -787,11 +906,28 @@ impl SeaRestTransport {
         request_type: RequestType,
         metadata_operation: Option<MetadataOperation>,
     ) -> Result<reqwest::Request> {
+        if self.is_all_purpose_cluster() {
+            if metadata_operation.is_some() {
+                return Err(Error::not_implemented()
+                    .message("APC remote catalogs are not supported")
+                    .with_sql_state("HYC00"));
+            }
+            if !scalar.parameters.is_empty() || !params.parameter_sets.is_empty() {
+                return Err(Error::not_implemented()
+                    .message("APC bound parameters and native arrays are not supported")
+                    .with_sql_state("HYC00"));
+            }
+            if sql.len() > 16 * 1024 * 1024 {
+                return Err(Error::invalid_argument()
+                    .message("APC SQL text exceeds 16 MB")
+                    .with_sql_state("HY090"));
+            }
+        }
         let url = format!("{}/statements", self.base_url());
 
         let (warehouse_id, session_id) = match self.session_route.get() {
             Some(SessionRoute::Standard { .. }) | None => (
-                Some(self.warehouse_id.clone()),
+                self.warehouse_id().map(str::to_owned),
                 Some(session_id.to_string()),
             ),
             Some(SessionRoute::Realtime { .. }) => (None, None),
@@ -812,7 +948,12 @@ impl SeaRestTransport {
             catalog: scalar.catalog.clone(),
             schema: scalar.schema.clone(),
             disposition: "INLINE_OR_EXTERNAL_LINKS".to_string(),
-            format: "ARROW_STREAM".to_string(),
+            format: if self.is_all_purpose_cluster() {
+                "ARROW_BATCH"
+            } else {
+                "ARROW_STREAM"
+            }
+            .to_string(),
             wait_timeout: scalar.wait_timeout.clone(),
             on_wait_timeout: scalar.on_wait_timeout.clone(),
             row_limit: scalar.row_limit,
@@ -858,6 +999,7 @@ impl SeaRestTransport {
         let request_body = BatchRequest {
             statement: request_body,
             parameter_sets: &params.parameter_sets,
+            backend_compute: self.backend_compute(),
         };
         builder
             .json(&request_body)
@@ -869,6 +1011,7 @@ impl SeaRestTransport {
         http_client: Arc<DatabricksHttpClient>,
         request: reqwest::Request,
         request_type: RequestType,
+        all_purpose_cluster: bool,
     ) -> Result<ExecuteResponse> {
         let response = http_client.execute(request, request_type).await?;
         // Parse the raw bytes: `text()` would copy a multi-MB inline-Arrow
@@ -878,20 +1021,14 @@ impl SeaRestTransport {
             .await
             .map_err(|e| Error::network_error().message(format!("Failed to read response: {e}")))?;
 
-        let sea_response: StatementExecutionResponse =
-            serde_json::from_slice(&body).map_err(|e| {
-                Error::data_loss().message(format!(
-                    "Failed to parse execute response: {e} - body: {}",
-                    String::from_utf8_lossy(&body)
-                ))
-            })?;
+        let sea_response = Self::parse_response(&body, all_purpose_cluster, "execute")?;
 
         debug!(
             "Execute response: statement_id={}, status={:?}",
             sea_response.statement_id, sea_response.status.state
         );
 
-        Self::convert_response(sea_response)
+        Ok(sea_response)
     }
 
     /// Call the execute statement API endpoint (without polling or reader creation).
@@ -912,9 +1049,13 @@ impl SeaRestTransport {
             request_type,
             metadata_operation,
         )?;
-        let response =
-            Self::send_execute_request(Arc::clone(&self.http_client), request, request_type)
-                .await?;
+        let response = Self::send_execute_request(
+            Arc::clone(&self.http_client),
+            request,
+            request_type,
+            self.is_all_purpose_cluster(),
+        )
+        .await?;
         self.observe_session_version(response.status.session_version);
         Ok(response)
     }
@@ -955,11 +1096,18 @@ impl SeaRestTransport {
             .ok();
         let cleanup = self.statement_cleanup.get().cloned();
         let cleanup_runtime = runtime.clone();
+        let all_purpose_cluster = self.is_all_purpose_cluster();
         let (tx, rx) = tokio::sync::oneshot::channel();
         // The POST keeps the caller's call context; cleanup after an abandoned
         // POST goes through the session's bounded cleanup, which runs without one.
         let post = tracing::Instrument::in_current_span(async move {
-            let result = Self::send_execute_request(http_client, built, request.request_type).await;
+            let result = Self::send_execute_request(
+                http_client,
+                built,
+                request.request_type,
+                all_purpose_cluster,
+            )
+            .await;
             let Err(Ok(response)) = tx.send(result) else {
                 return;
             };
@@ -1427,6 +1575,10 @@ fn derive_chunk_fetch_result(chunks_response: GetChunksResponse) -> Result<Chunk
 
 #[async_trait]
 impl Transport for SeaRestTransport {
+    fn is_all_purpose_cluster(&self) -> bool {
+        matches!(self.target, ComputeTarget::AllPurposeCluster(_))
+    }
+
     async fn create_session(
         &self,
         catalog: Option<&str>,
@@ -1440,26 +1592,31 @@ impl Transport for SeaRestTransport {
             session_config.insert("can_cloud_download".to_string(), "false".to_string());
         }
 
-        let request_body = CreateSessionRequest {
-            warehouse_id: None,
-            catalog: catalog.map(|s| s.to_string()),
-            schema: schema.map(|s| s.to_string()),
-            session_confs: session_config,
-            execution_mode: SessionExecutionMode::Fast,
-        };
-
         debug!("Creating session at {}", url);
 
-        let request = self
+        let builder = self
             .http_client
             .inner()
             .request(Method::POST, &url)
-            .header("Content-Type", "application/json")
-            .json(&request_body)
-            .build()
-            .map_err(|e| {
-                Error::invalid_argument().message(format!("Failed to build request: {e}"))
-            })?;
+            .header("Content-Type", "application/json");
+        let builder = match self.backend_compute() {
+            Some(backend_compute) => builder.json(&ApcSessionRequest {
+                backend_compute,
+                catalog,
+                schema,
+                session_confs: &session_config,
+            }),
+            None => builder.json(&CreateSessionRequest {
+                warehouse_id: None,
+                catalog: catalog.map(str::to_owned),
+                schema: schema.map(str::to_owned),
+                session_confs: session_config,
+                execution_mode: SessionExecutionMode::Fast,
+            }),
+        };
+        let request = builder.build().map_err(|e| {
+            Error::invalid_argument().message(format!("Failed to build request: {e}"))
+        })?;
 
         let response = self
             .http_client
@@ -1480,7 +1637,15 @@ impl Transport for SeaRestTransport {
                 "Failed to parse session response: {e} - body: {body}"
             ))
         })?;
-        let route = if realtime {
+        let route = if self.is_all_purpose_cluster() {
+            SessionRoute::Standard {
+                session_url: self.target_query(format!(
+                    "{}/sessions/{}",
+                    self.base_url(),
+                    session_response.session_id
+                ))?,
+            }
+        } else if realtime {
             SessionRoute::Realtime {
                 session_url: format!("{}/{}", url, session_response.session_id),
             }
@@ -1491,7 +1656,7 @@ impl Transport for SeaRestTransport {
                     "{}/sessions/{}?warehouse_id={}",
                     self.base_url(),
                     session_response.session_id,
-                    self.warehouse_id
+                    self.warehouse_id().unwrap_or_default()
                 ),
             }
         };
@@ -1881,18 +2046,20 @@ impl Transport for SeaRestTransport {
     }
 
     async fn cancel_statement(&self, statement_id: &str) -> Result<()> {
+        if self.is_all_purpose_cluster() && statement_id.is_empty() {
+            return Ok(());
+        }
         let url = format!("{}/statements/{}/cancel", self.base_url(), statement_id);
 
         debug!("Canceling statement at {}", url);
 
-        let request = self
-            .http_client
-            .inner()
-            .request(Method::POST, &url)
-            .build()
-            .map_err(|e| {
-                Error::invalid_argument().message(format!("Failed to build request: {e}"))
-            })?;
+        let mut builder = self.http_client.inner().request(Method::POST, &url);
+        if let Some(backend_compute) = self.backend_compute() {
+            builder = builder.json(&serde_json::json!({ "backend_compute": backend_compute }));
+        }
+        let request = builder.build().map_err(|e| {
+            Error::invalid_argument().message(format!("Failed to build request: {e}"))
+        })?;
 
         self.http_client
             .execute(request, RequestType::CancelStatement)
@@ -1904,7 +2071,10 @@ impl Transport for SeaRestTransport {
     }
 
     async fn close_statement(&self, statement_id: &str) -> Result<()> {
-        let url = format!("{}/statements/{}", self.base_url(), statement_id);
+        if self.is_all_purpose_cluster() && statement_id.is_empty() {
+            return Ok(());
+        }
+        let url = self.target_query(format!("{}/statements/{}", self.base_url(), statement_id))?;
 
         debug!("Closing statement at {}", url);
 

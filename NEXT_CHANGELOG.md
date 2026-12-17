@@ -11,6 +11,14 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- URL-selected all-purpose cluster SEA sessions with unbound execution and one
+  inline Arrow batch or a genuine resultless command. APC continuation, external
+  results, bound parameters, native arrays, and remote catalogs fail explicitly.
+  Deprecated APC totals never hide or truncate decoded rows.
+- **C ABI:** `kernel_session_is_all_purpose_cluster` reports the frozen target
+  kind after session open without a server request. Existing result interfaces
+  and warehouse routing are unchanged.
+
 - Kerberos (`Proxy-Authorization: Negotiate`) authentication to HTTP proxies via `ProxyConfig::auth` and the C ABI setter `kernel_session_config_set_proxy_negotiate`, behind the non-default cargo feature `proxy-negotiate`. Each new proxy connection gets a fresh token.
 - **C ABI:** Added `kernel_set_call_context` and the context-aware
   `KernelAuthHeadersContextCallback` and `kernel_session_config_set_auth_external_with_context`

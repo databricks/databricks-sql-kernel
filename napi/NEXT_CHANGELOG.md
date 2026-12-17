@@ -14,6 +14,14 @@ layout, or npm publishing. Pure-kernel changes go in the root
 
 ### Added
 
+- `openSession({ hostName, httpPath })` accepts concrete `/o/<org>/<cluster>`
+  and `/sql/protocolv1/o/<org>/<cluster>` paths through the shared kernel parser.
+  APC supports unbound SQL with one inline Arrow batch or a genuine resultless
+  command. Continuation/external results, bindings, and remote catalogs fail
+  explicitly; warehouse behavior is unchanged. The existing client identity,
+  authentication, TLS, and retry settings are retained, and server admission
+  for the real client is still required. No fallback or identity spoofing is added.
+
 ### Changed
 
 - `ExecuteOptions.volumeAllowedPaths` replaces `ExecuteOptions.volume`, and a

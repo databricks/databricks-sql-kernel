@@ -426,7 +426,8 @@ impl Session {
             DatabricksHttpClient::with_revocation(http_client_config, retry_configs, revocation)
                 .map_err(|e| {
                     Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
-                })?,
+                })?
+                .scope_org_id_to_target(&config.connection.compute_target()),
         );
         let storage = Arc::new(crate::volume::Storage::new(
             config
@@ -464,7 +465,7 @@ impl Session {
         let sea = Arc::new(SeaRestTransport::new(
             http_client.clone(),
             host.clone(),
-            warehouse_id.clone(),
+            config.connection.compute_target(),
             transport_config,
         ));
         let reader_factory = ResultReaderFactory::new(
@@ -481,11 +482,16 @@ impl Session {
         let transport: Arc<dyn Transport> = sea;
 
         // 4. Mint the session on the server.
-        debug!(
-            host = %host,
-            warehouse_id = %warehouse_id,
-            "creating session"
-        );
+        if let Some(cluster_id) = &config.connection.cluster_id {
+            debug!(host = %host, cluster_id = %cluster_id,
+                org_id = ?config.connection.org_id, "creating session");
+        } else {
+            debug!(
+                host = %host,
+                warehouse_id = %warehouse_id,
+                "creating session"
+            );
+        }
 
         // The kernel synthesises no geospatial session-conf entry;
         // caller-supplied server-bound entries pass through unchanged.
@@ -568,6 +574,10 @@ impl Session {
     /// handle.
     pub fn statement(&self) -> Statement {
         Statement::new(Arc::clone(&self.inner))
+    }
+
+    pub(crate) fn is_all_purpose_cluster(&self) -> bool {
+        self.inner.config.connection.cluster_id.is_some()
     }
 
     /// Metadata operations — flat, per-method (ODBC-shaped).
@@ -819,8 +829,9 @@ impl Session {
             Ok(ExecutedAsyncStatement::new_attached(
                 Arc::clone(&self.inner),
                 statement_id,
-                response.status,
+                response.status.clone(),
             )
+            .with_initial_response(response)
             .with_volume(Some(self.inner.new_volume_state(None, None))))
         }
         .instrument(span)
@@ -914,7 +925,7 @@ pub struct SessionBuilder {
     /// Sentinel for [`SessionBuilder::http_path`] parse failures.
     /// Defers the error to `open()` so the builder API stays
     /// infallible (matching the rest of its setters).
-    parse_error: Option<String>,
+    parse_error: Option<Error>,
 }
 
 impl SessionBuilder {
@@ -949,9 +960,9 @@ impl SessionBuilder {
                 self.connection = Some(c);
                 self.parse_error = None;
             }
-            Err(_) => {
+            Err(error) => {
                 self.connection = None;
-                self.parse_error = Some(http_path.as_ref().to_owned());
+                self.parse_error = Some(error);
             }
         }
         self
@@ -1086,11 +1097,8 @@ impl SessionBuilder {
     /// (`connection`, `auth`) are missing or if a previous
     /// [`SessionBuilder::http_path`] call failed to parse.
     pub async fn open(self) -> Result<Session> {
-        if let Some(bad_path) = self.parse_error {
-            return Err(Error::invalid_argument().message(format!(
-                "http_path '{bad_path}' does not match \
-                 /sql/1.0/warehouses/{{id}} or /sql/1.0/endpoints/{{id}}"
-            )));
+        if let Some(error) = self.parse_error {
+            return Err(error);
         }
 
         let connection = self.connection.ok_or_else(|| {
@@ -2048,6 +2056,141 @@ mod retry_config_tests {
         assert_eq!(telemetry.max_wait, Duration::from_millis(50));
         assert_eq!(telemetry.max_retries, 2);
         assert_eq!(telemetry.overall_timeout, Duration::from_secs(7));
+    }
+
+    #[tokio::test]
+    async fn apc_org_header_is_sea_only_and_warehouse_scope_is_unchanged() {
+        use crate::auth::PersonalAccessToken;
+        use crate::client::retry::RequestType;
+        use crate::reader::cloudfetch::chunk_downloader::ChunkDownloader;
+        use crate::types::cloudfetch::CloudFetchLink;
+        use crate::types::sea::CompressionCodec;
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_ipc::writer::StreamWriter;
+        use arrow_schema::{DataType, Field, Schema};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
+            .unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut bytes, &schema).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+        for (apc, http_path) in [
+            (true, "/o/123/cluster-1"),
+            (false, "/sql/1.0/warehouses/wh?o=123"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+                .mount(&server)
+                .await;
+            let mut config = config_with_http(HttpConfig::default());
+            config.connection = ConnectionConfig::from_http_path(server.uri(), http_path).unwrap();
+            let client = Arc::new(
+                DatabricksHttpClient::new(
+                    build_http_client_config(&config, config.connection.org_id.clone()),
+                    build_retry_configs_for_session(&config),
+                )
+                .unwrap()
+                .scope_org_id_to_target(&config.connection.compute_target()),
+            );
+            client.set_auth_provider(Arc::new(PersonalAccessToken::new("test-token")));
+            for request_type in [
+                RequestType::GetStatementStatus,
+                RequestType::AuthDiscovery,
+                RequestType::AuthTokenRequest,
+                RequestType::TelemetryExport,
+            ] {
+                let request = client
+                    .inner()
+                    .get(format!("{}/probe", server.uri()))
+                    .build()
+                    .unwrap();
+                if request_type.category() == RequestCategory::Auth {
+                    client
+                        .execute_without_auth(request, request_type)
+                        .await
+                        .unwrap();
+                } else {
+                    client.execute(request, request_type).await.unwrap();
+                }
+                let requests = server.received_requests().await.unwrap();
+                let request = requests.last().unwrap();
+                let expected = if !apc || request_type.category() == RequestCategory::Sea {
+                    Some("123")
+                } else {
+                    None
+                };
+                assert_eq!(
+                    request
+                        .headers
+                        .get("x-databricks-org-id")
+                        .map(|v| v.to_str().unwrap()),
+                    expected,
+                    "{http_path}: {request_type:?}"
+                );
+            }
+            // Exercise the existing downloader directly without enabling APC external results.
+            // Scope must also survive config cloning for independently built storage clients.
+            let storage = Arc::new(
+                DatabricksHttpClient::new(
+                    client.config().clone(),
+                    build_retry_configs_for_session(&config),
+                )
+                .unwrap(),
+            );
+            let downloader = ChunkDownloader::new(storage, CompressionCodec::None, 0.0);
+            for required_org in [None, Some("storage-owned-org")] {
+                let mut headers =
+                    HashMap::from([("x-storage-required".into(), "unchanged".into())]);
+                if let Some(org) = required_org {
+                    headers.insert("x-databricks-org-id".into(), org.into());
+                }
+                let link = CloudFetchLink {
+                    url: format!(
+                        "{}/signed/chunk?sig=a%2Bb%2Fc&other=%252F&empty=",
+                        server.uri()
+                    ),
+                    http_headers: headers,
+                    chunk_index: 0,
+                    row_offset: 0,
+                    row_count: 1,
+                    byte_count: bytes.len() as i64,
+                    expiration: chrono::Utc::now() + chrono::Duration::hours(1),
+                    next_chunk_index: None,
+                };
+                let batches = downloader.download(&link, None).await.unwrap();
+                assert_eq!(batches[0], batch);
+                let requests = server.received_requests().await.unwrap();
+                let request = requests.last().unwrap();
+                assert_eq!(request.url.path(), "/signed/chunk");
+                assert_eq!(
+                    request.url.query(),
+                    Some("sig=a%2Bb%2Fc&other=%252F&empty=")
+                );
+                assert_eq!(request.headers["x-storage-required"], "unchanged");
+                assert!(!request.headers.contains_key("authorization"));
+                let actual: Vec<_> = request
+                    .headers
+                    .get_all("x-databricks-org-id")
+                    .iter()
+                    .map(|v| v.to_str().unwrap())
+                    .collect();
+                let mut expected: Vec<_> = required_org.into_iter().collect();
+                if !apc {
+                    expected.push("123");
+                }
+                assert_eq!(actual, expected, "{http_path}");
+            }
+        }
     }
 
     #[test]
