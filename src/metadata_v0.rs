@@ -531,15 +531,6 @@ impl Metadata {
         Self { session }
     }
 
-    fn require_remote_catalogs(&self) -> Result<()> {
-        if self.session.transport().is_all_purpose_cluster() {
-            return Err(Error::not_implemented()
-                .message("APC remote catalogs are not supported")
-                .with_sql_state("HYC00"));
-        }
-        Ok(())
-    }
-
     fn metadata_telemetry(&self, operation_type: OperationType) -> MetadataTelemetryGuard {
         MetadataTelemetryGuard(Some(
             self.session
@@ -577,7 +568,6 @@ impl Metadata {
     }
 
     async fn current_catalog(&self) -> Result<String> {
-        self.require_remote_catalogs()?;
         let mut statement = Statement::new(Arc::clone(&self.session));
         statement.spec().sql("SELECT CURRENT_CATALOG()");
         let mut executed = statement.execute().await?;
@@ -619,7 +609,6 @@ impl Metadata {
     }
 
     async fn current_catalog_and_schema(&self) -> Result<(String, String)> {
-        self.require_remote_catalogs()?;
         let mut statement = Statement::new(Arc::clone(&self.session));
         statement.enable_abort_cleanup();
         statement
