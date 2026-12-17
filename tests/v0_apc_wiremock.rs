@@ -176,6 +176,31 @@ async fn deferred_builder_path_errors_preserve_structural_diagnostics() {
 }
 
 #[tokio::test]
+async fn oversized_apc_sql_is_hy090_before_dispatch() {
+    let server = server().await;
+    let session = open(&server, true).await;
+    let mut statement = session.statement();
+    statement.spec().sql("x".repeat(16 * 1024 * 1024 + 1));
+    let error = statement
+        .execute()
+        .await
+        .err()
+        .expect("oversized SQL must fail locally");
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    assert_eq!(error.sql_state.as_deref(), Some("HY090"));
+    assert!(!server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|request| {
+            request.method.as_str() == "POST" && request.url.path() == "/api/2.0/sql/statements"
+        }));
+    statement.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn actual_inline_batches_ignore_deprecated_totals() {
     for format in ["ARROW_BATCH", "ARROW_STREAM"] {
         for compressed in [false, true] {

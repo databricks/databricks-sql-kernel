@@ -904,7 +904,7 @@ impl SeaRestTransport {
             if sql.len() > 16 * 1024 * 1024 {
                 return Err(Error::invalid_argument()
                     .message("APC SQL text exceeds 16 MB")
-                    .with_sql_state("HY009"));
+                    .with_sql_state("HY090"));
             }
         }
         let url = format!("{}/statements", self.base_url());
