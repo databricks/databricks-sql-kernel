@@ -1521,9 +1521,14 @@ async fn unsupported_bindings_and_catalogs_reject_before_any_statement_dispatch(
     for param_type in [
         "BINARY",
         "binary",
+        "VARBINARY",
         "ARRAY<INT>",
         "MAP<STRING,INT>",
         "STRUCT<a:INT>",
+        "VARIANT",
+        "GEOGRAPHY",
+        "GEOMETRY",
+        " gEoMeTrY (3857) ",
     ] {
         let mut statement = session.statement();
         statement.spec().sql("INSERT INTO t VALUES (?)").param_raw(
@@ -1594,11 +1599,39 @@ async fn scalar_parameters_need_the_current_sessions_v8_negotiation() {
         execute_body(&server, inline(vec![Some(7)], "ARROW_BATCH", false)).await;
         for submit in [false, true] {
             let mut statement = session.statement();
-            statement
-                .spec()
-                .sql("SELECT value FROM t WHERE a = ? AND b = ?");
-            statement.spec().param(1, TypedValue::Int64(5)).unwrap();
-            statement.spec().param(2, TypedValue::Null).unwrap();
+            statement.spec().sql("SELECT ?, ?, ?, ?, ?, ?, ?, ?");
+            for (index, value) in [
+                TypedValue::Int64(5),
+                TypedValue::Null,
+                TypedValue::Variant(r#"{"k":[1,null,"x"]}"#.into()),
+                TypedValue::Geography {
+                    wkt: "POINT(1 2)".into(),
+                    srid: Some(4326),
+                    wkb: None,
+                },
+                TypedValue::Geometry {
+                    wkt: "LINESTRING(0 0,1 1)".into(),
+                    srid: Some(3857),
+                    wkb: None,
+                },
+                TypedValue::Interval("INTERVAL '1' DAY".into()),
+                TypedValue::Decimal {
+                    value: "-123.4567".into(),
+                    precision: 12,
+                    scale: 4,
+                },
+                TypedValue::TimestampNtz(
+                    chrono::NaiveDate::from_ymd_opt(2026, 5, 7)
+                        .unwrap()
+                        .and_hms_micro_opt(12, 0, 0, 123_456)
+                        .unwrap(),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                statement.spec().param(index + 1, value).unwrap();
+            }
             if !allowed {
                 let error = if submit {
                     statement.submit().await.err().unwrap()
@@ -1632,7 +1665,13 @@ async fn scalar_parameters_need_the_current_sessions_v8_negotiation() {
                     body["parameters"],
                     json!([
                         {"ordinal":1,"type":"BIGINT","value":"5"},
-                        {"ordinal":2,"type":"STRING","value":null}
+                        {"ordinal":2,"type":"STRING","value":null},
+                        {"ordinal":3,"type":"STRING","value":r#"{"k":[1,null,"x"]}"#},
+                        {"ordinal":4,"type":"STRING","value":"POINT(1 2)"},
+                        {"ordinal":5,"type":"STRING","value":"LINESTRING(0 0,1 1)"},
+                        {"ordinal":6,"type":"INTERVAL","value":"INTERVAL '1' DAY"},
+                        {"ordinal":7,"type":"DECIMAL(12,4)","value":"-123.4567"},
+                        {"ordinal":8,"type":"TIMESTAMP_NTZ","value":"2026-05-07 12:00:00.123456"}
                     ])
                 );
                 assert!(body.get("parameter_sets").is_none());

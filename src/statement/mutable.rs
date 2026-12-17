@@ -929,9 +929,18 @@ impl Statement {
                 .any(|value| matches!(value, TypedValue::Binary(_)))
                 || self.spec.raw_params.iter().any(|parameter| {
                     let base = parameter.param_type.split(['<', '(']).next().unwrap_or("");
-                    ["BINARY", "ARRAY", "MAP", "STRUCT"]
-                        .iter()
-                        .any(|unsupported| base.trim().eq_ignore_ascii_case(unsupported))
+                    [
+                        "BINARY",
+                        "VARBINARY",
+                        "ARRAY",
+                        "MAP",
+                        "STRUCT",
+                        "VARIANT",
+                        "GEOGRAPHY",
+                        "GEOMETRY",
+                    ]
+                    .iter()
+                    .any(|unsupported| base.trim().eq_ignore_ascii_case(unsupported))
                 });
             if binary {
                 return Err(Error::not_implemented()
