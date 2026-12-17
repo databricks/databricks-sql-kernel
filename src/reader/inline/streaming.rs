@@ -88,6 +88,33 @@ pub(crate) trait InlineChunkSource: Send + Sync + std::fmt::Debug {
         chunk_index: i64,
         row_offset: i64,
     ) -> Result<InlineChunkFetchResult>;
+
+    async fn get_decoded_chunk(
+        &self,
+        statement_id: &str,
+        chunk_index: i64,
+        row_offset: i64,
+        compression: CompressionCodec,
+    ) -> Result<DecodedInlineChunk> {
+        let chunk = self
+            .get_inline_chunk(statement_id, chunk_index, row_offset)
+            .await?;
+        Ok(DecodedInlineChunk {
+            batches: parse_arrow_ipc(&chunk.bytes, compression)?,
+            chunk_index: chunk.chunk_index,
+            row_offset: chunk.row_offset,
+            row_count: chunk.row_count,
+            next_chunk_index: chunk.next_chunk_index,
+        })
+    }
+}
+
+pub(crate) struct DecodedInlineChunk {
+    pub batches: Vec<RecordBatch>,
+    pub chunk_index: i64,
+    pub row_offset: i64,
+    pub row_count: i64,
+    pub next_chunk_index: Option<i64>,
 }
 
 /// One pre-decoded inline-Arrow chunk sitting in the rolling window.
@@ -98,6 +125,7 @@ struct InlineChunkEntry {
     /// `.into_iter()` once we own the entry on the consumer side, so
     /// no shared interior mutability is needed.
     batches: Vec<RecordBatch>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// Multi-chunk inline-Arrow streaming provider.
@@ -224,6 +252,42 @@ impl InlineStreamingProvider {
         // Decode the initial chunk synchronously so we can return a
         // schema-bearing provider to the caller.
         let initial_batches = parse_arrow_ipc(initial_attachment, compression)?;
+        Self::from_batches(
+            source,
+            statement_id.into(),
+            DecodedInlineChunk {
+                batches: initial_batches,
+                chunk_index: initial_chunk_index,
+                row_offset: initial_row_offset,
+                row_count: initial_row_count,
+                next_chunk_index,
+            },
+            compression,
+            max_chunks_in_memory,
+            manifest_schema,
+            runtime_handle,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_batches(
+        source: Arc<dyn InlineChunkSource>,
+        statement_id: String,
+        initial: DecodedInlineChunk,
+        compression: CompressionCodec,
+        max_chunks_in_memory: usize,
+        manifest_schema: Option<SchemaRef>,
+        runtime_handle: tokio::runtime::Handle,
+    ) -> Result<Arc<Self>> {
+        let DecodedInlineChunk {
+            batches: initial_batches,
+            chunk_index: initial_chunk_index,
+            row_offset: initial_row_offset,
+            row_count: initial_row_count,
+            next_chunk_index,
+        } = initial;
+        // Permits cover the consumer, queued chunks and the fetch/decode in flight.
+        let permits = Arc::new(tokio::sync::Semaphore::new(max_chunks_in_memory.max(1)));
 
         // Schema source priority:
         // 1. The first batch of the initial chunk (most-authoritative,
@@ -240,6 +304,10 @@ impl InlineStreamingProvider {
         let initial_entry = InlineChunkEntry {
             chunk_index: initial_chunk_index,
             batches: initial_batches,
+            _permit: permits
+                .clone()
+                .try_acquire_owned()
+                .expect("initial chunk permit"),
         };
 
         // Bound the window at >=1 so the channel can always accept
@@ -262,7 +330,6 @@ impl InlineStreamingProvider {
         };
 
         let prefetch_handle = if let Some(initial_next_idx) = next_chunk_index {
-            let statement_id = statement_id.into();
             let initial_next_row = initial_row_offset.saturating_add(initial_row_count);
             let task = PrefetchTask {
                 source,
@@ -271,6 +338,7 @@ impl InlineStreamingProvider {
                 tx,
                 next_chunk_index: initial_next_idx,
                 next_row_offset: initial_next_row,
+                permits,
             };
             Some(crate::auth::call_context::spawn_in_call_context(
                 &runtime_handle,
@@ -404,6 +472,7 @@ struct PrefetchTask {
     tx: mpsc::Sender<Result<InlineChunkEntry>>,
     next_chunk_index: i64,
     next_row_offset: i64,
+    permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl PrefetchTask {
@@ -416,9 +485,17 @@ impl PrefetchTask {
             let chunk_index = self.next_chunk_index;
             let row_offset = self.next_row_offset;
 
+            let Ok(permit) = self.permits.clone().acquire_owned().await else {
+                return;
+            };
             let fetch_result = match self
                 .source
-                .get_inline_chunk(&self.statement_id, chunk_index, row_offset)
+                .get_decoded_chunk(
+                    &self.statement_id,
+                    chunk_index,
+                    row_offset,
+                    self.compression,
+                )
                 .await
             {
                 Ok(r) => r,
@@ -467,19 +544,7 @@ impl PrefetchTask {
             // `tokio::task::spawn_blocking` (the cost is one
             // extra mpsc-channel-hop's worth of latency). Defer
             // pending measurements that justify the complexity.
-            let batches = match parse_arrow_ipc(&fetch_result.bytes, self.compression) {
-                Ok(b) => b,
-                Err(e) => {
-                    error!(
-                        "inline prefetch: parse_arrow_ipc(chunk={}, bytes={}) failed: {}",
-                        chunk_index,
-                        fetch_result.bytes.len(),
-                        e
-                    );
-                    let _ = self.tx.send(Err(e)).await;
-                    return;
-                }
-            };
+            let batches = fetch_result.batches;
 
             let chunk_idx = fetch_result.chunk_index;
             let batch_count = batches.len();
@@ -493,6 +558,7 @@ impl PrefetchTask {
                 .send(Ok(InlineChunkEntry {
                     chunk_index: chunk_idx,
                     batches,
+                    _permit: permit,
                 }))
                 .await
                 .is_err()

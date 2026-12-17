@@ -550,6 +550,22 @@ impl SeaRestTransport {
         })
     }
 
+    fn convert_apc_result_data(result: ApcResultData) -> Result<ExecuteResultData> {
+        if result
+            .common
+            .data_array
+            .as_ref()
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            return Err(Error::data_loss()
+                .message("APC Arrow response contains unexpected JSON result data")
+                .with_sql_state("HY000"));
+        }
+        let mut converted = Self::convert_result_data(result.common)?;
+        converted.inline_arrow_batches = result.arrow_batches;
+        Ok(converted)
+    }
+
     fn parse_response(body: &[u8], apc: bool, phase: &str) -> Result<ExecuteResponse> {
         if apc {
             let response: ApcExecuteResponse = serde_json::from_slice(body).map_err(|_| {
@@ -559,21 +575,7 @@ impl SeaRestTransport {
             })?;
             let result = response
                 .result
-                .map(|result| {
-                    if result
-                        .common
-                        .data_array
-                        .as_ref()
-                        .is_some_and(|rows| !rows.is_empty())
-                    {
-                        return Err(Error::data_loss()
-                            .message("APC Arrow response contains unexpected JSON result data")
-                            .with_sql_state("HY000"));
-                    }
-                    let mut converted = Self::convert_result_data(result.common)?;
-                    converted.inline_arrow_batches = result.arrow_batches;
-                    Ok::<_, Error>(converted)
-                })
+                .map(Self::convert_apc_result_data)
                 .transpose()?;
             Ok(ExecuteResponse {
                 statement_id: response.statement_id,
@@ -1878,6 +1880,75 @@ impl Transport for SeaRestTransport {
             .await
     }
 
+    async fn apc_result_page(
+        &self,
+        statement_id: &str,
+        chunk_index: i64,
+        row_offset: i64,
+        session_attribution: SessionAttribution,
+    ) -> Result<(Option<crate::types::sea::ResultManifest>, ExecuteResultData)> {
+        if statement_id.is_empty() || chunk_index < 0 || row_offset < 0 {
+            return Err(Error::data_loss()
+                .message("invalid APC result cursor")
+                .with_sql_state("HY000"));
+        }
+        let url = self.target_query(format!(
+            "{}/statements/{}/result/chunks/{}?row_offset={}",
+            self.statement_read_base_url(session_attribution),
+            statement_id,
+            chunk_index,
+            row_offset,
+        ))?;
+        let request = self
+            .http_client
+            .inner()
+            .request(Method::GET, &url)
+            .build()
+            .map_err(|e| {
+                Error::invalid_argument().message(format!("Failed to build request: {e}"))
+            })?;
+        let response = self
+            .http_client
+            .execute(request, RequestType::GetResultChunks)
+            .await?;
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| Error::network_error().message(format!("Failed to read response: {e}")))?;
+        #[derive(serde::Deserialize)]
+        struct Page {
+            #[serde(default)]
+            manifest: Option<ApcResultManifest>,
+            #[serde(flatten)]
+            data: ApcResultData,
+        }
+        let page: Page = serde_json::from_slice(&body).map_err(|_| {
+            Error::data_loss()
+                .message("malformed APC result page")
+                .with_sql_state("HY000")
+        })?;
+        let manifest = page.manifest.map(|manifest| {
+            let mut common = manifest.common;
+            common.arrow_schema = manifest.arrow_schema;
+            common
+        });
+        let mut data = Self::convert_apc_result_data(page.data)?;
+        if data
+            .inline_chunk_index
+            .is_some_and(|index| index != chunk_index)
+            || data
+                .inline_row_offset
+                .is_some_and(|offset| offset != row_offset)
+        {
+            return Err(Error::data_loss()
+                .message("APC result page cursor mismatch")
+                .with_sql_state("HY000"));
+        }
+        data.inline_chunk_index = Some(chunk_index);
+        data.inline_row_offset = Some(row_offset);
+        Ok((manifest, data))
+    }
+
     async fn get_result_chunks(
         &self,
         statement_id: &str,
@@ -1885,8 +1956,17 @@ impl Transport for SeaRestTransport {
         row_offset: i64,
         session_attribution: SessionAttribution,
     ) -> Result<ChunkLinkFetchResult> {
-        let url =
+        let mut url =
             self.result_chunks_url(statement_id, chunk_index, row_offset, session_attribution);
+        if self.is_all_purpose_cluster() {
+            url = self.target_query(format!(
+                "{}/statements/{}/result/chunks/{}?row_offset={}",
+                self.statement_read_base_url(session_attribution),
+                statement_id,
+                chunk_index,
+                row_offset,
+            ))?;
+        }
 
         debug!("Getting result chunks at {}", url);
 

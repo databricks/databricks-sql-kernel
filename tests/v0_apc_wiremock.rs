@@ -131,6 +131,108 @@ async fn execute_body(server: &MockServer, body: Value) {
         .await;
 }
 
+#[tokio::test]
+async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
+    for manifest_only in [false, true] {
+        for compressed in [false, true] {
+            let server = server().await;
+            let session = open(&server, false).await;
+            let mut first = inline(vec![Some(7), None], "ARROW_BATCH", compressed);
+            let extra = inline(vec![Some(9)], "ARROW_BATCH", compressed);
+            first["result"]["arrow_batches"]
+                .as_array_mut()
+                .unwrap()
+                .push(extra["result"]["arrow_batches"][0].clone());
+            first["result"]["row_count"] = json!(3);
+            first["result"]["next_chunk_index"] = json!(7);
+            first["manifest"]["total_chunk_count"] = json!(0);
+            first["manifest"]["total_row_count"] = json!(1);
+            first["manifest"]["chunks"] = json!([]);
+            let mut terminal = first.clone();
+            if manifest_only {
+                terminal.as_object_mut().unwrap().remove("result");
+                Mock::given(method("GET"))
+                    .and(path(
+                        "/api/2.0/sql/statements/raw-statement/result/chunks/0",
+                    ))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(first["result"].clone()))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            execute_body(&server, terminal).await;
+            let mut zero = inline(vec![], "ARROW_STREAM", compressed);
+            zero["result"]["chunk_index"] = json!(7);
+            zero["result"]["row_offset"] = json!(3);
+            zero["result"]["next_chunk_index"] = json!(13);
+            zero["result"]["manifest"] = zero["manifest"].clone();
+            Mock::given(method("GET"))
+                .and(path(
+                    "/api/2.0/sql/statements/raw-statement/result/chunks/7",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(zero["result"].clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut last = inline(vec![Some(11)], "ARROW_BATCH", compressed);
+            last["result"]["chunk_index"] = json!(13);
+            last["result"]["row_offset"] = json!(3);
+            Mock::given(method("GET"))
+                .and(path(
+                    "/api/2.0/sql/statements/raw-statement/result/chunks/13",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(last["result"].clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT value");
+            let mut executed = statement.execute().await.unwrap();
+            let mut rows = Vec::new();
+            while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+                rows.extend(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter(),
+                );
+            }
+            assert_eq!(rows, vec![Some(7), None, Some(9), Some(11)]);
+            executed.close().await.unwrap();
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.method.as_str() == "POST"
+                        && r.url.path() == "/api/2.0/sql/statements")
+                    .count(),
+                1
+            );
+            for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
+                assert!(request.body.is_empty());
+                assert_eq!(request.headers.get("x-databricks-org-id").unwrap(), "123");
+                let query = request
+                    .url
+                    .query_pairs()
+                    .collect::<std::collections::HashMap<_, _>>();
+                assert_eq!(query.get(TARGET_KEY).unwrap(), "cluster-1");
+                assert_eq!(
+                    query.get("row_offset").unwrap(),
+                    if request.url.path().ends_with("/0") {
+                        "0"
+                    } else {
+                        "3"
+                    }
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn target_paths_are_strict_and_errors_do_not_echo_input() {
     for path in [
@@ -645,7 +747,6 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
         cases.push((body, "HY000"));
     }
     for (field, value) in [
-        ("next_chunk_index", json!(1)),
         ("next_chunk_internal_link", json!("/next")),
         (
             "external_links",
@@ -654,7 +755,7 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
     ] {
         let mut body = good.clone();
         body["result"][field] = value;
-        cases.push((body, "HYC00"));
+        cases.push((body, "HY000"));
     }
     cases.push((
         json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
@@ -671,15 +772,12 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
         }
         cases.push((body, "HY000"));
     }
-    let mut manifest_only = good.clone();
-    manifest_only.as_object_mut().unwrap().remove("result");
-    cases.push((manifest_only, "HYC00"));
     let mut multiple = good.clone();
     multiple["result"]["arrow_batches"]
         .as_array_mut()
         .unwrap()
         .push(good["result"]["arrow_batches"][0].clone());
-    cases.push((multiple, "HYC00"));
+    cases.push((multiple, "HY000"));
     let mut schema_only = inline(vec![Some(1)], "ARROW_STREAM", false);
     schema_only["result"]["attachment"] = schema_only["manifest"]["arrow_schema"].clone();
     cases.push((schema_only, "HY000"));

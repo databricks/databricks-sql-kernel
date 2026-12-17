@@ -407,6 +407,18 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
 
     // --- Result Fetching (CloudFetch) ---
 
+    /// Fetch APC result data without assuming inline or external delivery.
+    async fn apc_result_page(
+        &self,
+        _statement_id: &str,
+        _chunk_index: i64,
+        _row_offset: i64,
+        _session_attribution: SessionAttribution,
+    ) -> Result<(Option<ResultManifest>, ExecuteResultData)> {
+        Err(crate::kernel_error::Error::not_implemented()
+            .message("transport does not support APC result pages"))
+    }
+
     /// Fetch chunk links for CloudFetch.
     ///
     /// Different backends use different continuation mechanisms:
