@@ -464,7 +464,7 @@ impl Session {
         let sea = Arc::new(SeaRestTransport::new(
             http_client.clone(),
             host.clone(),
-            warehouse_id.clone(),
+            config.connection.compute_target(),
             transport_config,
         ));
         let reader_factory = ResultReaderFactory::new(
@@ -481,11 +481,16 @@ impl Session {
         let transport: Arc<dyn Transport> = sea;
 
         // 4. Mint the session on the server.
-        debug!(
-            host = %host,
-            warehouse_id = %warehouse_id,
-            "creating session"
-        );
+        if let Some(cluster_id) = &config.connection.cluster_id {
+            debug!(host = %host, cluster_id = %cluster_id,
+                org_id = ?config.connection.org_id, "creating session");
+        } else {
+            debug!(
+                host = %host,
+                warehouse_id = %warehouse_id,
+                "creating session"
+            );
+        }
 
         // The kernel synthesises no geospatial session-conf entry;
         // caller-supplied server-bound entries pass through unchanged.
@@ -568,6 +573,10 @@ impl Session {
     /// handle.
     pub fn statement(&self) -> Statement {
         Statement::new(Arc::clone(&self.inner))
+    }
+
+    pub(crate) fn is_all_purpose_cluster(&self) -> bool {
+        self.inner.config.connection.cluster_id.is_some()
     }
 
     /// Metadata operations — flat, per-method (ODBC-shaped).

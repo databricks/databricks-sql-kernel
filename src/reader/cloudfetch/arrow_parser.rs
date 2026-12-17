@@ -117,6 +117,35 @@ impl<'a> Read for MultiFrameLz4Reader<'a> {
     }
 }
 
+/// Decode bare APC batch messages after their separately supplied schema.
+/// Chaining readers preserves the existing streaming LZ4 decompression path.
+pub(crate) fn parse_arrow_batch(
+    schema: &[u8],
+    batch: &[u8],
+    compression: CompressionCodec,
+) -> Result<Vec<RecordBatch>> {
+    let schema = schema
+        .strip_suffix(&[255, 255, 255, 255, 0, 0, 0, 0])
+        .unwrap_or(schema);
+    let payload: Box<dyn Read + '_> = match compression {
+        CompressionCodec::None => Box::new(Cursor::new(batch)),
+        CompressionCodec::Lz4Frame => Box::new(MultiFrameLz4Reader::new(batch)),
+    };
+    let reader = StreamReader::try_new(BufReader::new(Cursor::new(schema).chain(payload)), None)
+        .map_err(|e| {
+            Error::data_loss()
+                .message(format!("invalid APC Arrow stream: {e}"))
+                .with_sql_state("HY000")
+        })?;
+    reader
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| {
+            Error::data_loss()
+                .message(format!("invalid APC Arrow batch: {e}"))
+                .with_sql_state("HY000")
+        })
+}
+
 /// Parse Arrow IPC data into RecordBatches.
 ///
 /// Handles Arrow IPC streaming format bytes from either:

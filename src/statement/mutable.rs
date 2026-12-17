@@ -656,7 +656,7 @@ impl Statement {
 
             Ok(ExecutedAsyncStatement::new(
                 Arc::clone(&self.session),
-                response.statement_id,
+                response.statement_id.clone(),
                 valid,
                 closed,
                 // Seed the executed handle with the SEA status the
@@ -665,10 +665,11 @@ impl Statement {
                 // polls overwrite it, but accessors return useful
                 // values immediately even before the caller drives
                 // the first poll.
-                response.status,
+                response.status.clone(),
                 telemetry_for_body,
                 timeout,
             )
+            .with_initial_response(response)
             .with_parameter_set_count(exec_params.parameter_sets.len())
             .with_volume(Some(volume)))
         }
@@ -911,6 +912,16 @@ impl Statement {
         &self,
         wait_timeout_secs: Option<&str>,
     ) -> Result<(String, ExecutionParams)> {
+        if self.session.transport().is_all_purpose_cluster()
+            && (!self.spec.positional_params.is_empty()
+                || !self.spec.named_params.is_empty()
+                || !self.spec.raw_params.is_empty()
+                || !self.spec.parameter_sets.is_empty())
+        {
+            return Err(Error::not_implemented()
+                .message("APC bound parameters and native arrays are not supported")
+                .with_sql_state("HYC00"));
+        }
         build_execute_params(&self.spec, wait_timeout_secs)
     }
 

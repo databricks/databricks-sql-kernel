@@ -2263,6 +2263,32 @@ pub unsafe extern "C" fn kernel_session_is_open(
     KernelStatusCode::Success
 }
 
+/// Read the frozen URL-selected target kind without I/O or ownership transfer.
+/// `true` means APC; `false` means a SQL warehouse.
+///
+/// # Safety
+/// `session` must be a live handle returned by `kernel_session_open`, not yet
+/// consumed by `kernel_session_close`. `out` must be writable and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_is_all_purpose_cluster(
+    session: *const kernel_session_t,
+    out: *mut bool,
+) -> KernelStatusCode {
+    crate::c_abi::error::clear_error();
+    if session.is_null() || out.is_null() {
+        crate::c_abi::error::store_error(
+            Error::invalid_argument()
+                .message("kernel_session_is_all_purpose_cluster: session and out must be non-null"),
+        );
+        return KernelStatusCode::InvalidArgument;
+    }
+    std::ptr::write(
+        out,
+        (&*(session as *const Session)).is_all_purpose_cluster(),
+    );
+    KernelStatusCode::Success
+}
+
 /// Actively validate the session against the server by round-tripping a
 /// lightweight `SELECT 1` test query (result discarded). This is the
 /// I/O-performing complement of [`kernel_session_is_open`]: where that is

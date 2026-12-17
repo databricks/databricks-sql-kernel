@@ -1,0 +1,611 @@
+// Copyright (c) 2026 Databricks, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! P1 APC behavior through public Rust and C entry points. These fixtures prove
+//! client routing and fail-closed behavior, not deployed ODBC admission.
+
+use arrow_array::{Array, Int64Array, RecordBatch};
+use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{DataType, Field, Schema};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use databricks_sql_kernel::{
+    AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, Identifier, LikePattern,
+    ResultBatch, ResultConfig, Session, StatementStatus, TypedValue,
+};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::sync::Arc;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const TARGET_KEY: &str = "backend_compute.all_purpose_cluster_compute.cluster_id";
+
+async fn server() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/sessions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-databricks-rt-session", "true")
+                .set_body_json(
+                    json!({"session_id":"raw-session", "negotiated_protocol_version":42250}),
+                ),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn open(server: &MockServer, download: bool) -> Session {
+    let mut results = ResultConfig::default();
+    results.cloudfetch_enabled = download;
+    Session::builder()
+        .connection(
+            ConnectionConfig::from_http_path(server.uri(), "/sql/protocolv1/o/123/cluster-1")
+                .unwrap(),
+        )
+        .auth(AuthConfig::Pat {
+            token: "test-token".into(),
+            identity_federation_client_id: None,
+        })
+        .result(results)
+        .session_conf(std::collections::HashMap::from([(
+            "TIMEZONE".into(),
+            "UTC".into(),
+        )]))
+        .open()
+        .await
+        .unwrap()
+}
+
+fn inline(values: Vec<Option<i64>>, format: &str, compressed: bool) -> Value {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Int64,
+        true,
+    )]));
+    let rows = values.len();
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(values))]).unwrap();
+    let mut schema_bytes = Vec::new();
+    StreamWriter::try_new(&mut schema_bytes, &schema)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let schema_length = schema_bytes.len() - 8;
+    schema_bytes.truncate(schema_length);
+    let mut stream = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut stream, &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+    let mut payload = if format == "ARROW_BATCH" {
+        stream[schema_length..stream.len() - 8].to_vec()
+    } else {
+        stream
+    };
+    if compressed {
+        let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        encoder.write_all(&payload).unwrap();
+        payload = encoder.finish().unwrap();
+    }
+    let result = if format == "ARROW_BATCH" {
+        json!({"chunk_index":0,"row_offset":0,"row_count":rows,
+            "arrow_batches":[{"batch":STANDARD.encode(payload),"row_count":rows}]})
+    } else {
+        json!({"chunk_index":0,"row_offset":0,"row_count":rows,"attachment":STANDARD.encode(payload)})
+    };
+    json!({
+        "statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
+        "manifest":{
+            "format":format,
+            "arrow_schema":STANDARD.encode(schema_bytes),
+            "schema":{"column_count":1,"columns":[{"name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0}]},
+            "result_compression":if compressed {"LZ4_FRAME"} else {"NONE"}
+        },
+        "result":result
+    })
+}
+
+async fn execute_body(server: &MockServer, body: Value) {
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+#[test]
+fn target_paths_are_strict_and_errors_do_not_echo_input() {
+    for path in [
+        "o/123/cluster-1",
+        "/o/123/cluster-1",
+        "sql/protocolv1/o/123/cluster-1",
+        "/sql/protocolv1/o/123/cluster-1",
+    ] {
+        let config = ConnectionConfig::from_http_path("example.invalid", path).unwrap();
+        assert!(config.warehouse_id.is_empty());
+        assert_eq!(config.org_id.as_deref(), Some("123"));
+    }
+    for path in [
+        "/o//secret",
+        "/o/123/",
+        "/o/123/secret/extra",
+        "/o/123/secret?o=456",
+        "/o/123/secret#fragment",
+        "/cliservice",
+        "/o/123/cliservice",
+    ] {
+        let error = ConnectionConfig::from_http_path("example.invalid", path).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert_eq!(error.sql_state.as_deref(), Some("HY009"));
+        assert!(!error.message.contains("secret"));
+        assert!(!error.message.contains(path));
+    }
+    let warehouse =
+        ConnectionConfig::from_http_path("example.invalid", "/sql/1.0/endpoints/wh?o=123").unwrap();
+    assert_eq!(warehouse.warehouse_id, "wh");
+}
+
+#[tokio::test]
+async fn actual_inline_batches_ignore_deprecated_totals() {
+    for format in ["ARROW_BATCH", "ARROW_STREAM"] {
+        for compressed in [false, true] {
+            for total in [None, Some(0), Some(99)] {
+                let server = server().await;
+                let session = open(&server, false).await;
+                let mut body = inline(vec![Some(7), None, Some(9)], format, compressed);
+                if let Some(total) = total {
+                    body["manifest"]["total_chunk_count"] = json!(total);
+                    body["manifest"]["total_row_count"] = json!(total);
+                }
+                execute_body(&server, body).await;
+                let mut statement = session.statement();
+                statement.spec().sql("SELECT value").row_limit(Some(3));
+                let mut executed = statement.execute().await.unwrap();
+                let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap()
+                else {
+                    panic!("expected Arrow batch")
+                };
+                let values = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                assert_eq!(values.len(), 3, "{format} {compressed} {total:?}");
+                assert_eq!(values.value(0), 7);
+                assert!(values.is_null(1));
+                assert_eq!(values.value(2), 9);
+                assert!(executed.next_batch().await.unwrap().is_none());
+                executed.close().await.unwrap();
+                statement.close().await.unwrap();
+                session.close().await.unwrap();
+                let requests = server.received_requests().await.unwrap();
+                let create: Value = requests
+                    .iter()
+                    .find(|r| {
+                        r.url.path() == "/api/2.0/sql/sessions" && r.method.as_str() == "POST"
+                    })
+                    .unwrap()
+                    .body_json()
+                    .unwrap();
+                assert_eq!(
+                    create["backend_compute"]["all_purpose_cluster_compute"]["cluster_id"],
+                    "cluster-1"
+                );
+                assert!(create.get("warehouse_id").is_none());
+                assert!(create.get("execution_mode").is_none());
+                assert_eq!(create["session_confs"]["can_cloud_download"], "false");
+                assert_eq!(create["session_confs"]["TIMEZONE"], "UTC");
+                let execute = requests
+                    .iter()
+                    .find(|r| {
+                        r.url.path() == "/api/2.0/sql/statements" && r.method.as_str() == "POST"
+                    })
+                    .unwrap();
+                let body: Value = execute.body_json().unwrap();
+                assert_eq!(body["format"], "ARROW_BATCH");
+                assert_eq!(body["disposition"], "INLINE_OR_EXTERNAL_LINKS");
+                assert_eq!(body["session_id"], "raw-session");
+                assert_eq!(body["row_limit"], 3);
+                assert_eq!(body["backend_compute"], create["backend_compute"]);
+                for absent in [
+                    "warehouse_id",
+                    "wait_timeout",
+                    "statements",
+                    "parameters",
+                    "parameter_sets",
+                ] {
+                    assert!(body.get(absent).is_none(), "{absent}");
+                }
+                assert_eq!(execute.headers.get("x-databricks-org-id").unwrap(), "123");
+                assert_eq!(
+                    execute.headers.get("authorization").unwrap(),
+                    "Bearer test-token"
+                );
+                for request in requests.iter().filter(|r| r.method.as_str() == "DELETE") {
+                    assert!(request.body.is_empty());
+                    assert_eq!(
+                        request
+                            .url
+                            .query_pairs()
+                            .filter(|(k, _)| k == TARGET_KEY)
+                            .collect::<Vec<_>>(),
+                        vec![(TARGET_KEY.into(), "cluster-1".into())]
+                    );
+                }
+                assert!(!requests
+                    .iter()
+                    .any(|r| r.url.path().contains("/warehouses/")
+                        || r.url.path().ends_with("/status")));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
+    for body in [
+        inline(vec![], "ARROW_BATCH", false),
+        json!({"statement_id":"raw-statement","status":{"state":"CLOSED"}}),
+        json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"manifest":{"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}}}),
+    ] {
+        let expected_columns = usize::from(body.get("result").is_some());
+        let server = server().await;
+        let session = open(&server, true).await;
+        execute_body(&server, body).await;
+        let mut statement = session.statement();
+        statement.spec().sql("unbound statement");
+        let mut executed = statement.execute().await.unwrap();
+        assert_eq!(executed.schema().fields().len(), expected_columns);
+        assert_eq!(executed.num_modified_rows(), None);
+        if expected_columns != 0 {
+            let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap() else {
+                panic!("expected Arrow batch")
+            };
+            assert_eq!(batch.num_rows(), 0);
+        }
+        assert!(executed.next_batch().await.unwrap().is_none());
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unfinished_and_malformed_results_fail_before_cursor_success() {
+    let good = inline(vec![Some(1)], "ARROW_BATCH", false);
+    let storage = MockServer::start().await;
+    let mut cases = Vec::new();
+    for (field, value) in [
+        ("arrow_schema", Value::Null),
+        ("arrow_schema", json!("")),
+        ("arrow_schema", json!("not-base64")),
+        ("arrow_schema", json!(STANDARD.encode(b"not IPC"))),
+        ("format", json!("UNKNOWN")),
+        ("schema", json!({"column_count":0,"columns":[]})),
+    ] {
+        let mut body = good.clone();
+        body["manifest"][field] = value;
+        cases.push((body, "HY000"));
+    }
+    for (field, value) in [
+        ("next_chunk_index", json!(1)),
+        ("next_chunk_internal_link", json!("/next")),
+        (
+            "external_links",
+            json!([{"external_link":format!("{}/signed?secret=private", storage.uri()), "expiration":"2099-01-01T00:00:00Z","chunk_index":0,"row_offset":0,"row_count":1,"byte_count":1}]),
+        ),
+    ] {
+        let mut body = good.clone();
+        body["result"][field] = value;
+        cases.push((body, "HYC00"));
+    }
+    let mut manifest_only = good.clone();
+    manifest_only.as_object_mut().unwrap().remove("result");
+    cases.push((manifest_only, "HYC00"));
+    let mut multiple = good.clone();
+    multiple["result"]["arrow_batches"]
+        .as_array_mut()
+        .unwrap()
+        .push(good["result"]["arrow_batches"][0].clone());
+    cases.push((multiple, "HYC00"));
+    let mut schema_only = inline(vec![Some(1)], "ARROW_STREAM", false);
+    schema_only["result"]["attachment"] = schema_only["manifest"]["arrow_schema"].clone();
+    cases.push((schema_only, "HY000"));
+    for (body, state) in cases {
+        let server = server().await;
+        let session = open(&server, false).await;
+        execute_body(&server, body).await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT 1");
+        let error = statement
+            .execute()
+            .await
+            .err()
+            .expect("must not return a cursor");
+        assert_eq!(error.sql_state.as_deref(), Some(state), "{error:?}");
+        if state == "HY000" {
+            assert_eq!(error.code, ErrorCode::DataLoss);
+        }
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+        assert!(storage.received_requests().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
+    let server = server().await;
+    let session = open(&server, true).await;
+    for native in [false, true] {
+        for value in [TypedValue::Int64(1), TypedValue::Binary(vec![1, 2])] {
+            let mut statement = session.statement();
+            statement
+                .spec()
+                .sql("INSERT INTO t VALUES (?)")
+                .param(1, value)
+                .unwrap();
+            if native {
+                statement.spec().add_parameter_set();
+            }
+            assert_eq!(
+                statement
+                    .execute()
+                    .await
+                    .err()
+                    .unwrap()
+                    .sql_state
+                    .as_deref(),
+                Some("HYC00")
+            );
+            assert_eq!(
+                statement.submit().await.err().unwrap().sql_state.as_deref(),
+                Some("HYC00")
+            );
+            assert_eq!(
+                statement
+                    .execute_direct()
+                    .await
+                    .err()
+                    .unwrap()
+                    .sql_state
+                    .as_deref(),
+                Some("HYC00")
+            );
+        }
+    }
+    let metadata = session.metadata();
+    assert_eq!(
+        metadata
+            .list_catalogs()
+            .await
+            .err()
+            .unwrap()
+            .sql_state
+            .as_deref(),
+        Some("HYC00")
+    );
+    assert_eq!(
+        metadata
+            .primary_keys(None, None, Identifier::new("t").unwrap())
+            .await
+            .err()
+            .unwrap()
+            .sql_state
+            .as_deref(),
+        Some("HYC00")
+    );
+    assert_eq!(
+        metadata
+            .functions(None, None, None)
+            .await
+            .err()
+            .unwrap()
+            .sql_state
+            .as_deref(),
+        Some("HYC00")
+    );
+    let mut empty = metadata
+        .list_columns(None, None, Some(LikePattern::new("").unwrap()), None)
+        .await
+        .unwrap();
+    assert!(empty.next_batch().await.unwrap().is_none());
+    assert!(!server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.url.path().contains("statements")));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn initial_terminal_async_result_is_retained_without_polling() {
+    for state in ["SUCCEEDED", "CLOSED"] {
+        let server = server().await;
+        let session = open(&server, true).await;
+        let mut body = inline(vec![Some(42)], "ARROW_BATCH", false);
+        body["status"]["state"] = json!(state);
+        execute_body(&server, body).await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT 42");
+        let executed = statement.submit().await.unwrap();
+        assert!(matches!(
+            executed.status().await.unwrap(),
+            StatementStatus::Succeeded | StatementStatus::Closed
+        ));
+        assert!(matches!(
+            executed.status().await.unwrap(),
+            StatementStatus::Succeeded | StatementStatus::Closed
+        ));
+        let mut stream = executed.fetch_result().await.unwrap();
+        let ResultBatch::Arrow(batch) = stream.next_batch().await.unwrap().unwrap() else {
+            panic!("expected Arrow batch")
+        };
+        assert_eq!(batch.num_rows(), 1);
+        assert!(stream.next_batch().await.unwrap().is_none());
+        drop(stream);
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.iter().any(|r| r.method.as_str() == "GET"));
+        let execute = requests
+            .iter()
+            .find(|r| r.url.path().ends_with("statements"))
+            .unwrap();
+        assert_eq!(execute.body_json::<Value>().unwrap()["wait_timeout"], "0s");
+    }
+}
+
+#[tokio::test]
+async fn running_status_cancel_and_close_keep_the_saved_target() {
+    let server = server().await;
+    let session = open(&server, true).await;
+    execute_body(
+        &server,
+        json!({"statement_id":"raw-statement","status":{"state":"RUNNING"}}),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/raw-statement"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(inline(
+            vec![Some(1)],
+            "ARROW_BATCH",
+            false,
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements/raw-statement/cancel"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    let mut statement = session.statement();
+    statement.spec().sql("SELECT 1");
+    let executed = statement.submit().await.unwrap();
+    executed.cancel().await.unwrap();
+    assert!(matches!(
+        executed.status().await.unwrap(),
+        StatementStatus::Succeeded
+    ));
+    let mut stream = executed.fetch_result().await.unwrap();
+    assert!(stream.next_batch().await.unwrap().is_some());
+    drop(stream);
+    executed.close().await.unwrap();
+    statement.close().await.unwrap();
+    session.close().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    for request in requests
+        .iter()
+        .filter(|r| r.method.as_str() == "GET" || r.method.as_str() == "DELETE")
+    {
+        assert!(request.body.is_empty());
+        assert_eq!(
+            request
+                .url
+                .query_pairs()
+                .filter(|(k, _)| k == TARGET_KEY)
+                .count(),
+            1
+        );
+        assert_eq!(
+            request
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == TARGET_KEY)
+                .unwrap()
+                .1,
+            "cluster-1"
+        );
+        if request.method.as_str() == "GET" {
+            assert_eq!(
+                request
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "row_offset")
+                    .unwrap()
+                    .1,
+                "0"
+            );
+        }
+    }
+    let cancel = requests
+        .iter()
+        .find(|r| r.url.path().ends_with("/cancel"))
+        .unwrap();
+    assert_eq!(
+        cancel.body_json::<Value>().unwrap(),
+        json!({"backend_compute":{"all_purpose_cluster_compute":{"cluster_id":"cluster-1"}}})
+    );
+}
+
+#[test]
+fn c_abi_reports_frozen_target_locally_and_checks_nulls() {
+    use databricks_sql_kernel::c_abi::session::*;
+    use databricks_sql_kernel::c_abi::KernelStatusCode;
+    use std::ffi::CString;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(server());
+    unsafe {
+        let mut out = false;
+        assert_eq!(
+            kernel_session_is_all_purpose_cluster(std::ptr::null(), &mut out),
+            KernelStatusCode::InvalidArgument
+        );
+        let mut config = std::ptr::null_mut();
+        assert_eq!(
+            kernel_session_config_new(&mut config),
+            KernelStatusCode::Success
+        );
+        let host = CString::new(server.uri()).unwrap();
+        let path = CString::new("/o/123/cluster-1").unwrap();
+        let token = CString::new("test-token").unwrap();
+        assert_eq!(
+            kernel_session_config_set_http_path(config, host.as_ptr(), path.as_ptr()),
+            KernelStatusCode::Success
+        );
+        assert_eq!(
+            kernel_session_config_set_auth_pat(config, token.as_ptr()),
+            KernelStatusCode::Success
+        );
+        let mut session = std::ptr::null_mut();
+        assert_eq!(
+            kernel_session_open(config, &mut session),
+            KernelStatusCode::Success
+        );
+        assert_eq!(
+            kernel_session_is_all_purpose_cluster(session, std::ptr::null_mut()),
+            KernelStatusCode::InvalidArgument
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                kernel_session_is_all_purpose_cluster(session, &mut out),
+                KernelStatusCode::Success
+            );
+            assert!(out);
+        }
+        assert_eq!(
+            runtime.block_on(server.received_requests()).unwrap().len(),
+            1
+        );
+        assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+    }
+}

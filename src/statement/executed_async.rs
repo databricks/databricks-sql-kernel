@@ -348,6 +348,17 @@ impl ExecutedAsyncStatement {
         }
     }
 
+    pub(crate) fn with_initial_response(self, response: ExecuteResponse) -> Self {
+        if self.session.transport().is_all_purpose_cluster() && response.status.state.is_terminal()
+        {
+            if response.status.state == StatementState::Closed {
+                self.closed.store(true, Ordering::Release);
+            }
+            self.record_latest_status(response.status.clone(), Some(response));
+        }
+        self
+    }
+
     pub(crate) fn with_parameter_set_count(mut self, count: usize) -> Self {
         self.parameter_set_count = count;
         self
@@ -647,6 +658,21 @@ impl ExecutedAsyncStatement {
         let span = self.session.log_span().clone();
         let result = async {
             self.check_read_validity()?;
+            if self.session.transport().is_all_purpose_cluster()
+                && self.terminal_observed.load(Ordering::Acquire)
+            {
+                let status = self
+                    .latest_status
+                    .lock()
+                    .map_err(|_| Error::internal().message("statement status lock poisoned"))?
+                    .clone();
+                return Ok(StatementStatus::from_sea_response(&ExecuteResponse {
+                    statement_id: self.statement_id.clone(),
+                    status,
+                    manifest: None,
+                    result: None,
+                }));
+            }
             self.clear_pending_result();
             // The client deadline governs only the pre-terminal window
             // ("initial submit through observed terminal status"). Once

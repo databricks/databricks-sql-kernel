@@ -185,6 +185,7 @@ pub struct ServiceError {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResultManifest {
     pub format: String,
+    #[serde(default)]
     pub schema: ResultSchema,
     /// Physical Arrow schema carried by SEA as a schema-only IPC stream.
     ///
@@ -192,7 +193,7 @@ pub struct ResultManifest {
     /// It can therefore differ from the logical [`ResultSchema`]: native
     /// geospatial attachments use an untagged `struct<srid,wkb>`, while the
     /// structured schema still declares `GEOMETRY` / `GEOGRAPHY`.
-    #[serde(default, deserialize_with = "deserialize_base64_attachment")]
+    #[serde(default, deserialize_with = "deserialize_base64_schema")]
     pub arrow_schema: Option<Vec<u8>>,
     #[serde(default)]
     pub total_chunk_count: Option<i64>,
@@ -216,7 +217,7 @@ pub struct ResultManifest {
 }
 
 /// Schema of the result set.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResultSchema {
     pub column_count: i32,
     #[serde(default)]
@@ -287,6 +288,26 @@ pub struct ResultData {
     /// Present when server returns inline results instead of CloudFetch.
     #[serde(default, deserialize_with = "deserialize_base64_attachment")]
     pub attachment: Option<Vec<u8>>,
+    #[serde(default)]
+    pub arrow_batches: Option<Vec<NativeArrowBatch>>,
+}
+
+/// One bare Arrow IPC record-batch message; the schema lives in the manifest.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NativeArrowBatch {
+    #[serde(default, deserialize_with = "deserialize_base64_attachment")]
+    pub batch: Option<Vec<u8>>,
+    #[serde(default)]
+    pub row_count: Option<i64>,
+}
+
+fn deserialize_base64_schema<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .map(|value| STANDARD.decode(value).map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 /// Deserialize base64-encoded attachment field from JSON.
@@ -392,6 +413,8 @@ pub(crate) struct StatementParameterSet {
 pub struct ExecuteStatementRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warehouse_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_compute: Option<serde_json::Value>,
     pub statement: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -482,12 +505,15 @@ pub struct CreateSessionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warehouse_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_compute: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub session_confs: HashMap<String, String>,
-    pub execution_mode: SessionExecutionMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<SessionExecutionMode>,
 }
 
 /// Response from session creation.
@@ -562,10 +588,11 @@ mod tests {
         confs.insert("USE_CACHED_RESULT".to_string(), "false".to_string());
         let req = CreateSessionRequest {
             warehouse_id: None,
+            backend_compute: None,
             catalog: None,
             schema: None,
             session_confs: confs,
-            execution_mode: SessionExecutionMode::Fast,
+            execution_mode: Some(SessionExecutionMode::Fast),
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -591,6 +618,7 @@ mod tests {
     fn test_execute_statement_request_serialization() {
         let req = ExecuteStatementRequest {
             warehouse_id: Some("abc123".to_string()),
+            backend_compute: None,
             statement: "SELECT 1".to_string(),
             session_id: Some("session-1".to_string()),
             session_version: None,
@@ -618,6 +646,7 @@ mod tests {
     fn test_execute_statement_request_serializes_query_tags_as_array() {
         let req = ExecuteStatementRequest {
             warehouse_id: Some("abc123".to_string()),
+            backend_compute: None,
             statement: "SELECT 1".to_string(),
             session_id: Some("session-1".to_string()),
             session_version: None,
