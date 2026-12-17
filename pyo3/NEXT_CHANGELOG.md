@@ -14,6 +14,9 @@ changes go in the root `NEXT_CHANGELOG.md`.
 ### Added
 
 - `Session` accepts `proxy_url`, `proxy_bypass_hosts` and `proxy_negotiate_token` (a callable returning a Kerberos token as `bytes`) to authenticate to an HTTP proxy with `Proxy-Authorization: Negotiate`. The wheel links no GSSAPI library.
+- `Session(..., retry_dangerous_codes=None, retry_require_retry_after=None,
+  retry_max_redirects=None)` pass the connector's `_retry_dangerous_codes`,
+  `_respect_server_retry_after_header` and `_retry_max_redirects` to the kernel.
 
 ### Changed
 
@@ -22,6 +25,8 @@ changes go in the root `NEXT_CHANGELOG.md`.
   handles use. `Statement.set_volume_input(data)` replaces
   `Statement.set_volume_options`, and a `REMOVE` of a missing object always
   succeeds.
+- `retry_min_wait_secs`, `retry_max_wait_secs` and `retry_overall_timeout_secs`
+  accept fractional seconds; a negative or non-finite value raises `ValueError`.
 
 ### Updated
 

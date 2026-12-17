@@ -22,9 +22,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
   `kernel_metadata_operation_cancel`, and `kernel_metadata_operation_close`) for
   asynchronous catalog calls, with best-effort server statement cleanup on
   cancellation or close.
-
 - **C ABI:** External authentication can opt into native token federation with
   `kernel_session_config_set_auth_external_federation`.
+- Retry tuning: `HttpConfig::retry_non_idempotent_codes` adds HTTP codes on which
+  statement execution is retried, `retry_require_retry_after` retries only responses
+  with `Retry-After`, and `max_redirects` caps the redirects followed per request.
 
 ### Changed
 
@@ -40,6 +42,10 @@ changes go in their respective binding's NEXT_CHANGELOG.
   removed, and a `REMOVE` of a missing object always succeeds.
 - **Breaking (C ABI):** `kernel_statement_set_volume_allowed_paths` replaces
   `kernel_statement_set_volume_options` and takes no `REMOVE` flag.
+- A server `Retry-After` is now honored past `HttpConfig::retry_max_wait`, up to
+  `overall_timeout`, and an HTTP 501 on a SQL API request is no longer retried. `RetryConfig`,
+  `RetryConfigOverrides` and `HttpClientConfig` have new public fields; code that builds them with struct
+  literals must set them.
 
 ### Updated
 

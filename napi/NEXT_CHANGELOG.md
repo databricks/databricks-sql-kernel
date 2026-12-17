@@ -18,6 +18,8 @@ layout, or npm publishing. Pure-kernel changes go in the root
 
 - `ExecuteOptions.volumeAllowedPaths` replaces `ExecuteOptions.volume`, and a
   Volume `REMOVE` of a missing object always succeeds.
+- `retryMinWaitSecs`, `retryMaxWaitSecs` and `retryOverallTimeoutSecs` keep
+  fractional seconds; a negative or non-finite value gives `InvalidArgument`.
 
 ### Updated
 
