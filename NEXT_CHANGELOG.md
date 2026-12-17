@@ -60,6 +60,8 @@ changes go in their respective binding's NEXT_CHANGELOG.
   continuations must point to the following server chunk. Out-of-range signed
   columnar bytes now fail instead of wrapping. Warehouse look-ahead trimming is
   unchanged.
+- CloudFetch rejects stale scheduler claims when a late link page repopulates an
+  already-consumed chunk, preventing duplicate successful storage downloads.
 
 - Metadata calls close their server statements when they fail after the
   statement starts or when they are abandoned, including wildcard fan-out

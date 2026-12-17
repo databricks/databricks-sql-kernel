@@ -572,7 +572,9 @@ async fn external_payload_rows_must_equal_declared_link_rows() {
                     rows += batch.num_rows();
                 }
                 assert_eq!(rows, decoded_rows);
-                assert_eq!(storage.received_requests().await.unwrap().len(), 1);
+                let downloads = storage.received_requests().await.unwrap();
+                assert_eq!(downloads.len(), 1,
+                    "compressed={compressed}, decoded_rows={decoded_rows}, declared_rows={declared_rows}, requests={downloads:?}");
                 executed.close().await.unwrap();
             }
             statement.close().await.unwrap();
