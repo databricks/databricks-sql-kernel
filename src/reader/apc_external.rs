@@ -33,6 +33,9 @@ pub(super) struct ApcExternalFetcher {
     session_attribution: SessionAttribution,
     schema: arrow_schema::SchemaRef,
     compression: crate::types::sea::CompressionCodec,
+    // Serialize metadata RPCs and their cache updates for this one cursor.
+    // Downloads do not take this lock. Refresh callers retain their existing
+    // cancellation and end-to-end deadline while waiting for the lock or RPC.
     state: Mutex<State>,
 }
 
@@ -48,6 +51,14 @@ impl State {
         if links.is_empty() || links[0].chunk_index != expected_index {
             return Err(malformed(
                 "APC external page does not match the requested chunk",
+            ));
+        }
+        if links
+            .windows(2)
+            .any(|pair| pair[0].next_chunk_index != Some(pair[1].chunk_index))
+        {
+            return Err(malformed(
+                "inconsistent APC intra-page external continuation",
             ));
         }
         let mut offset = self.row_offset;

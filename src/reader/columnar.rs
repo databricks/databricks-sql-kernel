@@ -123,13 +123,8 @@ impl ColumnVector {
             "bool_values" => primitive!(BooleanArray, |value: &Value| value
                 .as_bool()
                 .ok_or_else(|| malformed("invalid APC columnar boolean"))),
-            "byte_values" => primitive!(Int8Array, |value: &Value| {
-                let value = integer(value)?;
-                if !(-128..=255).contains(&value) {
-                    return Err(malformed("invalid APC columnar byte"));
-                }
-                Ok(value as i8)
-            }),
+            "byte_values" => primitive!(Int8Array, |value: &Value| i8::try_from(integer(value)?)
+                .map_err(|_| malformed("invalid APC columnar byte"))),
             "i16_values" => primitive!(Int16Array, |value: &Value| i16::try_from(integer(value)?)
                 .map_err(|_| malformed("invalid APC columnar i16"))),
             "i32_values" => primitive!(Int32Array, |value: &Value| i32::try_from(integer(value)?)

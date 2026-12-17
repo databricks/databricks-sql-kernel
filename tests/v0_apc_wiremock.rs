@@ -514,6 +514,288 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
     }
 }
 
+fn external_link(
+    url: &str,
+    index: i64,
+    offset: i64,
+    rows: i64,
+    bytes: usize,
+    next: Option<i64>,
+) -> Value {
+    json!({"external_link":url,"chunk_index":index,"row_offset":offset,"row_count":rows,
+        "byte_count":bytes,"expiration":"2099-01-01T00:00:00Z",
+        "http_headers":{"x-storage-required":"exact"},"next_chunk_index":next})
+}
+
+fn external_stream_bytes(values: Vec<Option<i64>>, compressed: bool) -> Vec<u8> {
+    let response = inline(values, "ARROW_STREAM", compressed);
+    STANDARD
+        .decode(response["result"]["attachment"].as_str().unwrap())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn external_payload_rows_must_equal_declared_link_rows() {
+    for compressed in [false, true] {
+        for (decoded_rows, declared_rows) in [(0, 0), (2, 2), (2, 1), (1, 2)] {
+            let server = server().await;
+            let storage = MockServer::start().await;
+            let session = open(&server, true).await;
+            let bytes = external_stream_bytes(vec![Some(7); decoded_rows], compressed);
+            let mut body = inline(vec![Some(7); decoded_rows], "ARROW_BATCH", compressed);
+            body["result"] = json!({"external_links":[external_link(&format!("{}/chunk",storage.uri()),0,0,
+                declared_rows,bytes.len(),None)]});
+            execute_body(&server, body).await;
+            Mock::given(method("GET"))
+                .and(path("/chunk"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+                .expect(1..)
+                .mount(&storage)
+                .await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT external_rows");
+            let result = statement.execute().await;
+            if decoded_rows as i64 != declared_rows {
+                let error = result
+                    .err()
+                    .expect("mismatched APC payload count must fail");
+                assert_eq!(
+                    error.code,
+                    ErrorCode::DataLoss,
+                    "{decoded_rows}/{declared_rows}: {error}"
+                );
+                assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+            } else {
+                let mut executed = result.unwrap();
+                let mut rows = 0;
+                while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+                    rows += batch.num_rows();
+                }
+                assert_eq!(rows, decoded_rows);
+                assert_eq!(storage.received_requests().await.unwrap().len(), 1);
+                executed.close().await.unwrap();
+            }
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+            assert_eq!(
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|request| request.method.as_str() == "POST"
+                        && request.url.path() == "/api/2.0/sql/statements")
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_intra_page_continuations_match_following_server_indices() {
+    for first_next in [None, Some(1), Some(5), Some(7)] {
+        let server = server().await;
+        let storage = MockServer::start().await;
+        let session = open(&server, true).await;
+        let bytes = external_stream_bytes(vec![Some(7)], false);
+        let mut body = inline(vec![Some(7)], "ARROW_BATCH", false);
+        body["result"] = json!({"external_links":[
+            external_link(&format!("{}/first",storage.uri()),0,0,1,bytes.len(),first_next),
+            external_link(&format!("{}/last",storage.uri()),7,1,1,bytes.len(),None)]});
+        execute_body(&server, body).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .mount(&storage)
+            .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT external_chain");
+        let result = statement.execute().await;
+        if first_next != Some(7) {
+            let error = result
+                .err()
+                .expect("contradictory intra-page continuation must fail");
+            assert_eq!(error.code, ErrorCode::DataLoss);
+            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+            assert!(storage.received_requests().await.unwrap().is_empty());
+        } else {
+            let mut executed = result.unwrap();
+            let mut rows = 0;
+            while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+                rows += batch.num_rows();
+            }
+            assert_eq!(rows, 2, "matching server-provided index gap is valid");
+            executed.close().await.unwrap();
+        }
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn columnar_bytes_preserve_signed_boundaries_and_ignore_only_null_placeholders() {
+    for (value, is_null, valid) in [
+        (-128, false, true),
+        (127, false, true),
+        (-129, false, false),
+        (128, false, false),
+        (200, false, false),
+        (255, false, false),
+        (200, true, true),
+        (-129, true, true),
+    ] {
+        let server = server().await;
+        let session = open(&server, false).await;
+        execute_body(
+            &server,
+            json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
+            "manifest":{"format":"COLUMN_BASED_SET","schema":{"column_count":1,"columns":[
+                {"name":"value","type_name":"TINYINT","type_text":"TINYINT","position":0}]}},
+            "result":{"row_count":1,"columnar_data":{"columns":[{"byte_values":{"values":[value]},
+                "null_mask":STANDARD.encode([u8::from(is_null)])}]}}}),
+        )
+        .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT signed_byte");
+        let result = statement.execute().await;
+        if valid {
+            let mut executed = result.unwrap();
+            let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
+                panic!("expected batch")
+            };
+            let bytes = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int8Array>()
+                .unwrap();
+            assert_eq!(bytes.is_null(0), is_null);
+            if !is_null {
+                assert_eq!(i64::from(bytes.value(0)), value);
+            }
+            executed.close().await.unwrap();
+        } else {
+            let error = result.err().expect("out-of-range signed byte must fail");
+            assert_eq!(error.code, ErrorCode::DataLoss);
+            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+        }
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn expired_external_link_refresh_uses_actual_server_cursor() {
+    let server = server().await;
+    let storage = MockServer::start().await;
+    let session = open(&server, true).await;
+    let first = external_stream_bytes(vec![Some(1), None], false);
+    let last = external_stream_bytes(vec![Some(3)], false);
+    let mut body = inline(vec![Some(1), None], "ARROW_BATCH", false);
+    body["result"] = json!({"external_links":[external_link(&format!("{}/first",storage.uri()),0,0,2,first.len(),Some(7))]});
+    execute_body(&server, body).await;
+    let mut expired = external_link(
+        &format!("{}/expired?sig=old%2Furl", storage.uri()),
+        7,
+        2,
+        1,
+        last.len(),
+        None,
+    );
+    expired["expiration"] = json!("2000-01-01T00:00:00Z");
+    let fresh = external_link(
+        &format!("{}/fresh?sig=new%2Furl", storage.uri()),
+        7,
+        2,
+        1,
+        last.len(),
+        None,
+    );
+    let route = "/api/2.0/sql/statements/raw-statement/result/chunks/7";
+    Mock::given(method("GET"))
+        .and(path(route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"external_links":[expired]})))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"external_links":[fresh]})))
+        .with_priority(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (route, bytes) in [("/first", first), ("/fresh", last)] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .expect(1)
+            .mount(&storage)
+            .await;
+    }
+    let mut statement = session.statement();
+    statement.spec().sql("SELECT refreshed_external");
+    let mut executed = statement.execute().await.unwrap();
+    let mut rows = Vec::new();
+    while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+        rows.extend(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter(),
+        );
+    }
+    assert_eq!(rows, vec![Some(1), None, Some(3)]);
+    executed.close().await.unwrap();
+    statement.close().await.unwrap();
+    session.close().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let fetches = requests
+        .iter()
+        .filter(|request| request.method.as_str() == "GET")
+        .collect::<Vec<_>>();
+    assert_eq!(fetches.len(), 2, "discovery and refresh only");
+    for request in fetches {
+        assert_eq!(request.url.path(), route);
+        assert!(request.body.is_empty());
+        let query = request
+            .url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(query.get("row_offset").unwrap(), "2");
+        assert_eq!(query.get(TARGET_KEY).unwrap(), "cluster-1");
+        assert_eq!(request.headers.get("x-databricks-org-id").unwrap(), "123");
+    }
+    let downloads = storage.received_requests().await.unwrap();
+    assert_eq!(downloads.len(), 2);
+    assert!(!downloads
+        .iter()
+        .any(|request| request.url.path() == "/expired"));
+    let fresh_request = downloads
+        .iter()
+        .find(|request| request.url.path() == "/fresh")
+        .unwrap();
+    assert_eq!(fresh_request.url.query(), Some("sig=new%2Furl"));
+    assert_eq!(
+        fresh_request.headers.get("x-storage-required").unwrap(),
+        "exact"
+    );
+    assert!(fresh_request.headers.get("authorization").is_none());
+    assert!(fresh_request.headers.get("x-databricks-org-id").is_none());
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method.as_str() == "POST"
+                && request.url.path() == "/api/2.0/sql/statements")
+            .count(),
+        1,
+        "no SQL replay"
+    );
+}
+
 #[tokio::test]
 async fn download_disabled_rejects_pure_external_page_without_storage_access() {
     let server = server().await;

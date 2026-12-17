@@ -56,6 +56,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Fixed
 
+- APC external payloads must match each link's declared row count, and intra-page
+  continuations must point to the following server chunk. Out-of-range signed
+  columnar bytes now fail instead of wrapping. Warehouse look-ahead trimming is
+  unchanged.
+
 - Metadata calls close their server statements when they fail after the
   statement starts or when they are abandoned, including wildcard fan-out
   siblings, primary-keys namespace lookups, and requests still in flight. This

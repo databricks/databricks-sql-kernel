@@ -169,8 +169,7 @@ impl ChunkDownloader {
                 .map(|batch| batch.num_rows() as i64)
                 .sum::<i64>();
             if batches.is_empty()
-                || rows < link.row_count
-                || (link.row_count == 0 && rows != 0)
+                || rows != link.row_count
                 || batches
                     .iter()
                     .any(|batch| batch.schema().as_ref() != schema.as_ref())
