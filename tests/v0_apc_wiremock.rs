@@ -31,6 +31,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TARGET_KEY: &str = "backend_compute.all_purpose_cluster_compute.cluster_id";
 
+async fn storage_server() -> MockServer {
+    // Pooled SEA listeners can receive delayed cleanup after being reused as storage.
+    MockServer::builder().start().await
+}
+
 async fn server() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -395,7 +400,7 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
     for compressed in [false, true] {
         for manifest_only in [false, true] {
             let server = server().await;
-            let storage = MockServer::start().await;
+            let storage = storage_server().await;
             let session = open(&server, true).await;
             let mut body = inline(vec![Some(1), None], "ARROW_BATCH", compressed);
             let mut links = Vec::new();
@@ -539,7 +544,7 @@ async fn external_payload_rows_must_equal_declared_link_rows() {
     for compressed in [false, true] {
         for (decoded_rows, declared_rows) in [(0, 0), (2, 2), (2, 1), (1, 2)] {
             let server = server().await;
-            let storage = MockServer::start().await;
+            let storage = storage_server().await;
             let session = open(&server, true).await;
             let bytes = external_stream_bytes(vec![Some(7); decoded_rows], compressed);
             let mut body = inline(vec![Some(7); decoded_rows], "ARROW_BATCH", compressed);
@@ -598,7 +603,7 @@ async fn external_payload_rows_must_equal_declared_link_rows() {
 async fn external_intra_page_continuations_match_following_server_indices() {
     for first_next in [None, Some(1), Some(5), Some(7)] {
         let server = server().await;
-        let storage = MockServer::start().await;
+        let storage = storage_server().await;
         let session = open(&server, true).await;
         let bytes = external_stream_bytes(vec![Some(7)], false);
         let mut body = inline(vec![Some(7)], "ARROW_BATCH", false);
@@ -619,7 +624,13 @@ async fn external_intra_page_continuations_match_following_server_indices() {
                 .expect("contradictory intra-page continuation must fail");
             assert_eq!(error.code, ErrorCode::DataLoss);
             assert_eq!(error.sql_state.as_deref(), Some("HY000"));
-            assert!(storage.received_requests().await.unwrap().is_empty());
+            let received = storage.received_requests().await.unwrap();
+            assert!(
+                received.is_empty(),
+                "first_next={first_next:?}; api={}; storage={}; requests={received:?}",
+                server.uri(),
+                storage.uri()
+            );
         } else {
             let mut executed = result.unwrap();
             let mut rows = 0;
@@ -688,7 +699,7 @@ async fn columnar_bytes_preserve_signed_boundaries_and_ignore_only_null_placehol
 #[tokio::test]
 async fn expired_external_link_refresh_uses_actual_server_cursor() {
     let server = server().await;
-    let storage = MockServer::start().await;
+    let storage = storage_server().await;
     let session = open(&server, true).await;
     let first = external_stream_bytes(vec![Some(1), None], false);
     let last = external_stream_bytes(vec![Some(3)], false);
@@ -801,7 +812,7 @@ async fn expired_external_link_refresh_uses_actual_server_cursor() {
 #[tokio::test]
 async fn download_disabled_rejects_pure_external_page_without_storage_access() {
     let server = server().await;
-    let storage = MockServer::start().await;
+    let storage = storage_server().await;
     let session = open(&server, false).await;
     let mut body = inline(vec![Some(1)], "ARROW_BATCH", false);
     body["result"] = json!({"external_links":[{"external_link":format!("{}/never",storage.uri()),
@@ -851,6 +862,34 @@ async fn malformed_columnar_payloads_fail_without_empty_success() {
         statement.close().await.unwrap();
         session.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn storage_listener_cannot_recycle_a_retired_sea_endpoint() {
+    let retired_api = server().await;
+    let retired_uri = retired_api.uri();
+    let session = open(&retired_api, false).await;
+    execute_body(&retired_api, inline(vec![Some(7)], "ARROW_BATCH", false)).await;
+    let mut statement = session.statement();
+    statement.spec().sql("SELECT retired_endpoint");
+    let executed = statement.execute().await.unwrap();
+    drop(retired_api);
+
+    // Deliver real kernel cleanup only after the old API fixture is retired.
+    let storage = storage_server().await;
+    let close_execution = executed.close().await;
+    let close_statement = statement.close().await;
+    let close_session = session.close().await;
+    let received = storage.received_requests().await.unwrap();
+    assert!(
+        received.is_empty(),
+        "retired_api={retired_uri}; storage={}; requests={received:?}",
+        storage.uri()
+    );
+    assert_ne!(retired_uri, storage.uri());
+    close_execution.unwrap();
+    close_statement.unwrap();
+    close_session.unwrap();
 }
 
 #[test]
@@ -1352,7 +1391,7 @@ async fn supplied_empty_apc_arrow_schema_is_rejected_even_when_resultless() {
 #[tokio::test]
 async fn unfinished_and_malformed_results_fail_before_cursor_success() {
     let good = inline(vec![Some(1)], "ARROW_BATCH", false);
-    let storage = MockServer::start().await;
+    let storage = storage_server().await;
     let mut cases = Vec::new();
     for (field, value) in [
         ("arrow_schema", Value::Null),
