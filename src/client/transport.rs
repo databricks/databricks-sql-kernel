@@ -219,7 +219,6 @@ impl ExecuteResponse {
                         .as_ref()
                         .is_some_and(|b| !b.is_empty()))
                 && result.inline_next_chunk_index.is_none()
-                && result.next_chunk_internal_link.is_none()
         })
     }
 }

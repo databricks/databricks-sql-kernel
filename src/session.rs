@@ -829,8 +829,9 @@ impl Session {
             Ok(ExecutedAsyncStatement::new_attached(
                 Arc::clone(&self.inner),
                 statement_id,
-                response.status,
+                response.status.clone(),
             )
+            .with_initial_response(response)
             .with_volume(Some(self.inner.new_volume_state(None, None))))
         }
         .instrument(span)

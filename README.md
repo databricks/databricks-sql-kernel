@@ -82,6 +82,12 @@ target kind. This local query performs no I/O and transfers no ownership. It
 requires a live session and must not run concurrently with session close.
 The existing Arrow C Data result interface and teardown ordering are unchanged.
 
+Open APC async handles retain one shared immutable terminal response so derived
+readers can read initially delivered rows even when the server reports `CLOSED`.
+Each reader has independent cursor/consumption state and never owns server
+cleanup. Closing the owner or reusing its statement invalidates derived readers.
+Warehouse response buffering remains take-once; this adds no APC paging support.
+
 The PyO3 `Session(..., http_path=...)` and Node.js
 `openSession({ hostName, httpPath })` entry points use the same parser and
 inherit these bounded APC behaviors and rejection boundaries. Their existing

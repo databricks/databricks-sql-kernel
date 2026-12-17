@@ -3497,6 +3497,57 @@ fn scalar_execution_types_preserve_exhaustive_construction() {
 }
 
 #[tokio::test]
+async fn warehouse_internal_link_does_not_hide_inline_native_count() {
+    let server = MockServer::start().await;
+    mount_create_session(&server).await;
+    mount_close_any_statement(&server).await;
+    mount_execute(
+        &server,
+        json!({"statement_id":"warehouse-inline-count", "status":{"state":"PENDING"}}).to_string(),
+    )
+    .await;
+    let counts = native_batch_counts(vec![Some(1)], Some(vec![Some(2)]));
+    let mut terminal: serde_json::Value =
+        serde_json::from_str(&succeeded_inline_body("warehouse-inline-count", &counts)).unwrap();
+    terminal["result"]["next_chunk_internal_link"] = json!("/legacy-internal-link");
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/warehouse-inline-count"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(terminal))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let session = open_session(&server).await;
+    let mut statement = session.statement();
+    statement.spec().sql("INSERT INTO t VALUES (?)");
+    for value in [1, 2] {
+        statement
+            .spec()
+            .param(1, TypedValue::Int64(value))
+            .unwrap()
+            .add_parameter_set();
+    }
+    let executed = statement.submit().await.unwrap();
+    assert!(matches!(
+        executed.status().await.unwrap(),
+        databricks_sql_kernel::StatementStatus::Succeeded
+    ));
+    assert_eq!(executed.num_modified_rows(), Some(2));
+    executed.close().await.unwrap();
+    statement.close().await.unwrap();
+    session.close().await.unwrap();
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "GET")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn native_batch_preserves_order_and_resets_bindings() {
     let server = MockServer::start().await;
     mount_create_session(&server).await;

@@ -678,6 +678,115 @@ async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
 }
 
 #[tokio::test]
+async fn derived_readers_keep_initial_closed_rows_without_get_or_ownership_transfer() {
+    let server = server().await;
+    let session = open(&server, true).await;
+    let expected = vec![Some(7), None, Some(9)];
+    let mut body = inline(expected.clone(), "ARROW_BATCH", false);
+    body["status"]["state"] = json!("CLOSED");
+    execute_body(&server, body).await;
+    let mut statement = session.statement();
+    statement.spec().sql("SELECT value");
+    let executed = statement.submit().await.unwrap();
+    let early = executed.reader().unwrap();
+    let mut owner_stream = executed.fetch_result().await.unwrap();
+    assert!(owner_stream.next_batch().await.unwrap().is_some());
+    drop(owner_stream);
+    let late = executed.reader().unwrap();
+    for reader in [&early, &late, &early] {
+        assert!(matches!(
+            reader.status().await.unwrap(),
+            StatementStatus::Closed
+        ));
+        let mut stream = reader.fetch_result().await.unwrap();
+        let ResultBatch::Arrow(batch) = stream.next_batch().await.unwrap().unwrap() else {
+            panic!("expected Arrow batch")
+        };
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.iter().collect::<Vec<_>>(), expected);
+        assert!(stream.next_batch().await.unwrap().is_none());
+    }
+    drop(early);
+    // A reader's release must not invalidate the owning handle or another reader.
+    assert!(matches!(
+        executed.status().await.unwrap(),
+        StatementStatus::Closed
+    ));
+    executed.close().await.unwrap();
+    assert_eq!(
+        late.fetch_result().await.err().unwrap().code,
+        ErrorCode::InvalidStatementHandle
+    );
+    drop(late);
+    statement.close().await.unwrap();
+    session.close().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert!(!requests.iter().any(|r| r.method.as_str() == "GET"));
+    assert!(!requests
+        .iter()
+        .any(|r| r.method.as_str() == "DELETE" && r.url.path().contains("/statements/")));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn attached_closed_apc_rows_reuse_the_initial_status_response() {
+    let server = server().await;
+    let session = open(&server, true).await;
+    let mut body = inline(vec![Some(42)], "ARROW_BATCH", false);
+    body["statement_id"] = json!("attached-closed");
+    body["status"]["state"] = json!("CLOSED");
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/attached-closed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let attached = session
+        .attach_async_statement("attached-closed")
+        .await
+        .unwrap();
+    let reader = attached.reader().unwrap();
+    let mut stream = reader.await_result().await.unwrap();
+    let ResultBatch::Arrow(batch) = stream.next_batch().await.unwrap().unwrap() else {
+        panic!("expected Arrow batch")
+    };
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        42
+    );
+    drop(stream);
+    drop(reader);
+    drop(attached);
+    session.close().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "GET")
+            .count(),
+        1
+    );
+    assert!(!requests
+        .iter()
+        .any(|r| r.method.as_str() == "DELETE" && r.url.path().contains("/statements/")));
+}
+
+#[tokio::test]
 async fn initial_terminal_async_result_is_retained_without_polling() {
     for state in ["SUCCEEDED", "CLOSED"] {
         let server = server().await;
