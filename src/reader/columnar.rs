@@ -1,0 +1,209 @@
+// Copyright (c) 2026 Databricks, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::ResultReaderFactory;
+use crate::kernel_error::{Error, Result};
+use crate::types::sea::ResultManifest;
+use arrow_array::{
+    ArrayRef, BinaryArray, BooleanArray, Float64Array, Int16Array, Int32Array, Int64Array,
+    Int8Array, RecordBatch, RecordBatchOptions, StringArray,
+};
+use arrow_schema::{DataType, Schema, SchemaRef};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ColumnarData {
+    #[serde(default)]
+    columns: Vec<ColumnVector>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ColumnVector {
+    #[serde(
+        default,
+        deserialize_with = "crate::types::sea::deserialize_base64_schema"
+    )]
+    null_mask: Option<Vec<u8>>,
+    #[serde(flatten)]
+    vectors: HashMap<String, VectorValues>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct VectorValues {
+    #[serde(default)]
+    values: Vec<Value>,
+}
+
+fn malformed(message: &str) -> Error {
+    Error::data_loss().message(message).with_sql_state("HY000")
+}
+
+pub(super) fn schema(manifest: &ResultManifest) -> Result<SchemaRef> {
+    let logical = ResultReaderFactory::extract_logical_schema_from_manifest(Some(manifest))?;
+    let fields = logical
+        .fields()
+        .iter()
+        .map(|field| {
+            // Hive vectors already carry textual complex/interval representations.
+            let data_type = match field.data_type() {
+                DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::FixedSizeList(_, _)
+                | DataType::Struct(_)
+                | DataType::Map(_, _)
+                | DataType::Union(_, _)
+                | DataType::Interval(_)
+                | DataType::Duration(_)
+                | DataType::Null => DataType::Utf8,
+                data_type => data_type.clone(),
+            };
+            field.as_ref().clone().with_data_type(data_type)
+        })
+        .collect::<Vec<_>>();
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+fn integer(value: &Value) -> Result<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+        .ok_or_else(|| malformed("invalid APC columnar integer"))
+}
+
+impl ColumnVector {
+    fn decode(&self) -> Result<ArrayRef> {
+        if self.vectors.len() != 1 {
+            return Err(malformed(
+                "APC column vector must contain exactly one values arm",
+            ));
+        }
+        let (kind, vector) = self.vectors.iter().next().expect("one values arm");
+        let values = vector
+            .values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let is_null = self
+                    .null_mask
+                    .as_ref()
+                    .and_then(|mask| mask.get(index / 8))
+                    .is_some_and(|byte| byte & (1 << (index % 8)) != 0);
+                if is_null {
+                    None
+                } else {
+                    Some(value)
+                }
+            })
+            .collect::<Vec<_>>();
+        macro_rules! primitive {
+            ($array:ty, $convert:expr) => {{
+                let values = values
+                    .into_iter()
+                    .map(|value| value.map($convert).transpose())
+                    .collect::<Result<Vec<_>>>()?;
+                Arc::new(<$array>::from(values)) as ArrayRef
+            }};
+        }
+        Ok(match kind.as_str() {
+            "bool_values" => primitive!(BooleanArray, |value: &Value| value
+                .as_bool()
+                .ok_or_else(|| malformed("invalid APC columnar boolean"))),
+            "byte_values" => primitive!(Int8Array, |value: &Value| i8::try_from(integer(value)?)
+                .map_err(|_| malformed("invalid APC columnar byte"))),
+            "i16_values" => primitive!(Int16Array, |value: &Value| i16::try_from(integer(value)?)
+                .map_err(|_| malformed("invalid APC columnar i16"))),
+            "i32_values" => primitive!(Int32Array, |value: &Value| i32::try_from(integer(value)?)
+                .map_err(|_| malformed("invalid APC columnar i32"))),
+            "i64_values" => primitive!(Int64Array, integer),
+            "double_values" => primitive!(Float64Array, |value: &Value| value
+                .as_f64()
+                .ok_or_else(|| malformed("invalid APC columnar double"))),
+            "string_values" => {
+                let strings = values
+                    .into_iter()
+                    .map(|value| {
+                        value
+                            .map(|value| {
+                                value
+                                    .as_str()
+                                    .ok_or_else(|| malformed("invalid APC columnar string"))
+                            })
+                            .transpose()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Arc::new(StringArray::from(strings))
+            }
+            "binary_values" => {
+                let bytes = values
+                    .into_iter()
+                    .map(|value| {
+                        value
+                            .map(|value| {
+                                let value = value
+                                    .as_str()
+                                    .ok_or_else(|| malformed("invalid APC columnar binary"))?;
+                                STANDARD
+                                    .decode(value)
+                                    .map_err(|_| malformed("invalid APC columnar binary base64"))
+                            })
+                            .transpose()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Arc::new(BinaryArray::from_iter(
+                    bytes.iter().map(|value| value.as_deref()),
+                ))
+            }
+            _ => return Err(malformed("unknown APC column vector values arm")),
+        })
+    }
+}
+
+pub(super) fn decode(data: &ColumnarData, schema: SchemaRef) -> Result<RecordBatch> {
+    if data.columns.len() != schema.fields().len() {
+        return Err(malformed(
+            "APC columnar column count disagrees with logical schema",
+        ));
+    }
+    let arrays = data
+        .columns
+        .iter()
+        .zip(schema.fields())
+        .map(|(vector, field)| {
+            let array = vector.decode()?;
+            if array.data_type() == field.data_type() {
+                return Ok(array);
+            }
+            arrow_cast::cast_with_options(
+                array.as_ref(),
+                field.data_type(),
+                &arrow_cast::CastOptions {
+                    safe: false,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| malformed("APC column vector disagrees with logical type"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let rows = arrays.first().map_or(0, |array| array.len());
+    RecordBatch::try_new_with_options(
+        schema,
+        arrays,
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
+    )
+    .map_err(|_| malformed("inconsistent APC columnar vector lengths"))
+}

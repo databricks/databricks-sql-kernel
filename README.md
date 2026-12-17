@@ -68,11 +68,14 @@ extra path segments, query strings, fragments, and legacy `cliservice`
 placeholders are rejected. Existing warehouse and endpoint paths keep their
 warehouse behavior. No enablement setter is required.
 
-This first increment supports unbound SQL, one actual inline Arrow batch
-(including a zero-row batch), and genuine resultless commands. Continuation,
-external or manifest-only Arrow results, scalar bindings, native arrays, and
-remote catalogs return `HYC00`; malformed Arrow schemas and unknown result
-formats return `DataLoss` with `HY000`. Local metadata remains available.
+APC supports unbound SQL with multiple/compressed inline `ARROW_BATCH` batches,
+`ARROW_STREAM` attachments, logical-schema `COLUMN_BASED_SET` vectors, external
+complete IPC streams, and genuine resultless commands. Manifest-only results
+start with a targeted chunk-zero/row-offset-zero fetch. Continuation uses server
+chunk indices and actual per-page row counts, never deprecated manifest totals
+or chunk lists. Scalar bindings, native arrays, and remote catalogs still return
+`HYC00`; malformed result data and unknown formats return `DataLoss` with `HY000`.
+Local metadata remains available.
 Client-visible ODBC behavior also requires a matching driver consumer and
 server admission for its real identity; local tests do not establish admission.
 
@@ -86,7 +89,18 @@ Open APC async handles retain one shared immutable terminal response so derived
 readers can read initially delivered rows even when the server reports `CLOSED`.
 Each reader has independent cursor/consumption state and never owns server
 cleanup. Closing the owner or reusing its statement invalidates derived readers.
-Warehouse response buffering remains take-once; this adds no APC paging support.
+Warehouse response buffering remains take-once. Each APC reader has its own
+continuation cursor and bounded payload window. Inline defaults to four chunks;
+standalone CloudFetch defaults to 16. ODBC supplies its own `MaxChunksInMemory`
+policy (default 32, ceiling 256), not the standalone default. CloudFetch retains
+its existing download/concurrency, retry, expiration-refresh, and compression policies. Disabling downloads also rejects unexpected external
+links before storage access. CloudFetch retains link metadata for fetched pages.
+
+Payload windows count the active chunk, queued chunks, and fetch/decode work in
+flight; they do not bound chunk bytes or RSS. The async terminal snapshot and its
+existing materialization copies can retain additional initial-response bytes,
+especially with independent derived readers. Continuation does not retain raw
+inline pages after decoding. No whole-result or RSS bound is promised.
 
 The PyO3 `Session(..., http_path=...)` and Node.js
 `openSession({ hostName, httpPath })` entry points use the same parser and

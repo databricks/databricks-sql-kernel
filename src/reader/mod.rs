@@ -19,7 +19,10 @@
 //! - `CloudFetchReader`: Streams Arrow data via cloud storage downloads
 //! - `InlineArrowProvider`: Handles inline Arrow data embedded in responses
 
+mod apc;
+mod apc_external;
 pub mod cloudfetch;
+pub(crate) mod columnar;
 pub mod inline;
 pub mod post_processor;
 #[cfg(test)]
@@ -121,7 +124,12 @@ impl ResultReaderFactory {
         response: &ExecuteResponse,
         session_attribution: SessionAttribution,
     ) -> Result<Box<dyn ResultReader + Send>> {
-        let inner = self.create_inner_reader(statement_id, response, session_attribution)?;
+        let inner = if self.transport()?.is_all_purpose_cluster() {
+            self.create_apc_reader(statement_id, response, session_attribution)
+                .await?
+        } else {
+            self.create_inner_reader(statement_id, response, session_attribution)?
+        };
         Ok(Box::new(
             ResultPostProcessor::new(
                 inner,
@@ -142,14 +150,6 @@ impl ResultReaderFactory {
         response: &ExecuteResponse,
         session_attribution: SessionAttribution,
     ) -> Result<Box<dyn ResultReader + Send>> {
-        if self
-            .client
-            .upgrade()
-            .is_some_and(|client| client.is_all_purpose_cluster())
-        {
-            return Self::create_apc_reader(response);
-        }
-
         // Log manifest info for debugging
         if let Some(ref manifest) = response.manifest {
             crate::klog::debug!(
@@ -420,200 +420,6 @@ impl ResultReaderFactory {
             }
             StatementState::Canceled => Err(Error::io().message("Statement was canceled")),
         }
-    }
-
-    fn create_apc_reader(response: &ExecuteResponse) -> Result<Box<dyn ResultReader + Send>> {
-        let malformed = |message: &str| Error::data_loss().message(message).with_sql_state("HY000");
-        let unsupported = |message: &str| {
-            Error::not_implemented()
-                .message(message)
-                .with_sql_state("HYC00")
-        };
-        if !matches!(
-            response.status.state,
-            StatementState::Succeeded | StatementState::Closed
-        ) {
-            return Err(Error::invalid_state().message("APC statement has not succeeded"));
-        }
-        let result = response.result.as_ref();
-        if result.is_some_and(|r| {
-            r.inline_row_offset.is_some_and(|offset| offset != 0)
-                || r.inline_chunk_index.is_some_and(|index| index != 0)
-                || r.inline_row_count.is_some_and(|count| count < 0)
-        }) {
-            return Err(malformed(
-                "APC initial result must start at offset and chunk zero with a nonnegative row count",
-            ));
-        }
-        let Some(manifest) = response.manifest.as_ref() else {
-            return if result.is_none_or(|r| {
-                r.inline_arrow_data.is_none()
-                    && r.inline_arrow_batches.as_ref().is_none_or(|b| b.is_empty())
-                    && r.external_links
-                        .as_ref()
-                        .is_none_or(|links| links.is_empty())
-                    && r.inline_next_chunk_index.is_none()
-                    && r.next_chunk_internal_link.is_none()
-                    && r.inline_row_count.unwrap_or(0) == 0
-            }) {
-                Ok(Box::new(EmptyReader::new(Arc::new(Schema::empty()))))
-            } else {
-                Err(malformed("APC result is missing its manifest"))
-            };
-        };
-        match manifest.format.as_str() {
-            "ARROW_BATCH" | "ARROW_STREAM" => {}
-            "COLUMN_BASED_SET" => {
-                return Err(unsupported("APC column-based results are not supported"))
-            }
-            _ => return Err(malformed("unknown APC result format")),
-        }
-        if manifest.schema.column_count < 0
-            || manifest.schema.column_count as usize != manifest.schema.columns.len()
-        {
-            return Err(malformed("inconsistent APC manifest column count"));
-        }
-        let physical = match manifest.arrow_schema.as_deref() {
-            Some(bytes) if !bytes.is_empty() => {
-                let mut reader = StreamReader::try_new(Cursor::new(bytes), None)
-                    .map_err(|_| malformed("invalid APC manifest.arrow_schema"))?;
-                let schema = reader.schema();
-                if schema.fields().len() != manifest.schema.columns.len() || reader.next().is_some()
-                {
-                    return Err(malformed("inconsistent APC manifest.arrow_schema"));
-                }
-                Some(schema)
-            }
-            Some(_) => return Err(malformed("empty APC manifest.arrow_schema")),
-            None if manifest.schema.column_count == 0 => None,
-            None => {
-                return Err(malformed(
-                    "APC Arrow result is missing manifest.arrow_schema",
-                ))
-            }
-        };
-        if result.is_some_and(|r| {
-            r.inline_next_chunk_index.is_some()
-                || r.next_chunk_internal_link.is_some()
-                || r.external_links
-                    .as_ref()
-                    .is_some_and(|links| !links.is_empty())
-        }) {
-            return Err(unsupported(
-                "APC continuation and external delivery are not supported",
-            ));
-        }
-        let has_payload = result.is_some_and(|r| {
-            r.inline_arrow_data.is_some()
-                || r.inline_arrow_batches
-                    .as_ref()
-                    .is_some_and(|b| !b.is_empty())
-        });
-        if manifest.schema.column_count == 0 && !has_payload {
-            if result.is_some_and(|r| r.inline_row_count.is_some_and(|count| count != 0)) {
-                return Err(malformed(
-                    "APC resultless command has a nonzero result row count",
-                ));
-            }
-            return Ok(Box::new(EmptyReader::new(
-                physical.unwrap_or_else(|| Arc::new(Schema::empty())),
-            )));
-        }
-        let result = result
-            .ok_or_else(|| unsupported("APC manifest-only Arrow results are not supported"))?;
-        let schema = physical
-            .ok_or_else(|| malformed("APC Arrow result is missing manifest.arrow_schema"))?;
-        let compression = match manifest.result_compression.as_deref() {
-            None | Some("NONE") => CompressionCodec::None,
-            Some("LZ4_FRAME") => CompressionCodec::Lz4Frame,
-            _ => return Err(malformed("unknown APC Arrow compression codec")),
-        };
-        let (batches, native_row_count) = match manifest.format.as_str() {
-            "ARROW_BATCH" => {
-                if result.inline_arrow_data.is_some() {
-                    return Err(malformed(
-                        "ARROW_BATCH returned an attachment instead of arrow_batches",
-                    ));
-                }
-                let native = result.inline_arrow_batches.as_deref().unwrap_or_default();
-                if native.is_empty() {
-                    return Err(unsupported(
-                        "APC manifest-only Arrow results are not supported",
-                    ));
-                }
-                if native.len() != 1 {
-                    return Err(unsupported(
-                        "APC multiple inline Arrow batches are not supported",
-                    ));
-                }
-                let bytes = native[0]
-                    .batch
-                    .as_deref()
-                    .filter(|b| !b.is_empty())
-                    .ok_or_else(|| malformed("APC Arrow batch is missing batch bytes"))?;
-                let batches = cloudfetch::arrow_parser::parse_arrow_batch(
-                    manifest
-                        .arrow_schema
-                        .as_deref()
-                        .expect("validated physical schema"),
-                    bytes,
-                    compression,
-                )?;
-                (batches, native[0].row_count)
-            }
-            "ARROW_STREAM" => {
-                if result
-                    .inline_arrow_batches
-                    .as_ref()
-                    .is_some_and(|b| !b.is_empty())
-                {
-                    return Err(malformed("ARROW_STREAM returned native arrow_batches"));
-                }
-                let bytes = result
-                    .inline_arrow_data
-                    .as_deref()
-                    .filter(|b| !b.is_empty())
-                    .ok_or_else(|| {
-                        unsupported("APC manifest-only Arrow results are not supported")
-                    })?;
-                (
-                    cloudfetch::parse_arrow_ipc(bytes, compression)
-                        .map_err(|e| malformed(&format!("invalid APC Arrow attachment: {e}")))?,
-                    None,
-                )
-            }
-            _ => unreachable!("validated Arrow format"),
-        };
-        if batches.is_empty() {
-            return Err(malformed(
-                "APC empty Arrow success requires a decoded zero-row batch",
-            ));
-        }
-        if batches.len() != 1 {
-            return Err(unsupported(
-                "APC multiple inline Arrow batches are not supported",
-            ));
-        }
-        let actual = batches.iter().map(|b| b.num_rows() as i64).sum::<i64>();
-        if [native_row_count, result.inline_row_count]
-            .into_iter()
-            .flatten()
-            .any(|count| count != actual)
-        {
-            return Err(malformed(
-                "APC Arrow batch row_count does not match decoded rows",
-            ));
-        }
-        if batches
-            .iter()
-            .any(|batch| batch.schema().as_ref() != schema.as_ref())
-        {
-            return Err(malformed(
-                "APC Arrow payload disagrees with manifest.arrow_schema",
-            ));
-        }
-        // APC totals are deprecated. Only decoded rows establish result size.
-        Ok(Box::new(InMemoryReader::new(schema, batches)))
     }
 
     /// Reconstruct the logical Arrow schema from SEA's structured manifest.
@@ -2389,6 +2195,7 @@ mod tests {
                 // continuation is missing.
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(0),
@@ -2432,6 +2239,7 @@ mod tests {
                 // `total_chunk_count`, the guard erroneously fired.
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),
@@ -2466,6 +2274,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 // Critical: row_count missing on an
@@ -2501,6 +2310,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: None,
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),
@@ -2549,6 +2359,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(0),
@@ -2607,6 +2418,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),
