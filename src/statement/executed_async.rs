@@ -1090,6 +1090,32 @@ impl ExecutedAsyncStatement {
     /// actionable follow-up.
     async fn materialise_result(&self, response: ExecuteResponse) -> Result<ResultStream> {
         self.check_read_validity()?;
+        if self.session.transport().is_all_purpose_cluster()
+            && matches!(
+                response.status.state,
+                StatementState::Succeeded | StatementState::Closed
+            )
+        {
+            // Both owning result APIs can receive terminal rows without going through status().
+            // Publish one coherent snapshot for readers created after materialization as well.
+            let mut pending = self
+                .pending_result
+                .lock()
+                .map_err(|_| Error::internal().message("statement result lock poisoned"))?;
+            if pending.is_none() {
+                self.check_owner_available()?;
+                *self
+                    .latest_status
+                    .lock()
+                    .map_err(|_| Error::internal().message("statement status lock poisoned"))? =
+                    response.status.clone();
+                *pending = Some(PendingResult {
+                    response: Arc::new(response.clone()),
+                    consumed: true,
+                });
+            }
+            self.terminal_observed.store(true, Ordering::Release);
+        }
         let observed = match response.status.state {
             StatementState::Pending => "Pending",
             StatementState::Running => "Running",

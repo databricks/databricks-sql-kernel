@@ -739,6 +739,101 @@ async fn derived_readers_keep_initial_closed_rows_without_get_or_ownership_trans
 }
 
 #[tokio::test]
+async fn pending_owner_materialization_retains_closed_rows_for_derived_readers() {
+    for initial in ["PENDING", "RUNNING"] {
+        for wait in [true, false] {
+            let server = server().await;
+            let session = open(&server, true).await;
+            execute_body(
+                &server,
+                json!({"statement_id":"raw-statement", "status":{"state":initial}}),
+            )
+            .await;
+            let expected = vec![Some(7), None, Some(9)];
+            let mut terminal = inline(expected.clone(), "ARROW_BATCH", false);
+            terminal["status"]["state"] = json!("CLOSED");
+            Mock::given(method("GET"))
+                .and(path("/api/2.0/sql/statements/raw-statement"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(terminal))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT value");
+            let executed = statement.submit().await.unwrap();
+            let mut owner_stream = if wait {
+                executed.await_result().await
+            } else {
+                executed.fetch_result().await
+            }
+            .unwrap();
+            let ResultBatch::Arrow(batch) = owner_stream.next_batch().await.unwrap().unwrap()
+            else {
+                panic!("expected Arrow batch")
+            };
+            assert_eq!(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(owner_stream.next_batch().await.unwrap().is_none());
+            drop(owner_stream);
+            let reader = executed.reader().unwrap();
+            assert!(matches!(
+                reader.status().await.unwrap(),
+                StatementStatus::Closed
+            ));
+            let mut reader_stream = reader.await_result().await.unwrap();
+            let ResultBatch::Arrow(batch) = reader_stream.next_batch().await.unwrap().unwrap()
+            else {
+                panic!("expected Arrow batch")
+            };
+            assert_eq!(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(reader_stream.next_batch().await.unwrap().is_none());
+            drop(reader_stream);
+            drop(reader);
+            executed.close().await.unwrap();
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.method.as_str() == "GET")
+                    .count(),
+                1,
+                "{initial}, wait={wait}"
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.method.as_str() == "POST"
+                        && r.url.path() == "/api/2.0/sql/statements")
+                    .count(),
+                1
+            );
+            assert!(!requests
+                .iter()
+                .any(|r| r.method.as_str() == "DELETE" && r.url.path().contains("/statements/")));
+        }
+    }
+}
+
+#[tokio::test]
 async fn attached_closed_apc_rows_reuse_the_initial_status_response() {
     let server = server().await;
     let session = open(&server, true).await;
