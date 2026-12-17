@@ -2030,6 +2030,9 @@ impl Transport for SeaRestTransport {
     }
 
     async fn cancel_statement(&self, statement_id: &str) -> Result<()> {
+        if self.is_all_purpose_cluster() && statement_id.is_empty() {
+            return Ok(());
+        }
         let url = format!("{}/statements/{}/cancel", self.base_url(), statement_id);
 
         debug!("Canceling statement at {}", url);
@@ -2052,6 +2055,9 @@ impl Transport for SeaRestTransport {
     }
 
     async fn close_statement(&self, statement_id: &str) -> Result<()> {
+        if self.is_all_purpose_cluster() && statement_id.is_empty() {
+            return Ok(());
+        }
         let url = self.target_query(format!("{}/statements/{}", self.base_url(), statement_id))?;
 
         debug!("Closing statement at {}", url);

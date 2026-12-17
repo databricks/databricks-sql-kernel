@@ -469,6 +469,90 @@ async fn resultless_initial_metadata_is_validated_before_empty_success() {
 }
 
 #[tokio::test]
+async fn missing_apc_statement_id_skips_explicit_and_drop_cleanup() {
+    for state in ["FAILED", "CANCELED"] {
+        for explicit_close in [true, false] {
+            let server = server().await;
+            let session = open(&server, true).await;
+            execute_body(&server, json!({"status":{"state":state,"sql_state":"42P01", "error":{"error_code":"TABLE_OR_VIEW_NOT_FOUND","message":"missing table"}, "display_message":"server terminal detail"}})).await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT missing_column");
+            let executed = statement.submit().await.unwrap();
+            let error = executed.fetch_result().await.err().unwrap();
+            assert_eq!(
+                error.code,
+                if state == "FAILED" {
+                    ErrorCode::SqlError
+                } else {
+                    ErrorCode::Cancelled
+                }
+            );
+            if state == "FAILED" {
+                assert_eq!(error.sql_state.as_deref(), Some("42P01"));
+                assert_eq!(error.error_code.as_deref(), Some("TABLE_OR_VIEW_NOT_FOUND"));
+            }
+            assert_eq!(
+                error.display_message.as_deref(),
+                Some("server terminal detail")
+            );
+            if explicit_close {
+                executed.close().await.unwrap();
+            }
+            drop(executed);
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+            // Let the actual Drop cleanup task run before checking captured requests.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let requests = server.received_requests().await.unwrap();
+            assert!(
+                !requests
+                    .iter()
+                    .any(|r| r.url.path().starts_with("/api/2.0/sql/statements/")
+                        && (r.method.as_str() == "DELETE" || r.url.path().ends_with("/cancel"))),
+                "{state}, explicit_close={explicit_close}"
+            );
+            assert!(!requests.iter().any(|r| r.method.as_str() == "GET"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_apc_statement_id_cancels_are_noops_and_keep_server_diagnostics() {
+    for state in ["FAILED", "CANCELED"] {
+        let server = server().await;
+        let session = open(&server, true).await;
+        execute_body(&server, json!({"status":{"state":state,"sql_state":"42P01", "error":{"error_code":"TABLE_OR_VIEW_NOT_FOUND","message":"missing table"}, "display_message":"server terminal detail"}})).await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements//cancel"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT missing_column");
+        let signal = statement.canceller();
+        let executed = statement.submit().await.unwrap();
+        let before = executed.fetch_result().await.err().unwrap();
+        executed.cancel().await.unwrap();
+        executed.canceller().cancel().await.unwrap();
+        assert!(!signal.cancel().await.unwrap());
+        assert!(signal.statement_id().is_none());
+        let after = executed.await_result().await.err().unwrap();
+        assert_eq!(after.code, before.code);
+        assert_eq!(after.sql_state, before.sql_state);
+        assert_eq!(after.error_code, before.error_code);
+        assert_eq!(after.display_message, before.display_message);
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        drop(signal);
+        session.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.iter().any(|r| r.url.path().ends_with("/cancel")));
+        assert!(!requests.iter().any(|r| r.method.as_str() == "DELETE"
+            && r.url.path().starts_with("/api/2.0/sql/statements/")));
+    }
+}
+
+#[tokio::test]
 async fn initial_async_failures_reach_result_consumers_without_get() {
     for state in ["FAILED", "CANCELED"] {
         for wait in [false, true] {

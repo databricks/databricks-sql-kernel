@@ -1136,6 +1136,8 @@ impl StatementCanceller {
     /// superseded id) still POSTs and still reports `true`; the server
     /// treats a cancel of an already-terminal statement as its own no-op.
     ///
+    /// An omitted APC id also reports no dispatch; this does not prove SQL was unexecuted.
+    ///
     /// Idempotent against a server already in a terminal state (the
     /// kernel's `cancel_statement` is a no-op there). Safe to call
     /// concurrently with the `execute()` it targets — the two share
@@ -1148,6 +1150,12 @@ impl StatementCanceller {
             .cancel();
         let id = self.inflight_id.lock().ok().and_then(|g| g.clone());
         async {
+            if self.session.transport().is_all_purpose_cluster()
+                && id.as_ref().is_some_and(|id| id.is_empty())
+            {
+                debug!("no addressable APC statement id; no cancel RPC dispatched");
+                return Ok(false);
+            }
             // Log both outcomes at the decision point so a host debugging a
             // cancel can tell "raced ahead of the id" (no-op) from "wired to
             // the wrong handle" in one `RUST_LOG=databricks::sql::kernel=debug`
@@ -1171,7 +1179,11 @@ impl StatementCanceller {
     /// The server-issued statement id this canceller currently targets,
     /// if one has been observed yet.
     pub fn statement_id(&self) -> Option<String> {
-        self.inflight_id.lock().ok().and_then(|g| g.clone())
+        self.inflight_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|id| !self.session.transport().is_all_purpose_cluster() || !id.is_empty())
     }
 }
 
