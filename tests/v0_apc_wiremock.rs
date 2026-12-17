@@ -317,6 +317,11 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
         body["result"][field] = value;
         cases.push((body, "HYC00"));
     }
+    cases.push((
+        json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
+        "manifest":{"format":"ARROW_BATCH"}}),
+        "HY000",
+    ));
     let mut manifest_only = good.clone();
     manifest_only.as_object_mut().unwrap().remove("result");
     cases.push((manifest_only, "HYC00"));

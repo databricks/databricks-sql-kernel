@@ -185,7 +185,6 @@ pub struct ServiceError {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResultManifest {
     pub format: String,
-    #[serde(default)]
     pub schema: ResultSchema,
     /// Physical Arrow schema carried by SEA as a schema-only IPC stream.
     ///
@@ -217,7 +216,7 @@ pub struct ResultManifest {
 }
 
 /// Schema of the result set.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ResultSchema {
     pub column_count: i32,
     #[serde(default)]
