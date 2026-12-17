@@ -1193,6 +1193,24 @@ async fn unsupported_bindings_and_catalogs_reject_before_any_statement_dispatch(
             );
         }
     }
+    // Raw typed bindings, as the C ABI binder sends them, reject binary and complex types
+    // even with parameterized type text.
+    for param_type in [
+        "BINARY",
+        "binary",
+        "ARRAY<INT>",
+        "MAP<STRING,INT>",
+        "STRUCT<a:INT>",
+    ] {
+        let mut statement = session.statement();
+        statement.spec().sql("INSERT INTO t VALUES (?)").param_raw(
+            None,
+            param_type,
+            Some("x".into()),
+        );
+        let error = statement.execute().await.err().unwrap();
+        assert_eq!(error.sql_state.as_deref(), Some("HYC00"), "{param_type}");
+    }
     let metadata = session.metadata();
     assert_eq!(
         metadata
