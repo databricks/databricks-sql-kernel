@@ -88,7 +88,9 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize), mut on_word: impl FnMut
                 }
             }
             SqlParserState::InSingleQuote => {
-                if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
+                if i + 1 < len && bytes[i] == b'\\' {
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
                     // Escaped single quote ('')
                     i += 2;
                 } else if bytes[i] == b'\'' {
@@ -99,7 +101,9 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize), mut on_word: impl FnMut
                 }
             }
             SqlParserState::InDoubleQuote => {
-                if i + 1 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' {
+                if i + 1 < len && bytes[i] == b'\\' {
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' {
                     // Escaped double quote ("")
                     i += 2;
                 } else if bytes[i] == b'"' {
@@ -118,7 +122,7 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize), mut on_word: impl FnMut
                 }
             }
             SqlParserState::InLineComment => {
-                if bytes[i] == b'\n' {
+                if matches!(bytes[i], b'\n' | b'\r') {
                     state = SqlParserState::Normal;
                 }
                 i += 1;
@@ -690,6 +694,8 @@ mod tests {
         for sql in [
             "SET TIME ZONE 'America/Los_Angeles'",
             "-- config\n set/* comment */timezone = UTC",
+            "-- config\rSET TIME ZONE LOCAL",
+            "SELECT 'escaped\\' quote'; SET TIME ZONE LOCAL",
             "/* outer /* inner */ still comment */ SET TIME ZONE LOCAL",
             "label: BEGIN SET TIME ZONE LOCAL; END",
             "RESET spark.sql.session.timeZone",
