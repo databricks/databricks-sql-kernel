@@ -54,6 +54,14 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Fixed
 
+- APC execution uses the Arrow payload's schema and row count without requiring
+  exact informational metadata, a result-format echo, or a modified-row count for
+  resultless commands. SQL size limits are enforced by the server.
+- Overlapping APC async status polls preserve terminal status and inline results;
+  materializing retained results avoids an extra payload copy.
+- Feature-flag cache keys retain the APC workspace org ID without adding its
+  SEA-only routing header to connector-service requests.
+
 - Metadata calls close their server statements when they fail after the
   statement starts or when they are abandoned, including wildcard fan-out
   siblings, primary-keys namespace lookups, and requests still in flight. This

@@ -73,8 +73,12 @@ warehouse behavior. No enablement setter is required.
 This first increment supports unbound SQL, one actual uncompressed inline Arrow
 batch (including a zero-row batch), and genuine resultless commands. Continuation,
 multiple/compressed inline batches, external or manifest-only Arrow results,
-scalar bindings, native arrays, and remote catalogs return `HYC00`; malformed
-Arrow schemas and unknown result formats return `DataLoss` with `HY000`.
+scalar bindings, native arrays, and remote catalogs return `HYC00`. Unparseable
+Arrow payloads, or a missing physical schema needed by a bare batch, return
+`DataLoss` with `HY000`. Self-contained streams use their embedded schema.
+Informational format labels, logical metadata, counts, and initial positions do
+not override usable Arrow data. Resultless commands need no manifest or explicit
+modified-row count, and SQL size limits are left to the server.
 Deprecated APC row/chunk totals never establish emptiness or truncate rows.
 CreateSession protocol negotiation is captured separately from the FAST session
 version; neither missing negotiation nor V10 enables bindings or native batching

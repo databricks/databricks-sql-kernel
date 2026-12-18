@@ -233,26 +233,36 @@ async fn ambiguous_apc_configuration_is_rejected_before_network_access() {
 }
 
 #[tokio::test]
-async fn oversized_apc_sql_is_hy090_before_dispatch() {
+async fn oversized_apc_sql_is_dispatched_and_preserves_server_errors() {
     let server = server().await;
     let session = open(&server, true).await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error_code":"SQL_TEXT_TOO_LARGE", "message":"server SQL limit", "sql_state":"HY090"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let sql = "x".repeat(16 * 1024 * 1024 + 1);
     let mut statement = session.statement();
-    statement.spec().sql("x".repeat(16 * 1024 * 1024 + 1));
+    statement.spec().sql(sql.clone());
     let error = statement
         .execute()
         .await
         .err()
-        .expect("oversized SQL must fail locally");
-    assert_eq!(error.code, ErrorCode::InvalidArgument);
+        .expect("server must enforce its limit");
+    assert_eq!(error.error_code.as_deref(), Some("SQL_TEXT_TOO_LARGE"));
     assert_eq!(error.sql_state.as_deref(), Some("HY090"));
-    assert!(!server
-        .received_requests()
-        .await
-        .unwrap()
+    assert!(error.message.contains("server SQL limit"));
+    let requests = server.received_requests().await.unwrap();
+    let request = requests
         .iter()
-        .any(|request| {
+        .find(|request| {
             request.method.as_str() == "POST" && request.url.path() == "/api/2.0/sql/statements"
-        }));
+        })
+        .unwrap();
+    assert_eq!(request.body_json::<Value>().unwrap()["statement"], sql);
     statement.close().await.unwrap();
     session.close().await.unwrap();
 }
@@ -352,7 +362,7 @@ async fn actual_inline_batches_ignore_deprecated_totals() {
 }
 
 #[tokio::test]
-async fn optional_native_row_count_is_checked_only_when_present() {
+async fn optional_native_row_count_never_overrides_decoded_rows() {
     for row_count in [None, Some(3), Some(0), Some(-1)] {
         let server = server().await;
         let session = open(&server, true).await;
@@ -367,47 +377,43 @@ async fn optional_native_row_count_is_checked_only_when_present() {
         execute_body(&server, body).await;
         let mut statement = session.statement();
         statement.spec().sql("SELECT value");
-        let result = statement.execute().await;
-        if row_count.is_some_and(|count| count != 3) {
-            let error = result.err().expect("supplied inconsistent count must fail");
-            assert_eq!(error.code, ErrorCode::DataLoss);
-            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
-        } else {
-            let mut executed = result.expect("omitted or correct count must preserve decoded rows");
-            let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap() else {
-                panic!("expected Arrow batch")
-            };
-            let values = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            assert_eq!(
-                values.iter().collect::<Vec<_>>(),
-                vec![Some(7), None, Some(9)]
-            );
-            assert!(executed.next_batch().await.unwrap().is_none());
-            executed.close().await.unwrap();
-        }
+        let mut executed = statement
+            .execute()
+            .await
+            .expect("informational counts must not reject usable Arrow");
+        let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap() else {
+            panic!("expected Arrow batch")
+        };
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(
+            values.iter().collect::<Vec<_>>(),
+            vec![Some(7), None, Some(9)]
+        );
+        assert!(executed.next_batch().await.unwrap().is_none());
+        executed.close().await.unwrap();
         statement.close().await.unwrap();
         session.close().await.unwrap();
     }
 }
 
 #[tokio::test]
-async fn arrow_stream_counts_and_initial_positions_match_decoded_rows() {
+async fn arrow_stream_counts_and_positions_are_informational() {
     for values in [vec![Some(7), None, Some(9)], vec![]] {
         let actual = values.len() as i64;
-        for (row_count, row_offset, chunk_index, valid) in [
-            (None, None, None, true),
-            (Some(actual), Some(0), Some(0), true),
-            (Some(actual + 1), Some(0), Some(0), false),
-            (Some(0), Some(0), Some(0), actual == 0),
-            (Some(-1), Some(0), Some(0), false),
-            (Some(actual), Some(1), Some(0), false),
-            (Some(actual), Some(-1), Some(0), false),
-            (Some(actual), Some(0), Some(1), false),
-            (Some(actual), Some(0), Some(-1), false),
+        for (row_count, row_offset, chunk_index) in [
+            (None, None, None),
+            (Some(actual), Some(0), Some(0)),
+            (Some(actual + 1), Some(0), Some(0)),
+            (Some(0), Some(0), Some(0)),
+            (Some(-1), Some(0), Some(0)),
+            (Some(actual), Some(1), Some(0)),
+            (Some(actual), Some(-1), Some(0)),
+            (Some(actual), Some(0), Some(1)),
+            (Some(actual), Some(0), Some(-1)),
         ] {
             let server = server().await;
             let session = open(&server, true).await;
@@ -427,28 +433,21 @@ async fn arrow_stream_counts_and_initial_positions_match_decoded_rows() {
             execute_body(&server, body).await;
             let mut statement = session.statement();
             statement.spec().sql("SELECT value");
-            let result = statement.execute().await;
-            if valid {
-                let mut executed = result.expect("matching or omitted metadata must preserve rows");
-                let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap()
-                else {
-                    panic!("expected Arrow batch")
-                };
-                let decoded = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap();
-                assert_eq!(decoded.iter().collect::<Vec<_>>(), values);
-                assert!(executed.next_batch().await.unwrap().is_none());
-                executed.close().await.unwrap();
-            } else {
-                let error = result
-                    .err()
-                    .expect("inconsistent supplied metadata must not yield a cursor");
-                assert_eq!(error.code, ErrorCode::DataLoss);
-                assert_eq!(error.sql_state.as_deref(), Some("HY000"));
-            }
+            let mut executed = statement
+                .execute()
+                .await
+                .expect("informational metadata must preserve rows");
+            let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap() else {
+                panic!("expected Arrow batch")
+            };
+            let decoded = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(decoded.iter().collect::<Vec<_>>(), values);
+            assert!(executed.next_batch().await.unwrap().is_none());
+            executed.close().await.unwrap();
             statement.close().await.unwrap();
             session.close().await.unwrap();
         }
@@ -503,7 +502,7 @@ async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
 }
 
 #[tokio::test]
-async fn missing_payload_and_json_arrays_never_establish_empty_apc_success() {
+async fn resultless_success_needs_no_informational_manifest_or_dml_signal() {
     for state in ["SUCCEEDED", "CLOSED"] {
         for (manifest, result, modified_rows) in [
             (None, None, None),
@@ -530,14 +529,11 @@ async fn missing_payload_and_json_arrays_never_establish_empty_apc_success() {
             }
             execute_body(&server, body).await;
             let mut statement = session.statement();
-            statement.spec().sql("SELECT 1");
-            let error = statement
-                .execute()
-                .await
-                .err()
-                .expect("missing or JSON data must not return an empty cursor");
-            assert_eq!(error.code, ErrorCode::DataLoss);
-            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+            statement.spec().sql("resultless command");
+            let mut executed = statement.execute().await.unwrap();
+            assert!(executed.schema().fields().is_empty());
+            assert!(executed.next_batch().await.unwrap().is_none());
+            executed.close().await.unwrap();
             statement.close().await.unwrap();
             session.close().await.unwrap();
         }
@@ -593,7 +589,7 @@ async fn unbound_direct_execution_and_lazy_describe_keep_ordinary_sql_classifica
 }
 
 #[tokio::test]
-async fn resultless_initial_metadata_is_validated_before_empty_success() {
+async fn resultless_success_ignores_initial_count_and_position_hints() {
     for manifest in [
         None,
         Some(json!({"format":"ARROW_BATCH", "schema":{"column_count":0,"columns":[]}})),
@@ -616,13 +612,12 @@ async fn resultless_initial_metadata_is_validated_before_empty_success() {
             execute_body(&server, body).await;
             let mut statement = session.statement();
             statement.spec().sql("resultless command");
-            let error = statement
-                .execute()
-                .await
-                .err()
-                .expect("invalid initial metadata must not return an empty cursor");
-            assert_eq!(error.code, ErrorCode::DataLoss, "{field}={value}");
-            assert_eq!(error.sql_state.as_deref(), Some("HY000"), "{field}={value}");
+            let mut executed = statement.execute().await.unwrap();
+            assert!(
+                executed.next_batch().await.unwrap().is_none(),
+                "{field}={value}"
+            );
+            executed.close().await.unwrap();
             statement.close().await.unwrap();
             session.close().await.unwrap();
         }
@@ -630,7 +625,31 @@ async fn resultless_initial_metadata_is_validated_before_empty_success() {
 }
 
 #[tokio::test]
-async fn non_error_apc_responses_require_a_statement_id() {
+async fn apc_session_requires_an_addressable_session_id() {
+    for body in [json!({}), json!({"session_id":""})] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/sessions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = Session::builder()
+            .connection(ConnectionConfig::from_http_path(server.uri(), "/o/123/cluster-1").unwrap())
+            .auth(AuthConfig::Pat {
+                token: "test-token".into(),
+                identity_federation_client_id: None,
+            })
+            .open()
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::DataLoss);
+        assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+    }
+}
+
+#[tokio::test]
+async fn apc_submit_requires_an_id_but_polls_need_not_echo_it() {
     for state in ["PENDING", "RUNNING", "SUCCEEDED", "CLOSED"] {
         for statement_id in [None, Some("")] {
             for poll in [false, true] {
@@ -657,24 +676,29 @@ async fn non_error_apc_responses_require_a_statement_id() {
                 }
                 let mut statement = session.statement();
                 statement.spec().sql("SELECT 42");
-                let error = if poll {
+                if poll {
                     let executed = statement.submit().await.unwrap();
-                    let error = executed.status().await.expect_err("missing ID must fail");
+                    let status = executed
+                        .status()
+                        .await
+                        .expect("poll already knows its statement ID");
+                    assert!(matches!(
+                        (state, status),
+                        ("PENDING", StatementStatus::Pending)
+                            | ("RUNNING", StatementStatus::Running)
+                            | ("SUCCEEDED", StatementStatus::Succeeded)
+                            | ("CLOSED", StatementStatus::Closed)
+                    ));
                     executed.close().await.unwrap();
-                    error
                 } else {
-                    statement
+                    let error = statement
                         .submit()
                         .await
                         .err()
-                        .expect("missing ID must fail")
-                };
-                assert_eq!(
-                    error.code,
-                    ErrorCode::DataLoss,
-                    "{state}, {statement_id:?}, poll={poll}"
-                );
-                assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+                        .expect("submit needs an addressable statement ID");
+                    assert_eq!(error.code, ErrorCode::DataLoss, "{state}, {statement_id:?}");
+                    assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+                }
                 statement.close().await.unwrap();
                 session.close().await.unwrap();
             }
@@ -822,7 +846,7 @@ async fn initial_async_failures_reach_result_consumers_without_get() {
 }
 
 #[tokio::test]
-async fn supplied_empty_apc_arrow_schema_is_rejected_even_when_resultless() {
+async fn apc_arrow_schema_is_required_only_for_bare_batches() {
     for format in ["ARROW_BATCH", "ARROW_STREAM"] {
         for with_rows in [true, false] {
             let server = server().await;
@@ -837,17 +861,129 @@ async fn supplied_empty_apc_arrow_schema_is_rejected_even_when_resultless() {
             execute_body(&server, body).await;
             let mut statement = session.statement();
             statement.spec().sql("unbound statement");
-            let error = statement
-                .execute()
-                .await
-                .err()
-                .expect("supplied empty physical schema must not yield a cursor");
-            assert_eq!(error.code, ErrorCode::DataLoss);
-            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+            let result = statement.execute().await;
+            if with_rows && format == "ARROW_BATCH" {
+                let error = result.err().expect("bare batch needs its separate schema");
+                assert_eq!(error.code, ErrorCode::DataLoss);
+                assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+            } else {
+                let mut executed = result.expect("unused schema must not reject a usable response");
+                if with_rows {
+                    let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap()
+                    else {
+                        panic!("expected Arrow")
+                    };
+                    assert_eq!(batch.num_rows(), 1);
+                }
+                assert!(executed.next_batch().await.unwrap().is_none());
+                executed.close().await.unwrap();
+            }
             statement.close().await.unwrap();
             session.close().await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn usable_apc_arrow_does_not_require_exact_manifest_or_extra_field_metadata() {
+    for format in ["ARROW_BATCH", "ARROW_STREAM"] {
+        let mut cases = Vec::new();
+        for (field, value) in [
+            ("format", Value::Null),
+            ("format", json!("FUTURE_ARROW_FORMAT")),
+            ("format", json!("COLUMN_BASED_SET")),
+            ("schema", Value::Null),
+            ("schema", json!({"column_count":-1,"columns":[]})),
+            (
+                "schema",
+                json!({"column_count":99,"columns":[{"name":"value"}]}),
+            ),
+            ("chunks", json!([{}])),
+            ("total_row_count", json!("unused")),
+            ("result_compression", json!("FUTURE_CODEC")),
+        ] {
+            let mut body = inline(vec![Some(7), None, Some(9)], format, false);
+            if value.is_null() {
+                body["manifest"].as_object_mut().unwrap().remove(field);
+            } else {
+                body["manifest"][field] = value;
+            }
+            cases.push(body);
+        }
+        let mut extra_data = inline(vec![Some(7), None, Some(9)], format, false);
+        extra_data["result"]["data_array"] = json!([[7, null, 9]]);
+        extra_data["result"]["row_count"] = json!("unused");
+        extra_data["result"]["byte_count"] = json!("unused");
+        extra_data["result"]["row_offset"] = json!("unused");
+        extra_data["result"]["chunk_index"] = json!("unused");
+        if format == "ARROW_BATCH" {
+            extra_data["result"]["arrow_batches"][0]["row_count"] = json!("unused");
+        }
+        extra_data["future_field"] = json!({"any":"shape"});
+        cases.push(extra_data);
+        if format == "ARROW_STREAM" {
+            let mut different_schema = Vec::new();
+            StreamWriter::try_new(&mut different_schema, &Schema::empty())
+                .unwrap()
+                .finish()
+                .unwrap();
+            for schema in [
+                json!(STANDARD.encode(different_schema)),
+                Value::Null,
+                json!("not base64"),
+                json!(STANDARD.encode(b"not IPC")),
+                inline(vec![Some(1)], "ARROW_STREAM", false)["result"]["attachment"].clone(),
+            ] {
+                let mut body = inline(vec![Some(7), None, Some(9)], format, false);
+                body["manifest"]["arrow_schema"] = schema;
+                cases.push(body);
+            }
+            let mut no_manifest = inline(vec![Some(7), None, Some(9)], format, false);
+            no_manifest.as_object_mut().unwrap().remove("manifest");
+            cases.push(no_manifest);
+        }
+        for body in cases {
+            let server = server().await;
+            let session = open(&server, false).await;
+            execute_body(&server, body).await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT value");
+            let mut executed = statement.execute().await.unwrap();
+            let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap() else {
+                panic!("expected Arrow")
+            };
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(
+                values.iter().collect::<Vec<_>>(),
+                vec![Some(7), None, Some(9)]
+            );
+            assert!(executed.next_batch().await.unwrap().is_none());
+            executed.close().await.unwrap();
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn schema_only_apc_arrow_stream_is_a_valid_empty_result() {
+    let mut body = inline(vec![Some(1)], "ARROW_STREAM", false);
+    body["result"]["attachment"] = body["manifest"]["arrow_schema"].clone();
+    let server = server().await;
+    let session = open(&server, false).await;
+    execute_body(&server, body).await;
+    let mut statement = session.statement();
+    statement.spec().sql("SELECT value WHERE false");
+    let mut executed = statement.execute().await.unwrap();
+    assert_eq!(executed.schema().fields().len(), 1);
+    assert!(executed.next_batch().await.unwrap().is_none());
+    executed.close().await.unwrap();
+    statement.close().await.unwrap();
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -858,16 +994,11 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
     for format in ["ARROW_BATCH", "ARROW_STREAM"] {
         cases.push((inline(vec![Some(1)], format, true), "HYC00"));
     }
-    let mut columnar = good.clone();
-    columnar["manifest"]["format"] = json!("COLUMN_BASED_SET");
-    cases.push((columnar, "HYC00"));
     for (field, value) in [
         ("arrow_schema", Value::Null),
         ("arrow_schema", json!("")),
         ("arrow_schema", json!("not-base64")),
         ("arrow_schema", json!(STANDARD.encode(b"not IPC"))),
-        ("format", json!("UNKNOWN")),
-        ("schema", json!({"column_count":0,"columns":[]})),
     ] {
         let mut body = good.clone();
         body["manifest"][field] = value;
@@ -885,33 +1016,36 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
         body["result"][field] = value;
         cases.push((body, "HYC00"));
     }
-    cases.push((
-        json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
-        "manifest":{"format":"ARROW_BATCH"}}),
-        "HY000",
-    ));
     for manifest in [
         None,
         Some(json!({"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}})),
     ] {
-        let mut body = json!({"status":{"state":"SUCCEEDED"},"result":{"data_array":[["x"]]}});
+        let mut body = json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},"result":{"data_array":[["x"]]}});
         if let Some(manifest) = manifest {
             body["manifest"] = manifest;
         }
-        cases.push((body, "HY000"));
+        cases.push((body, "HYC00"));
     }
     let mut manifest_only = good.clone();
     manifest_only.as_object_mut().unwrap().remove("result");
     cases.push((manifest_only, "HYC00"));
+    cases.push((
+        json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
+        "manifest":{"schema":{"columns":[{"name":"value"}]}}}),
+        "HYC00",
+    ));
     let mut multiple = good.clone();
     multiple["result"]["arrow_batches"]
         .as_array_mut()
         .unwrap()
         .push(good["result"]["arrow_batches"][0].clone());
     cases.push((multiple, "HYC00"));
-    let mut schema_only = inline(vec![Some(1)], "ARROW_STREAM", false);
-    schema_only["result"]["attachment"] = schema_only["manifest"]["arrow_schema"].clone();
-    cases.push((schema_only, "HY000"));
+    let mut invalid_stream = inline(vec![Some(1)], "ARROW_STREAM", false);
+    invalid_stream["result"]["attachment"] = json!(STANDARD.encode(b"not IPC"));
+    cases.push((invalid_stream, "HY000"));
+    let mut missing_batch = good.clone();
+    missing_batch["result"]["arrow_batches"][0] = json!({"row_count":1});
+    cases.push((missing_batch, "HY000"));
     for (body, state) in cases {
         let server = server().await;
         let session = open(&server, false).await;

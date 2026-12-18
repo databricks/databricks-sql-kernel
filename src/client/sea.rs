@@ -219,24 +219,41 @@ struct ApcExecuteResponse {
     result: Option<ApcResultData>,
 }
 
-/// APC must distinguish absent schema from an explicitly supplied empty schema.
+/// APC decoding needs the physical payload, not a complete logical manifest.
 #[derive(serde::Deserialize)]
 struct ApcResultManifest {
-    #[serde(flatten)]
-    common: crate::types::sea::ResultManifest,
+    #[serde(default)]
+    format: String,
+    #[serde(default)]
+    schema: Option<serde_json::Value>,
     #[serde(
         default,
         deserialize_with = "crate::types::sea::deserialize_base64_schema"
     )]
     arrow_schema: Option<Vec<u8>>,
+    #[serde(default)]
+    result_compression: Option<String>,
+    #[serde(default)]
+    is_volume_operation: bool,
 }
 
 #[derive(serde::Deserialize)]
 struct ApcResultData {
-    #[serde(flatten)]
-    common: crate::types::sea::ResultData,
+    #[serde(
+        default,
+        deserialize_with = "crate::types::sea::deserialize_base64_attachment"
+    )]
+    attachment: Option<Vec<u8>>,
     #[serde(default)]
     arrow_batches: Option<Vec<crate::types::sea::NativeArrowBatch>>,
+    #[serde(default)]
+    next_chunk_index: Option<i64>,
+    #[serde(default)]
+    next_chunk_internal_link: Option<String>,
+    #[serde(default)]
+    external_links: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    data_array: Option<serde_json::Value>,
 }
 
 fn slice_is_empty<T>(values: &&[T]) -> bool {
@@ -584,7 +601,8 @@ impl SeaRestTransport {
                     .message(format!("malformed APC {phase} response"))
                     .with_sql_state("HY000")
             })?;
-            if response.statement_id.is_empty()
+            if phase == "execute"
+                && response.statement_id.is_empty()
                 && !matches!(
                     response.status.state,
                     StatementState::Failed | StatementState::Canceled
@@ -597,24 +615,81 @@ impl SeaRestTransport {
             let result = response
                 .result
                 .map(|result| {
-                    if result.common.data_array.is_some() {
-                        return Err(Error::data_loss()
-                            .message("APC Arrow response contains unexpected JSON result data")
-                            .with_sql_state("HY000"));
+                    if result
+                        .external_links
+                        .as_ref()
+                        .is_some_and(|links| !links.is_empty())
+                    {
+                        return Err(Error::not_implemented()
+                            .message("APC external delivery is not supported")
+                            .with_sql_state("HYC00"));
                     }
-                    let mut converted = Self::convert_result_data(result.common)?;
-                    converted.inline_arrow_batches = result.arrow_batches;
-                    Ok::<_, Error>(converted)
+                    let has_arrow = result.attachment.is_some()
+                        || result
+                            .arrow_batches
+                            .as_ref()
+                            .is_some_and(|batches| !batches.is_empty());
+                    if !has_arrow
+                        && result.data_array.as_ref().is_some_and(|data| {
+                            !data.is_null() && data.as_array().is_none_or(|rows| !rows.is_empty())
+                        })
+                    {
+                        return Err(Error::not_implemented()
+                            .message("APC JSON results are not supported")
+                            .with_sql_state("HYC00"));
+                    }
+                    Ok::<_, Error>(ExecuteResultData {
+                        next_chunk_internal_link: result.next_chunk_internal_link,
+                        external_links: None,
+                        inline_arrow_data: result.attachment,
+                        inline_arrow_batches: result.arrow_batches,
+                        inline_chunk_index: None,
+                        inline_row_offset: None,
+                        inline_row_count: None,
+                        inline_next_chunk_index: result.next_chunk_index,
+                    })
                 })
                 .transpose()?;
             Ok(ExecuteResponse {
                 statement_id: response.statement_id,
                 status: response.status,
-                manifest: response.manifest.map(|manifest| {
-                    let mut common = manifest.common;
-                    common.arrow_schema = manifest.arrow_schema;
-                    common
-                }),
+                manifest: response
+                    .manifest
+                    .map(|manifest| crate::types::sea::ResultManifest {
+                        format: manifest.format,
+                        // Logical metadata is a hint, not a prerequisite for decoding Arrow.
+                        schema: manifest
+                            .schema
+                            .map(|schema| {
+                                let has_columns = schema["column_count"]
+                                    .as_i64()
+                                    .is_some_and(|count| count > 0)
+                                    || schema["columns"]
+                                        .as_array()
+                                        .is_some_and(|columns| !columns.is_empty());
+                                // Preserve the missing-payload signal even if ancillary column
+                                // metadata is incomplete. Usable Arrow never consults this hint.
+                                serde_json::from_value(schema).unwrap_or(
+                                    crate::types::sea::ResultSchema {
+                                        column_count: i32::from(has_columns),
+                                        columns: Vec::new(),
+                                    },
+                                )
+                            })
+                            .unwrap_or(crate::types::sea::ResultSchema {
+                                column_count: 0,
+                                columns: Vec::new(),
+                            }),
+                        arrow_schema: manifest.arrow_schema,
+                        result_compression: manifest.result_compression,
+                        is_volume_operation: manifest.is_volume_operation,
+                        total_chunk_count: None,
+                        total_row_count: None,
+                        total_byte_count: None,
+                        truncated: false,
+                        chunks: None,
+                        is_native_metadata_result: None,
+                    }),
                 result,
             })
         } else {
@@ -668,7 +743,12 @@ impl SeaRestTransport {
             .await
             .map_err(|e| Error::network_error().message(format!("Failed to read response: {e}")))?;
 
-        let sea_response = Self::parse_response(&body, self.is_all_purpose_cluster(), "status")?;
+        let mut sea_response =
+            Self::parse_response(&body, self.is_all_purpose_cluster(), "status")?;
+        if self.is_all_purpose_cluster() && sea_response.statement_id.is_empty() {
+            // The request already identifies the statement; an echoed ID is unnecessary.
+            sea_response.statement_id = statement_id.to_owned();
+        }
 
         if session_attribution == SessionAttribution::Current {
             self.observe_session_version(sea_response.status.session_version);
@@ -952,11 +1032,6 @@ impl SeaRestTransport {
                 return Err(Error::not_implemented()
                     .message("APC bound parameters and native arrays are not supported")
                     .with_sql_state("HYC00"));
-            }
-            if sql.len() > 16 * 1024 * 1024 {
-                return Err(Error::invalid_argument()
-                    .message("APC SQL text exceeds 16 MB")
-                    .with_sql_state("HY090"));
             }
         }
         let url = format!("{}/statements", self.base_url());
@@ -1676,6 +1751,11 @@ impl Transport for SeaRestTransport {
                     .message("malformed APC session response")
                     .with_sql_state("HY000")
             })?;
+            if response.common.session_id.is_empty() {
+                return Err(Error::data_loss()
+                    .message("APC session response is missing session_id")
+                    .with_sql_state("HY000"));
+            }
             let _ = self
                 .negotiated_protocol_version
                 .set(response.negotiated_protocol_version);

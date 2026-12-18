@@ -118,7 +118,10 @@ impl<'a> Read for MultiFrameLz4Reader<'a> {
 }
 
 /// Decode uncompressed bare APC batch messages after their separate schema.
-pub(crate) fn parse_arrow_batch(schema: &[u8], batch: &[u8]) -> Result<Vec<RecordBatch>> {
+pub(crate) fn parse_arrow_batch(
+    schema: &[u8],
+    batch: &[u8],
+) -> Result<(arrow_schema::SchemaRef, Vec<RecordBatch>)> {
     let schema = schema
         .strip_suffix(&[255, 255, 255, 255, 0, 0, 0, 0])
         .unwrap_or(schema);
@@ -131,16 +134,18 @@ pub(crate) fn parse_arrow_batch(schema: &[u8], batch: &[u8]) -> Result<Vec<Recor
             .message(format!("invalid APC Arrow stream: {e}"))
             .with_sql_state("HY000")
     })?;
+    let schema = reader.schema();
     // One batch is supported; a second proves unsupported multi-batch delivery.
     // Never decode the rest of an arbitrarily large result to make that decision.
-    reader
+    let batches = reader
         .take(2)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| {
             Error::data_loss()
                 .message(format!("invalid APC Arrow batch: {e}"))
                 .with_sql_state("HY000")
-        })
+        })?;
+    Ok((schema, batches))
 }
 
 /// Parse Arrow IPC data into RecordBatches.

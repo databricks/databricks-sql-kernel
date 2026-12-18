@@ -901,6 +901,11 @@ impl DatabricksHttpClient {
         &self.config
     }
 
+    /// Workspace identity remains available even when its routing header is SEA-only.
+    pub(crate) fn org_id(&self) -> Option<&str> {
+        self.sea_org_id.as_deref().or(self.config.org_id.as_deref())
+    }
+
     /// The effective revocation mode: `None` when checking is off, including when
     /// `allow_self_signed` disables it, otherwise `Some(accept_undetermined)`.
     pub(crate) fn revocation(&self) -> Option<bool> {

@@ -14,12 +14,6 @@ cadences and may not move in lockstep with the crate.
 
 ### Fixed
 
-- APC P1 execution requests uncompressed Arrow and rejects missing query payloads
-  and unexpected JSON results instead of reporting empty success. Resultless
-  commands require an explicit modified-row count or zero-column manifest.
-- Overlapping APC async status polls preserve terminal status and inline results;
-  materializing retained results avoids an extra payload copy.
-
 ## [v1.7.0] - 2026-12-09
 
 No changes to the Rust crate or the C ABI since `v1.6.0`. This release only

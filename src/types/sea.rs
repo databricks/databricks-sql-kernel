@@ -294,8 +294,6 @@ pub struct ResultData {
 pub(crate) struct NativeArrowBatch {
     #[serde(default, deserialize_with = "deserialize_base64_attachment")]
     pub batch: Option<Vec<u8>>,
-    #[serde(default)]
-    pub row_count: Option<i64>,
 }
 
 pub(crate) fn deserialize_base64_schema<'de, D>(
@@ -304,16 +302,22 @@ pub(crate) fn deserialize_base64_schema<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    Option::<String>::deserialize(deserializer)?
-        .map(|value| STANDARD.decode(value).map_err(serde::de::Error::custom))
-        .transpose()
+    // An APC stream carries its own schema, and resultless commands need none.
+    // Only the bare-batch reader requires this field and checks it when used.
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .and_then(|value| STANDARD.decode(value).ok())
+        .filter(|bytes| !bytes.is_empty()))
 }
 
 /// Deserialize base64-encoded attachment field from JSON.
 ///
 /// Decodes from the JSON string in place (borrowed when it has no escapes)
 /// rather than first copying a multi-MB attachment into an owned `String`.
-fn deserialize_base64_attachment<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+pub(crate) fn deserialize_base64_attachment<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<u8>>, D::Error>
 where
     D: Deserializer<'de>,
 {

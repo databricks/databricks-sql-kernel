@@ -179,7 +179,7 @@ impl FeatureFlagResolver {
         cache: Arc<FeatureFlagCache>,
     ) -> Self {
         let host = canonical_host(host.into());
-        let workspace_key = WorkspaceKey::new(&host, http_client.config().org_id.clone());
+        let workspace_key = WorkspaceKey::new(&host, http_client.org_id().map(str::to_owned));
         Self {
             host,
             identity,
@@ -593,6 +593,61 @@ mod tests {
                     .get("x-databricks-org-id")
                     .map(|v| v.to_str().unwrap()),
                 if sea_only { None } else { Some("123") }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn apc_feature_flag_cache_keeps_workspace_org_identity() {
+        let cache = Arc::new(FeatureFlagCache::default());
+        let mut keys = Vec::new();
+        for org in [Some("123"), Some("456"), None] {
+            let client = Arc::new(
+                DatabricksHttpClient::new(
+                    HttpClientConfig {
+                        org_id: org.map(str::to_owned),
+                        ..HttpClientConfig::default()
+                    },
+                    HashMap::new(),
+                )
+                .unwrap()
+                .scope_org_id_to_target(
+                    &crate::config::ComputeTarget::AllPurposeCluster("cluster-1".into()),
+                ),
+            );
+            let resolver = FeatureFlagResolver::with_cache(
+                "https://workspace.example.com",
+                client.clone(),
+                ClientIdentity::new(ClientType::Odbc, "1.2.3"),
+                cache.clone(),
+            );
+            assert!(client.config().org_id.is_none(), "header stays SEA-only");
+            assert_eq!(
+                resolver.workspace_key,
+                WorkspaceKey::new("https://workspace.example.com", org.map(str::to_owned))
+            );
+            assert!(matches!(
+                cache.lookup(&resolver.workspace_key).await,
+                CacheLookup::Missing
+            ));
+            cache
+                .load(resolver.workspace_key.clone(), async {
+                    Ok::<_, Error>((
+                        FeatureFlagValues::from_entries([(
+                            "workspace".into(),
+                            org.unwrap_or("none").into(),
+                        )]),
+                        Duration::from_secs(60),
+                    ))
+                })
+                .await
+                .unwrap();
+            keys.push(resolver.workspace_key);
+        }
+        for (key, expected) in keys.iter().zip(["123", "456", "none"]) {
+            assert_eq!(
+                cache.current(key).await.unwrap().get("workspace"),
+                Some(expected)
             );
         }
     }
