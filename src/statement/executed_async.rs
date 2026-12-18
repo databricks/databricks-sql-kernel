@@ -369,7 +369,7 @@ impl ExecutedAsyncStatement {
             if response.status.state == StatementState::Closed {
                 self.closed.store(true, Ordering::Release);
             }
-            self.record_latest_status(response.status.clone(), Some(response));
+            self.record_latest_status(response.status.clone(), Some(Arc::new(response)));
         }
         self
     }
@@ -596,27 +596,51 @@ impl ExecutedAsyncStatement {
     fn record_latest_status(
         &self,
         mut fresh: crate::types::sea::StatementStatus,
-        response: Option<ExecuteResponse>,
+        response: Option<Arc<ExecuteResponse>>,
     ) {
-        // Payload before metadata keeps concurrent publications from mixing observations.
-        let pending = self.pending_result.lock().ok();
-        if let Ok(mut guard) = self.latest_status.lock() {
-            // The transport never derives a batch count; keep the one this handle read from the result.
-            if self.parameter_set_count != 0 {
-                fresh.num_modified_rows = guard.num_modified_rows;
-            }
-            *guard = fresh;
+        // Match reader()'s lock order. Publish status, payload and terminal latch
+        // together so an overlapping poll can never expose a partial snapshot.
+        let (Ok(mut pending), Ok(mut latest)) =
+            (self.pending_result.lock(), self.latest_status.lock())
+        else {
+            return;
+        };
+        if self.session.transport().is_all_purpose_cluster()
+            && latest.state.is_terminal()
+            && !fresh.state.is_terminal()
+        {
+            return;
         }
-        if let Some(mut pending) = pending {
-            *pending = response
-                .filter(|response| {
-                    matches!(
-                        response.status.state,
-                        StatementState::Succeeded | StatementState::Closed
-                    ) && !self.owner_released.load(Ordering::Acquire)
-                })
-                .map(|response| PendingResult::new(Arc::new(response)));
+        // The transport never derives a batch count; keep the one this handle read from the result.
+        if self.parameter_set_count != 0 {
+            fresh.num_modified_rows = latest.num_modified_rows;
         }
+        *latest = fresh;
+        *pending = response
+            .filter(|response| {
+                matches!(
+                    response.status.state,
+                    StatementState::Succeeded | StatementState::Closed
+                ) && !self.owner_released.load(Ordering::Acquire)
+            })
+            .map(PendingResult::new);
+        if latest.state.is_terminal() {
+            self.terminal_observed.store(true, Ordering::Release);
+        }
+    }
+
+    fn cached_status(&self) -> Result<StatementStatus> {
+        let status = self
+            .latest_status
+            .lock()
+            .map_err(|_| Error::internal().message("statement status lock poisoned"))?
+            .clone();
+        Ok(StatementStatus::from_sea_response(&ExecuteResponse {
+            statement_id: self.statement_id.clone(),
+            status,
+            manifest: None,
+            result: None,
+        }))
     }
 
     fn clear_pending_result(&self) {
@@ -641,7 +665,7 @@ impl ExecutedAsyncStatement {
             }))
     }
 
-    fn take_pending_result(&self) -> Option<ExecuteResponse> {
+    fn take_pending_result(&self) -> Option<Arc<ExecuteResponse>> {
         let mut pending = self.pending_result.lock().ok()?;
         if self.owner_released.load(Ordering::Acquire) {
             *pending = None;
@@ -655,7 +679,7 @@ impl ExecutedAsyncStatement {
             pending.take()?.response
         };
         drop(pending);
-        Some(Arc::unwrap_or_clone(response))
+        Some(response)
     }
 
     fn cancelled_error(&self, status: &crate::types::sea::StatementStatus) -> Error {
@@ -735,7 +759,11 @@ impl ExecutedAsyncStatement {
                 self.finalize_status_error_telemetry(&status, &response.status);
                 return Ok(status);
             }
-            self.clear_pending_result();
+            // APC retains its terminal snapshot even if another poll passed
+            // the fast-path check before that snapshot was published.
+            if !self.session.transport().is_all_purpose_cluster() {
+                self.clear_pending_result();
+            }
             // The client deadline governs only the pre-terminal window
             // ("initial submit through observed terminal status"). Once
             // this handle has observed a terminal state, `status()`
@@ -777,25 +805,8 @@ impl ExecutedAsyncStatement {
             self.check_read_validity()?;
             self.statement_telemetry
                 .record_poll(status_started.elapsed());
-            // Latch the terminal observation so subsequent `status()`
-            // calls stop enforcing the client deadline against this
-            // already-finished statement.
-            if response.status.state.is_terminal() {
-                self.terminal_observed.store(true, Ordering::Release);
-            }
-            let status = StatementStatus::from_sea_response(&response);
-            if enforce_deadline
-                && matches!(status, StatementStatus::Pending | StatementStatus::Running)
-                && self
-                    .client_deadline
-                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-            {
-                self.record_latest_status(response.status.clone(), None);
-                return Err(self.expire_client_query_timeout());
-            }
-            self.finalize_status_error_telemetry(&status, &response.status);
-            let batch_count = match status {
-                StatementStatus::Succeeded | StatementStatus::Closed => {
+            let batch_count = match response.status.state {
+                StatementState::Succeeded | StatementState::Closed => {
                     self.read_batch_count(&response).await
                 }
                 _ => None,
@@ -806,13 +817,31 @@ impl ExecutedAsyncStatement {
                     latest.num_modified_rows = Some(count);
                 }
             }
-            self.record_latest_status(response.status.clone(), Some(response));
+            let response = Arc::new(response);
+            self.record_latest_status(response.status.clone(), Some(Arc::clone(&response)));
+            // A delayed APC non-terminal response may have lost to a terminal poll.
+            let status = if self.session.transport().is_all_purpose_cluster() {
+                self.cached_status()?
+            } else {
+                StatementStatus::from_sea_response(&response)
+            };
+            if enforce_deadline
+                && matches!(status, StatementStatus::Pending | StatementStatus::Running)
+                && self
+                    .client_deadline
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                return Err(self.expire_client_query_timeout());
+            }
+            self.finalize_status_error_telemetry(&status, &response.status);
             Ok(status)
         }
         .instrument(span)
         .await;
         if let Err(error) = &result {
-            self.clear_pending_result();
+            if !self.session.transport().is_all_purpose_cluster() {
+                self.clear_pending_result();
+            }
             self.statement_telemetry.finalize(Some(error));
         }
         result
@@ -946,21 +975,19 @@ impl ExecutedAsyncStatement {
                 self.check_read_validity()?;
                 self.statement_telemetry
                     .record_poll(status_started.elapsed());
-                // Cache the wire status so the extended-field
-                // accessors reflect THIS poll's observation — not the
-                // initial-submit snapshot that's now stale by minutes.
-                self.record_latest_status(response.status.clone(), None);
-                // Latch the terminal observation so a later `status()`
-                // call stops enforcing the client deadline against this
-                // already-finished statement.
-                if response.status.state.is_terminal() {
-                    self.terminal_observed.store(true, Ordering::Release);
-                }
-                match StatementStatus::from_sea_response(&response) {
+                let response = Arc::new(response);
+                self.record_latest_status(response.status.clone(), Some(Arc::clone(&response)));
+                let status = if self.session.transport().is_all_purpose_cluster() {
+                    self.cached_status()?
+                } else {
+                    StatementStatus::from_sea_response(&response)
+                };
+                match status {
                     StatementStatus::Succeeded | StatementStatus::Closed => {
                         if let Some(g) = cancel_guard.take() {
                             g.defuse();
                         }
+                        let response = self.take_pending_result().unwrap_or(response);
                         return self.materialise_result(response).await;
                     }
                     StatementStatus::Failed(e) => {
@@ -1038,15 +1065,19 @@ impl ExecutedAsyncStatement {
             let response = match self.take_pending_result() {
                 Some(response) => response,
                 None => {
-                    self.clear_pending_result();
+                    if !self.session.transport().is_all_purpose_cluster() {
+                        self.clear_pending_result();
+                    }
                     let response = self
                         .session
                         .transport()
                         .statement_status(&self.statement_id, self.session_attribution)
                         .await?;
                     self.check_read_validity()?;
-                    self.clear_pending_result();
-                    response
+                    if !self.session.transport().is_all_purpose_cluster() {
+                        self.clear_pending_result();
+                    }
+                    Arc::new(response)
                 }
             };
             self.materialise_result(response).await
@@ -1088,7 +1119,7 @@ impl ExecutedAsyncStatement {
     /// statement is still running. The error includes the observed
     /// status so callers don't have to re-query, and points at the
     /// actionable follow-up.
-    async fn materialise_result(&self, response: ExecuteResponse) -> Result<ResultStream> {
+    async fn materialise_result(&self, response: Arc<ExecuteResponse>) -> Result<ResultStream> {
         self.check_read_validity()?;
         if self.session.transport().is_all_purpose_cluster()
             && matches!(
@@ -1110,7 +1141,7 @@ impl ExecutedAsyncStatement {
                     .map_err(|_| Error::internal().message("statement status lock poisoned"))? =
                     response.status.clone();
                 *pending = Some(PendingResult {
-                    response: Arc::new(response.clone()),
+                    response: Arc::clone(&response),
                     consumed: true,
                 });
             }
@@ -1139,7 +1170,7 @@ impl ExecutedAsyncStatement {
         let result = self
             .session
             .transport()
-            .completed_result(response, self.session_attribution)
+            .completed_result(Arc::unwrap_or_clone(response), self.session_attribution)
             .await
             .map_err(batch_error)?;
         self.check_read_validity()?;

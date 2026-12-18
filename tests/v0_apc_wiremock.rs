@@ -297,6 +297,8 @@ async fn actual_inline_batches_ignore_deprecated_totals() {
                 .unwrap();
             let body: Value = execute.body_json().unwrap();
             assert_eq!(body["format"], "ARROW_BATCH");
+            // P1 cannot decode compressed APC batches, even with default LZ4 enabled.
+            assert_eq!(body["result_compression"], "NONE");
             assert_eq!(body["disposition"], "INLINE_OR_EXTERNAL_LINKS");
             assert_eq!(body["session_id"], "raw-session");
             assert_eq!(body["row_limit"], 3);
@@ -439,13 +441,27 @@ async fn arrow_stream_counts_and_initial_positions_match_decoded_rows() {
 
 #[tokio::test]
 async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
-    for body in [
-        inline(vec![], "ARROW_BATCH", false),
-        json!({"statement_id":"raw-statement","status":{"state":"CLOSED"}}),
-        json!({"statement_id":"raw-statement","status":{"state":"CLOSED","num_modified_rows":17}}),
-        json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"manifest":{"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}}}),
-        json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"result":{"data_array":[],"row_count":0,"row_offset":0,"chunk_index":0}}),
-        json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"manifest":{"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}},"result":{"row_count":0,"row_offset":0,"chunk_index":0}}),
+    for (sql, body) in [
+        (
+            "SELECT value WHERE false",
+            inline(vec![], "ARROW_BATCH", false),
+        ),
+        (
+            "UPDATE t SET value = 1",
+            json!({"statement_id":"raw-statement","status":{"state":"CLOSED","num_modified_rows":17}}),
+        ),
+        (
+            "DELETE FROM t WHERE false",
+            json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED","num_modified_rows":0},"result":{"row_count":0,"row_offset":0,"chunk_index":0}}),
+        ),
+        (
+            "CREATE TABLE t (value BIGINT)",
+            json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"manifest":{"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}}}),
+        ),
+        (
+            "DROP TABLE t",
+            json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"manifest":{"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}},"result":{"row_count":0,"row_offset":0,"chunk_index":0}}),
+        ),
     ] {
         let expected_columns = usize::from(body["result"].get("arrow_batches").is_some());
         let modified_rows = body["status"]["num_modified_rows"].as_i64();
@@ -453,7 +469,7 @@ async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
         let session = open(&server, true).await;
         execute_body(&server, body).await;
         let mut statement = session.statement();
-        statement.spec().sql("unbound statement");
+        statement.spec().sql(sql);
         let mut executed = statement.execute().await.unwrap();
         assert_eq!(executed.schema().fields().len(), expected_columns);
         assert_eq!(executed.num_modified_rows(), modified_rows);
@@ -467,6 +483,48 @@ async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
         executed.close().await.unwrap();
         statement.close().await.unwrap();
         session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn missing_payload_and_json_arrays_never_establish_empty_apc_success() {
+    for state in ["SUCCEEDED", "CLOSED"] {
+        for (manifest, result, modified_rows) in [
+            (None, None, None),
+            (None, Some(json!({"row_count":0})), None),
+            (None, Some(json!({"data_array":[],"row_count":0})), None),
+            (None, Some(json!({"data_array":[],"row_count":0})), Some(0)),
+            (
+                Some(json!({"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}})),
+                Some(json!({"data_array":[],"row_count":0})),
+                None,
+            ),
+        ] {
+            let server = server().await;
+            let session = open(&server, true).await;
+            let mut body = json!({"statement_id":"raw-statement","status":{"state":state}});
+            if let Some(manifest) = manifest {
+                body["manifest"] = manifest;
+            }
+            if let Some(result) = result {
+                body["result"] = result;
+            }
+            if let Some(count) = modified_rows {
+                body["status"]["num_modified_rows"] = json!(count);
+            }
+            execute_body(&server, body).await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT 1");
+            let error = statement
+                .execute()
+                .await
+                .err()
+                .expect("missing or JSON data must not return an empty cursor");
+            assert_eq!(error.code, ErrorCode::DataLoss);
+            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+        }
     }
 }
 
@@ -982,6 +1040,91 @@ async fn derived_readers_keep_initial_closed_rows_without_get_or_ownership_trans
 }
 
 #[tokio::test]
+async fn overlapping_polls_cannot_overwrite_terminal_status_or_payload() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for stale_state in ["PENDING", "RUNNING"] {
+        let server = server().await;
+        let session = open(&server, true).await;
+        execute_body(
+            &server,
+            json!({"statement_id":"raw-statement","status":{"state":"RUNNING"}}),
+        )
+        .await;
+        let first_seen = Arc::new(tokio::sync::Notify::new());
+        let received = Arc::clone(&first_seen);
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/sql/statements/raw-statement"))
+            .respond_with(move |_: &wiremock::Request| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    received.notify_one();
+                    ResponseTemplate::new(200)
+                        .set_body_json(
+                            json!({"statement_id":"raw-statement","status":{"state":stale_state}}),
+                        )
+                        .set_delay(std::time::Duration::from_millis(100))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(inline(
+                        vec![Some(42)],
+                        "ARROW_BATCH",
+                        false,
+                    ))
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT 42");
+        let executed = statement.submit().await.unwrap();
+        let stale_poll = executed.status();
+        tokio::pin!(stale_poll);
+        tokio::select! {
+            biased;
+            () = first_seen.notified() => {},
+            status = &mut stale_poll => panic!("first poll completed before overlap: {status:?}"),
+        }
+        // Leave the first future unpolled until the later response is published.
+        assert!(matches!(
+            executed.status().await.unwrap(),
+            StatementStatus::Succeeded
+        ));
+        assert!(matches!(
+            stale_poll.await.unwrap(),
+            StatementStatus::Succeeded
+        ));
+        assert!(matches!(
+            executed.status().await.unwrap(),
+            StatementStatus::Succeeded
+        ));
+        let reader = executed.reader().unwrap();
+        for mut stream in [
+            executed.fetch_result().await.unwrap(),
+            reader.fetch_result().await.unwrap(),
+        ] {
+            let ResultBatch::Arrow(batch) = stream.next_batch().await.unwrap().unwrap() else {
+                panic!("expected retained Arrow batch")
+            };
+            assert_eq!(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                42
+            );
+            assert!(stream.next_batch().await.unwrap().is_none());
+        }
+        drop(reader);
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn pending_owner_materialization_retains_closed_rows_for_derived_readers() {
     for initial in ["PENDING", "RUNNING"] {
         for wait in [true, false] {
@@ -1276,7 +1419,7 @@ async fn apc_execute_retries_only_classified_failures_with_identical_requests() 
             .respond_with(move |_: &wiremock::Request| {
                 if calls.fetch_add(1, Ordering::SeqCst) != 0 {
                     return ResponseTemplate::new(200).set_body_json(json!({
-                        "statement_id":"raw-statement", "status":{"state":"CLOSED"}
+                        "statement_id":"raw-statement", "status":{"state":"CLOSED","num_modified_rows":1}
                     }));
                 }
                 let mut response = ResponseTemplate::new(status)

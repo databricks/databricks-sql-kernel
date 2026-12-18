@@ -446,16 +446,19 @@ impl ResultReaderFactory {
             ));
         }
         let Some(manifest) = response.manifest.as_ref() else {
-            return if result.is_none_or(|r| {
-                r.inline_arrow_data.is_none()
-                    && r.inline_arrow_batches.as_ref().is_none_or(|b| b.is_empty())
-                    && r.external_links
-                        .as_ref()
-                        .is_none_or(|links| links.is_empty())
-                    && r.inline_next_chunk_index.is_none()
-                    && r.next_chunk_internal_link.is_none()
-                    && r.inline_row_count.unwrap_or(0) == 0
-            }) {
+            // Missing data alone cannot distinguish a resultless command from a
+            // lost query result. Without a manifest, require the server's DML signal.
+            return if response.status.num_modified_rows.is_some()
+                && result.is_none_or(|r| {
+                    r.inline_arrow_data.is_none()
+                        && r.inline_arrow_batches.as_ref().is_none_or(|b| b.is_empty())
+                        && r.external_links
+                            .as_ref()
+                            .is_none_or(|links| links.is_empty())
+                        && r.inline_next_chunk_index.is_none()
+                        && r.next_chunk_internal_link.is_none()
+                        && r.inline_row_count.unwrap_or(0) == 0
+                }) {
                 Ok(Box::new(EmptyReader::new(Arc::new(Schema::empty()))))
             } else {
                 Err(malformed("APC result is missing its manifest"))

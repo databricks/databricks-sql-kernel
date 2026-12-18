@@ -532,7 +532,7 @@ impl SeaRestTransport {
             row_offset >= 0,
             "row_offset must be non-negative on the SEA wire (got {row_offset})",
         );
-        if row_offset > 0 || self.is_all_purpose_cluster() {
+        if row_offset > 0 {
             format!(
                 "{}/statements/{}/result/chunks/{}?row_offset={}",
                 self.statement_read_base_url(session_attribution),
@@ -584,12 +584,7 @@ impl SeaRestTransport {
             let result = response
                 .result
                 .map(|result| {
-                    if result
-                        .common
-                        .data_array
-                        .as_ref()
-                        .is_some_and(|rows| !rows.is_empty())
-                    {
+                    if result.common.data_array.is_some() {
                         return Err(Error::data_loss()
                             .message("APC Arrow response contains unexpected JSON result data")
                             .with_sql_state("HY000"));
@@ -961,9 +956,11 @@ impl SeaRestTransport {
             ),
             Some(SessionRoute::Realtime { .. }) => (None, None),
         };
-        let compression = if params
-            .lz4_compression
-            .unwrap_or(self.config.lz4_compression_enabled)
+        // P1 APC only supports uncompressed inline Arrow. Preserve warehouse overrides.
+        let compression = if !self.is_all_purpose_cluster()
+            && params
+                .lz4_compression
+                .unwrap_or(self.config.lz4_compression_enabled)
         {
             "LZ4_FRAME"
         } else {
@@ -1926,12 +1923,8 @@ impl Transport for SeaRestTransport {
         row_offset: i64,
         session_attribution: SessionAttribution,
     ) -> Result<ChunkLinkFetchResult> {
-        let url = self.target_query(self.result_chunks_url(
-            statement_id,
-            chunk_index,
-            row_offset,
-            session_attribution,
-        ))?;
+        let url =
+            self.result_chunks_url(statement_id, chunk_index, row_offset, session_attribution);
 
         debug!("Getting result chunks at {}", url);
 
@@ -1992,13 +1985,13 @@ impl Transport for SeaRestTransport {
             "row_offset must be non-negative on the SEA wire (got {row_offset})",
         );
         let row_offset = row_offset.max(0);
-        let url = self.target_query(format!(
+        let url = format!(
             "{}/statements/{}/result/chunks/{}?row_offset={}",
             self.statement_read_base_url(session_attribution),
             statement_id,
             chunk_index,
             row_offset,
-        ))?;
+        );
 
         debug!(
             "Getting inline chunk {} at {} (row_offset={})",
@@ -2544,56 +2537,6 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn apc_existing_chunk_requests_use_target_and_actual_offsets_without_bodies() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "attachment":"AAAA", "row_count":0
-            })))
-            .expect(4)
-            .mount(&server)
-            .await;
-        let mut transport = create_test_client();
-        transport.host = server.uri();
-        transport.target = ComputeTarget::AllPurposeCluster("Cluster_1".into());
-        for (index, offset) in [(0, 0), (7, 123)] {
-            transport
-                .get_result_chunks("raw-statement", index, offset, SessionAttribution::Current)
-                .await
-                .unwrap();
-            transport
-                .get_inline_chunk("raw-statement", index, offset, SessionAttribution::Current)
-                .await
-                .unwrap();
-        }
-        for (request, (index, offset)) in server.received_requests().await.unwrap().iter().zip([
-            (0, 0),
-            (0, 0),
-            (7, 123),
-            (7, 123),
-        ]) {
-            assert!(request.body.is_empty());
-            assert_eq!(
-                request.url.path(),
-                format!("/api/2.0/sql/statements/raw-statement/result/chunks/{index}")
-            );
-            assert_eq!(
-                request.url.query_pairs().collect::<Vec<_>>(),
-                vec![
-                    ("row_offset".into(), offset.to_string().into()),
-                    (
-                        "backend_compute.all_purpose_cluster_compute.cluster_id".into(),
-                        "Cluster_1".into()
-                    ),
-                ]
-            );
         }
     }
 
