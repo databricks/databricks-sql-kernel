@@ -399,7 +399,7 @@ async fn volume_get_goes_through_the_relay_with_its_own_token() {
         200
     );
     // The Volume transfer client, built from the session config.
-    let storage = DatabricksHttpClient::storage_client(&client_config(&relay), None).unwrap();
+    let storage = DatabricksHttpClient::storage_client(&client_config(&relay), None, None).unwrap();
     let response = storage
         .get("https://origin.test/volume?X-Amz-Signature=sig")
         .send()

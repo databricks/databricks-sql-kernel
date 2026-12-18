@@ -414,11 +414,11 @@ impl AuthProvider for AuthorizationCodeProvider {
                                 Some(sender) => refresh
                                     .request_async(&host_oauth_client(&http_client, sender))
                                     .await
-                                    .map_err(|e| e.to_string()),
+                                    .map_err(token_request_failure),
                                 None => refresh
                                     .request_async(http_client.inner())
                                     .await
-                                    .map_err(|e| e.to_string()),
+                                    .map_err(token_request_failure),
                             };
                             match refreshed {
                                 Ok(token_response) => {
@@ -463,7 +463,11 @@ impl AuthProvider for AuthorizationCodeProvider {
                                     );
                                     return Ok(token);
                                 }
-                                Err(e) => {
+                                // The host proxy resolver refused the token
+                                // endpoint: the refresh token may be fine, so
+                                // report the refusal, not re-authentication.
+                                Err((Some(refused), _)) => return Err(refused),
+                                Err((None, e)) => {
                                     // We HAD a refresh token and it failed
                                     // (expired / revoked / invalid_grant).
                                     // Do NOT fall through to the interactive
@@ -556,17 +560,19 @@ impl AuthProvider for AuthorizationCodeProvider {
                         Some(sender) => exchange
                             .request_async(&host_oauth_client(&http_client, sender))
                             .await
-                            .map_err(|e| e.to_string()),
+                            .map_err(token_request_failure),
                         None => exchange
                             .request_async(http_client.inner())
                             .await
-                            .map_err(|e| e.to_string()),
+                            .map_err(token_request_failure),
                     };
                     let token_response = exchanged
-                        .map_err(|e| {
-                            Error::unauthenticated()
-                                .message(format!("U2M authorization code exchange failed: {}", e))
-                                .context("authorization code grant")
+                        .map_err(|(refused, e)| {
+                            refused.unwrap_or_else(|| {
+                                Error::unauthenticated()
+                                    .message(format!("U2M authorization code exchange failed: {}", e))
+                                    .context("authorization code grant")
+                            })
                         })?;
 
                     // Convert to OAuthToken
@@ -610,6 +616,16 @@ impl AuthProvider for AuthorizationCodeProvider {
         // Return Bearer token
         Ok(format!("Bearer {}", token.access_token))
     }
+}
+
+/// A failed token request: the host proxy resolver's refusal (not retryable,
+/// with its origin and reason) when it refused the connection, and the error
+/// text.
+fn token_request_failure<E: std::error::Error + 'static>(error: E) -> (Option<Error>, String) {
+    (
+        crate::client::proxy_resolver::refusal(&error),
+        error.to_string(),
+    )
 }
 
 /// An oauth2 HTTP client that sends token requests through the session's host
@@ -916,6 +932,160 @@ mod tests {
             0,
             "no direct connection to the workspace or token endpoint"
         );
+    }
+
+    /// A kernel client whose host proxy resolver refuses `localhost` (the token
+    /// endpoint below) and connects to 127.0.0.1 (OIDC discovery) directly.
+    fn token_host_refused_client() -> Arc<DatabricksHttpClient> {
+        use crate::client::proxy_resolver::{tests::RefuseHost, ProxyResolver};
+        use crate::client::retry::{build_retry_configs, RetryConfig};
+        Arc::new(
+            DatabricksHttpClient::with_proxy_resolver(
+                HttpClientConfig::default(),
+                build_retry_configs(&RetryConfig::default(), &std::collections::HashMap::new()),
+                None,
+                Some(ProxyResolver::new(RefuseHost {
+                    host: "localhost",
+                    reason: "token host denied by policy",
+                })),
+            )
+            .expect("Failed to create HTTP client"),
+        )
+    }
+
+    /// OIDC discovery on 127.0.0.1 naming endpoints on `localhost`, and a
+    /// token endpoint that must not be reached.
+    async fn mock_discovery_with_localhost_endpoints(mock_server: &MockServer) -> u16 {
+        let port = mock_server.address().port();
+        Mock::given(method("GET"))
+            .and(path("/oidc/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_endpoint": format!("http://localhost:{port}/oidc/v1/authorize"),
+                "token_endpoint": format!("http://localhost:{port}/oidc/v1/token"),
+            })))
+            .mount(mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oidc/v1/token"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(mock_server)
+            .await;
+        port
+    }
+
+    fn assert_token_host_refusal(error: &Error, port: u16) {
+        assert_eq!(
+            error.code,
+            crate::kernel_error::ErrorCode::NetworkError,
+            "{error}"
+        );
+        assert!(!error.retryable, "{error}");
+        let expected = format!(
+            "the proxy resolver refused http://localhost:{port}: token host denied by policy"
+        );
+        assert_eq!(error.message, expected);
+    }
+
+    /// A refresh whose token endpoint the host proxy resolver refuses fails
+    /// with the refusal (not retryable, origin and reason), not as an expired
+    /// refresh token, and sends nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn u2m_refresh_keeps_a_proxy_resolver_refusal() {
+        let mock_server = MockServer::start().await;
+        let port = mock_discovery_with_localhost_endpoints(&mock_server).await;
+        let http_client = token_host_refused_client();
+        let scopes = vec!["all-apis".to_string(), "offline_access".to_string()];
+        TokenCache::save(
+            &mock_server.uri(),
+            "refused-refresh-client",
+            &scopes,
+            &OAuthToken::new(
+                "old-access-token".to_string(),
+                "Bearer".to_string(),
+                1,
+                Some("old-refresh-token".to_string()),
+                scopes.clone(),
+            ),
+            TEST_CACHE_PASSPHRASE,
+        );
+        let provider = AuthorizationCodeProvider::new_with_full_config(
+            &mock_server.uri(),
+            "refused-refresh-client",
+            &http_client,
+            scopes,
+            vec![0],
+            Duration::from_secs(5),
+            None,
+            Some(TEST_CACHE_PASSPHRASE.to_string()),
+        )
+        .await
+        .expect("Failed to create provider");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let error = provider
+            .get_auth_header()
+            .expect_err("the refused refresh fails");
+        assert_token_host_refusal(&error, port);
+        assert!(!error.message.contains("re-authentication"), "{error}");
+    }
+
+    /// An authorization-code exchange whose token endpoint the host proxy
+    /// resolver refuses fails with the refusal, and sends nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn u2m_code_exchange_keeps_a_proxy_resolver_refusal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mock_server = MockServer::start().await;
+        let port = mock_discovery_with_localhost_endpoints(&mock_server).await;
+        let http_client = token_host_refused_client();
+        let mut provider = AuthorizationCodeProvider::new_with_full_config(
+            &mock_server.uri(),
+            "refused-code-client",
+            &http_client,
+            vec!["sql".to_string(), "offline_access".to_string()],
+            vec![0],
+            Duration::from_secs(30),
+            None,
+            None,
+        )
+        .await
+        .expect("Failed to create provider");
+        provider.suppress_browser();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        provider.authorize_url_tx = Some(tx);
+
+        // The "browser": complete the loopback callback with a fake code.
+        let browser = tokio::spawn(async move {
+            let auth_url = reqwest::Url::parse(&rx.recv().await.expect("authorization URL"))
+                .expect("valid authorization URL");
+            let param = |name: &str| {
+                auth_url
+                    .query_pairs()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_else(|| panic!("authorization URL lacks {name}"))
+            };
+            let state = param("state");
+            let redirect = reqwest::Url::parse(&param("redirect_uri")).unwrap();
+            let callback = redirect.port().expect("redirect URI port");
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", callback))
+                .await
+                .expect("connect to the callback server");
+            let request = format!(
+                "GET /?code=fake-auth-code&state={state} HTTP/1.1\r\nHost: localhost:{callback}\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = vec![0_u8; 4096];
+            let _ = stream.read(&mut reply).await;
+        });
+
+        let error = provider
+            .get_auth_header()
+            .expect_err("the refused code exchange fails");
+        browser.await.expect("browser task");
+        assert_token_host_refusal(&error, port);
     }
 
     #[tokio::test(flavor = "multi_thread")]
