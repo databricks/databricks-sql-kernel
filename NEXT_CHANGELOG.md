@@ -14,8 +14,12 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - URL-selected all-purpose cluster SEA sessions with unbound execution, multiple
   compressed inline Arrow batches, Arrow streams, logical-schema columnar results,
   external complete IPC streams, targeted continuation/first fetch, and genuine
-  resultless commands. Bound parameters, native arrays, and remote catalogs still
-  fail explicitly. Deprecated APC totals never hide or truncate decoded rows.
+  resultless commands. Scalar bindings and driver-managed sequential parameter
+  arrays require the current session's negotiated protocol V8 (42248) or later.
+  Missing/older negotiation and binary/native complex inputs fail with `HYC00`
+  before dispatch; native arrays and remote catalogs remain unsupported, even at
+  V10. Existing scalar conversions and per-execution counts are preserved.
+  Deprecated APC totals never hide or truncate decoded rows.
   Inline payload windows include the consumer, queue, and fetch/decode in flight;
   existing CloudFetch download, compression, retry, and refresh policy is retained.
 - **C ABI:** `kernel_session_is_all_purpose_cluster` reports the frozen target

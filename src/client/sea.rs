@@ -57,6 +57,8 @@ const SEA_SYNC_METADATA_HEADER: &str = "x-databricks-sea-can-run-fully-sync";
 const REALTIME_SESSION_HEADER: &str = "x-databricks-rt-session";
 /// DBSQL omits session versions, while server-issued FAST versions start at 1.
 const NO_SESSION_VERSION: i64 = 0;
+/// First negotiated protocol version (V8) that accepts scalar parameters on APC.
+const APC_SCALAR_PARAMETERS_PROTOCOL_VERSION: i64 = 42248;
 
 /// Identifies the Thrift metadata operation represented by a SEA SQL
 /// statement. The server uses this together with
@@ -484,6 +486,16 @@ impl SeaRestTransport {
             ComputeTarget::Warehouse(id) => Some(id),
             ComputeTarget::AllPurposeCluster(_) => None,
         }
+    }
+
+    /// Only this session's CreateSession negotiation grants scalar capability.
+    /// FAST's independently updated `session_version` counter grants nothing.
+    fn supports_scalar_parameters(&self) -> bool {
+        self.negotiated_protocol_version
+            .get()
+            .copied()
+            .flatten()
+            .is_some_and(|version| version >= APC_SCALAR_PARAMETERS_PROTOCOL_VERSION)
     }
 
     /// The existing warehouse path is unchanged. APC native batching is not
@@ -1083,9 +1095,33 @@ impl SeaRestTransport {
                     .message("APC remote catalogs are not supported")
                     .with_sql_state("HYC00"));
             }
-            if !scalar.parameters.is_empty() || !params.parameter_sets.is_empty() {
+            if !scalar.parameters.is_empty() && !self.supports_scalar_parameters() {
                 return Err(Error::not_implemented()
-                    .message("APC bound parameters and native arrays are not supported")
+                    .message("APC bound parameters require negotiated protocol version V8 or later")
+                    .with_sql_state("HYC00"));
+            }
+            if scalar.parameters.iter().any(|parameter| {
+                let base = parameter
+                    .param_type
+                    .trim_start()
+                    .split(|c: char| c.is_whitespace() || matches!(c, '<' | '('))
+                    .next()
+                    .unwrap_or("");
+                [
+                    "BINARY",
+                    "VARBINARY",
+                    "ARRAY",
+                    "MAP",
+                    "STRUCT",
+                    "VARIANT",
+                    "GEOGRAPHY",
+                    "GEOMETRY",
+                ]
+                .iter()
+                .any(|unsupported| base.eq_ignore_ascii_case(unsupported))
+            }) {
+                return Err(Error::not_implemented()
+                    .message("APC binary and complex parameters are not supported")
                     .with_sql_state("HYC00"));
             }
             if let Some(factory) = self.reader_factory.get() {
@@ -2721,6 +2757,41 @@ mod tests {
                 99999
             );
             assert!(!transport.native_batching_eligible());
+            transport.observe_session_version(Some(SessionVersion { version_id: 100000 }));
+            let allowed = negotiated.is_some_and(|version| version >= 42248);
+            assert_eq!(transport.supports_scalar_parameters(), allowed);
+            let mut params = ExecutionParams::default();
+            params
+                .scalar
+                .parameters
+                .push(crate::types::sea::StatementParameter {
+                    name: None,
+                    ordinal: Some(1),
+                    param_type: "INT".into(),
+                    value: Some("7".into()),
+                });
+            let scalar_request = transport.build_execute_request(
+                "raw-session",
+                "SELECT ?",
+                &params.scalar,
+                &params,
+                RequestType::ExecuteStatement,
+                None,
+            );
+            if allowed {
+                let request = scalar_request.unwrap();
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(
+                    body["parameters"],
+                    json!([{"ordinal":1,"type":"INT","value":"7"}])
+                );
+            } else {
+                assert_eq!(
+                    scalar_request.unwrap_err().sql_state.as_deref(),
+                    Some("HYC00")
+                );
+            }
             let mut params = ExecutionParams::default();
             params
                 .parameter_sets
