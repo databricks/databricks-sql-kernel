@@ -52,6 +52,7 @@ fn decode_inline(
     result: &ExecuteResultData,
     chunk_index: i64,
     row_offset: i64,
+    session_time_zone: &str,
 ) -> Result<(SchemaRef, DecodedInlineChunk)> {
     // Guard only what the cursor needs to make progress. Echoed positions and
     // informational row counts do not override the requested cursor or payload.
@@ -99,7 +100,7 @@ fn decode_inline(
             manifest
                 .ok_or_else(|| malformed("APC columnar result is missing its logical schema"))?,
         )?;
-        let batch = super::columnar::decode(data, schema.clone())?;
+        let batch = super::columnar::decode(data, schema.clone(), session_time_zone)?;
         (schema, vec![batch])
     } else {
         return Err(malformed("APC page is missing its result payload"));
@@ -129,6 +130,7 @@ struct ApcInlineSource {
     manifest: Option<ResultManifest>,
     schema: SchemaRef,
     session_attribution: SessionAttribution,
+    session_time_zone: String,
 }
 
 #[async_trait]
@@ -154,7 +156,13 @@ impl InlineChunkSource for ApcInlineSource {
             )
             .await?;
         let manifest = manifest.as_ref().or(self.manifest.as_ref());
-        let (_, mut chunk) = decode_inline(manifest, &data, chunk_index, row_offset)?;
+        let (_, mut chunk) = decode_inline(
+            manifest,
+            &data,
+            chunk_index,
+            row_offset,
+            &self.session_time_zone,
+        )?;
         // Arrow may use positional names and transport-specific metadata while
         // columnar pages use logical names. Reproject to the cursor's schema
         // before the provider compares schemas; Arrow still checks value types.
@@ -250,7 +258,6 @@ impl ResultReaderFactory {
                 statement_id.to_string(),
                 session_attribution,
                 links.clone(),
-                schema.clone(),
                 codec,
             )?);
             let downloader = Arc::new(
@@ -270,12 +277,14 @@ impl ResultReaderFactory {
             );
             return Ok(Box::new(CloudFetchResultReader::new(provider)));
         }
-        let (schema, initial) = decode_inline(page_manifest, result, 0, 0)?;
+        let (schema, initial) =
+            decode_inline(page_manifest, result, 0, 0, &self.session_time_zone)?;
         let source = Arc::new(ApcInlineSource {
             client: self.transport()?,
             manifest: page_manifest.cloned(),
             schema: schema.clone(),
             session_attribution,
+            session_time_zone: self.session_time_zone.clone(),
         });
         let provider = InlineStreamingProvider::from_batches(
             source,

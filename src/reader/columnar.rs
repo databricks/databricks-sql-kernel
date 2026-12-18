@@ -191,7 +191,11 @@ impl ColumnVector {
     }
 }
 
-pub(super) fn decode(data: &ColumnarData, schema: SchemaRef) -> Result<RecordBatch> {
+pub(super) fn decode(
+    data: &ColumnarData,
+    schema: SchemaRef,
+    session_time_zone: &str,
+) -> Result<RecordBatch> {
     if data.columns.len() != schema.fields().len() {
         return Err(malformed(
             "APC columnar column count disagrees with logical schema",
@@ -217,12 +221,19 @@ pub(super) fn decode(data: &ColumnarData, schema: SchemaRef) -> Result<RecordBat
             ) {
                 return Err(malformed("APC column vector disagrees with logical type"));
             }
-            // The canonical TIMESTAMP schema uses Etc/UTC, but parsing that
-            // label needs Arrow's optional IANA database. Parse using the
-            // equivalent fixed UTC offset, then restore the canonical label.
+            // Hive spells TIMESTAMP in the session's wall clock. Parse there,
+            // then restore the canonical UTC label without shifting the instant.
+            // TIMESTAMP_NTZ has no zone and must keep its wall-clock value.
             let parse_type = match field.data_type() {
-                DataType::Timestamp(unit, Some(zone)) if zone.as_ref() == "Etc/UTC" => {
-                    DataType::Timestamp(*unit, Some("+00:00".into()))
+                DataType::Timestamp(unit, Some(_)) => {
+                    // Spark accepts UTC/GMT-prefixed offsets, while Arrow's
+                    // timezone parser expects just the signed offset.
+                    let zone = session_time_zone
+                        .strip_prefix("UTC")
+                        .or_else(|| session_time_zone.strip_prefix("GMT"))
+                        .filter(|offset| offset.starts_with(['+', '-']))
+                        .unwrap_or(session_time_zone);
+                    DataType::Timestamp(*unit, Some(zone.into()))
                 }
                 data_type => data_type.clone(),
             };
@@ -260,6 +271,29 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn unparseable_timestamp_values_or_zones_are_data_loss() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "instant",
+            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("Etc/UTC".into())),
+            true,
+        )]));
+        for (zone, value) in [
+            ("not-a-time-zone", "2026-12-17 12:34:56"),
+            ("America/Los_Angeles", "not-a-timestamp"),
+            ("America/Los_Angeles", "2026-03-08 02:30:00"),
+            ("America/Los_Angeles", "2026-11-01 01:30:00"),
+        ] {
+            let data: ColumnarData = serde_json::from_value(json!({"columns":[{
+                "string_values":{"values":[value]}
+            }]}))
+            .unwrap();
+            let error = decode(&data, schema.clone(), zone).unwrap_err();
+            assert_eq!(error.code, crate::ErrorCode::DataLoss, "{zone}: {value}");
+            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+        }
+    }
+
+    #[test]
     fn nonfinite_doubles_and_nulls_are_not_string_coerced() {
         let data: ColumnarData = serde_json::from_value(json!({"columns":[{
             "double_values":{"values":["NaN","Infinity","-Infinity",{"null":"placeholder"}]},
@@ -267,7 +301,7 @@ mod tests {
         }]}))
         .unwrap();
         let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
-        let batch = decode(&data, schema).unwrap();
+        let batch = decode(&data, schema, "UTC").unwrap();
         let values = batch
             .column(0)
             .as_any()
@@ -279,7 +313,7 @@ mod tests {
         assert!(values.is_null(3));
         // A plausible Arrow cast is not evidence of a matching SEA vector arm.
         let wrong = Arc::new(Schema::new(vec![Field::new("f", DataType::Utf8, true)]));
-        let error = decode(&data, wrong).unwrap_err();
+        let error = decode(&data, wrong, "UTC").unwrap_err();
         assert_eq!(error.code, crate::ErrorCode::DataLoss);
         assert_eq!(error.sql_state.as_deref(), Some("HY000"));
     }

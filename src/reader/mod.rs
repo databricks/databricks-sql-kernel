@@ -65,6 +65,8 @@ pub(crate) struct ResultReaderFactory {
     config: CloudFetchConfig,
     post_process_options: PostProcessOptions,
     runtime_handle: tokio::runtime::Handle,
+    /// Zone for Hive's wall-clock TIMESTAMP strings (not TIMESTAMP_NTZ).
+    session_time_zone: String,
 }
 
 impl ResultReaderFactory {
@@ -84,7 +86,15 @@ impl ResultReaderFactory {
             config,
             post_process_options,
             runtime_handle,
+            session_time_zone: "UTC".into(),
         }
+    }
+
+    pub(crate) fn with_session_time_zone(mut self, time_zone: Option<&str>) -> Self {
+        if let Some(time_zone) = time_zone {
+            self.session_time_zone = time_zone.into();
+        }
+        self
     }
 
     /// Readers hold a strong reference so an open result stream keeps the
