@@ -235,6 +235,8 @@ struct ApcResultManifest {
     result_compression: Option<String>,
     #[serde(default)]
     is_volume_operation: bool,
+    #[serde(default)]
+    is_native_metadata_result: Option<bool>,
 }
 
 impl From<ApcResultManifest> for crate::types::sea::ResultManifest {
@@ -274,7 +276,7 @@ impl From<ApcResultManifest> for crate::types::sea::ResultManifest {
             total_byte_count: None,
             truncated: false,
             chunks: None,
-            is_native_metadata_result: None,
+            is_native_metadata_result: manifest.is_native_metadata_result,
         }
     }
 }
@@ -1078,11 +1080,6 @@ impl SeaRestTransport {
                 .with_sql_state("HYC00"));
         }
         if self.is_all_purpose_cluster() {
-            if metadata_operation.is_some() {
-                return Err(Error::not_implemented()
-                    .message("APC remote catalogs are not supported")
-                    .with_sql_state("HYC00"));
-            }
             if !scalar.parameters.is_empty() || !params.parameter_sets.is_empty() {
                 return Err(Error::not_implemented()
                     .message("APC bound parameters and native arrays are not supported")
@@ -1117,7 +1114,9 @@ impl SeaRestTransport {
             catalog: scalar.catalog.clone(),
             schema: scalar.schema.clone(),
             disposition: "INLINE_OR_EXTERNAL_LINKS".to_string(),
-            format: if self.is_all_purpose_cluster() {
+            format: if self.is_all_purpose_cluster()
+                && !metadata_operation.is_some_and(MetadataOperation::supports_thrift_native)
+            {
                 "ARROW_BATCH"
             } else {
                 "ARROW_STREAM"
@@ -1444,8 +1443,8 @@ impl SeaRestTransport {
         // The post-processor also handles the optional complex-types-as-JSON
         // rewrite in the same pass and can eagerly download CloudFetch chunk 0
         // to extract its schema.
-        let reader = reader_factory
-            .create_reader(
+        let (reader, manifest) = reader_factory
+            .create_reader_with_manifest(
                 &response.statement_id,
                 &response,
                 SessionAttribution::Current,
@@ -1461,7 +1460,7 @@ impl SeaRestTransport {
         Ok(ExecuteResult {
             statement_id: response.statement_id,
             reader,
-            manifest: response.manifest,
+            manifest,
             telemetry_result_format,
             telemetry_is_compressed,
             status: response.status,
