@@ -75,8 +75,13 @@ APC supports unbound SQL with multiple/compressed inline `ARROW_BATCH` batches,
 complete IPC streams, and genuine resultless commands. Manifest-only results
 start with a targeted chunk-zero/row-offset-zero fetch. Continuation uses server
 chunk indices and actual per-page row counts, never deprecated manifest totals
-or chunk lists. Scalar bindings, native arrays, and remote catalogs still return
-`HYC00`; unparseable result data or a missing schema needed for bare batches or
+or chunk lists. Scalar bindings require the current session's CreateSession
+`negotiated_protocol_version` to be at least V8 (42248); missing/older negotiation
+and binary or native complex inputs return `HYC00` before dispatch. Existing
+string-backed value conversions are preserved. Repeated scalar executions support
+driver-managed sequential parameter arrays, including reuse after a failed row.
+Native arrays and remote catalogs still return `HYC00`; unparseable result data
+or a missing schema needed for bare batches or
 columnar vectors return `DataLoss` with `HY000`. Self-contained Arrow streams
 use their embedded schema. Informational format labels, logical metadata, counts,
 and echoed positions do not override usable Arrow data. Resultless commands need
@@ -90,8 +95,8 @@ than guessing the effective zone; use Arrow results or reopen the session.
 TIMESTAMP_NTZ, null timestamps, and Arrow results remain readable. Unparseable
 timestamps, unknown zone names, and ambiguous/nonexistent local instants fail
 with `DataLoss` rather than silently assuming UTC. CreateSession
-protocol negotiation remains separate from FAST session versions; neither missing
-negotiation nor V10 enables bound SQL or native batching in this increment. Local
+protocol negotiation remains separate from FAST session versions, which grant no
+binding capability. APC native batching remains unavailable even at V10. Local
 metadata remains available.
 Client-visible ODBC behavior also requires a matching driver consumer and
 server admission for its real identity; local tests do not establish admission.

@@ -912,15 +912,26 @@ impl Statement {
         &self,
         wait_timeout_secs: Option<&str>,
     ) -> Result<(String, ExecutionParams)> {
-        if self.session.transport().is_all_purpose_cluster()
-            && (!self.spec.positional_params.is_empty()
-                || !self.spec.named_params.is_empty()
-                || !self.spec.raw_params.is_empty()
-                || !self.spec.parameter_sets.is_empty())
-        {
-            return Err(Error::not_implemented()
-                .message("APC bound parameters and native arrays are not supported")
-                .with_sql_state("HYC00"));
+        if self.session.transport().is_all_purpose_cluster() {
+            if !self.spec.parameter_sets.is_empty() {
+                return Err(Error::not_implemented()
+                    .message("APC native parameter arrays are not supported")
+                    .with_sql_state("HYC00"));
+            }
+            // Binary has no scalar SEA representation. Reject before the generic
+            // typed-value conversion so APC callers get the capability SQLSTATE.
+            // Wire types and V8 negotiation are checked by the transport.
+            if self
+                .spec
+                .positional_params
+                .iter()
+                .chain(self.spec.named_params.values())
+                .any(|value| matches!(value, TypedValue::Binary(_)))
+            {
+                return Err(Error::not_implemented()
+                    .message("APC binary parameters are not supported")
+                    .with_sql_state("HYC00"));
+            }
         }
         build_execute_params(&self.spec, wait_timeout_secs)
     }

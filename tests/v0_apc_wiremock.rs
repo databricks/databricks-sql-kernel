@@ -37,15 +37,24 @@ async fn storage_server() -> MockServer {
 }
 
 async fn server() -> MockServer {
+    server_negotiating(Some(42250), None).await
+}
+
+async fn server_negotiating(negotiated: Option<i64>, session_version: Option<i64>) -> MockServer {
     let server = MockServer::start().await;
+    let mut session = json!({"session_id":"raw-session"});
+    if let Some(version) = negotiated {
+        session["negotiated_protocol_version"] = json!(version);
+    }
+    if let Some(version) = session_version {
+        session["session_version"] = json!({"version_id": version});
+    }
     Mock::given(method("POST"))
         .and(path("/api/2.0/sql/sessions"))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("x-databricks-rt-session", "true")
-                .set_body_json(
-                    json!({"session_id":"raw-session", "negotiated_protocol_version":42250}),
-                ),
+                .set_body_json(session),
         )
         .mount(&server)
         .await;
@@ -2654,17 +2663,352 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
 }
 
 #[tokio::test]
-async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
-    let server = server().await;
-    let session = open(&server, true).await;
-    for native in [false, true] {
-        for value in [TypedValue::Int64(1), TypedValue::Binary(vec![1, 2])] {
+async fn scalars_require_the_current_sessions_v8_negotiation_on_every_dispatch_path() {
+    use databricks_sql_kernel::DirectStatement;
+
+    // Opening an unsupported session after supported ones must not inherit capability.
+    for (negotiated, session_version, allowed) in [
+        (Some(42248), None, true),
+        (Some(42249), Some(1), true),
+        (Some(42250), Some(99999), true),
+        (None, Some(99999), false),
+        (Some(42247), Some(99999), false),
+        (None, None, false),
+    ] {
+        let server = server_negotiating(negotiated, session_version).await;
+        let session = open(&server, false).await;
+        execute_body(&server, inline(vec![Some(7)], "ARROW_BATCH", false)).await;
+        for dispatch in 0..3 {
             let mut statement = session.statement();
+            statement.spec().sql("SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?");
+            for (index, value) in [
+                TypedValue::Int64(i64::MIN),
+                TypedValue::Null,
+                TypedValue::String("雪' ; SELECT ? -- not SQL".into()),
+                TypedValue::Decimal {
+                    value: "-123.4567".into(),
+                    precision: 12,
+                    scale: 4,
+                },
+                TypedValue::TimestampNtz(
+                    chrono::NaiveDate::from_ymd_opt(2026, 5, 7)
+                        .unwrap()
+                        .and_hms_micro_opt(12, 0, 0, 123_456)
+                        .unwrap(),
+                ),
+                // Existing string-backed conversions are not native complex inputs.
+                TypedValue::Variant(r#"{"k":[1,null,"x"]}"#.into()),
+                TypedValue::Geography {
+                    wkt: "POINT(1 2)".into(),
+                    srid: Some(4326),
+                    wkb: None,
+                },
+                TypedValue::Geometry {
+                    wkt: "LINESTRING(0 0,1 1)".into(),
+                    srid: Some(3857),
+                    wkb: None,
+                },
+                TypedValue::Bool(true),
+                TypedValue::Float64(1.25),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                statement.spec().param(index + 1, value).unwrap();
+            }
+            let result = match dispatch {
+                0 => statement.execute().await,
+                1 => match statement.submit().await {
+                    Ok(pending) => {
+                        assert!(
+                            allowed,
+                            "unsupported negotiation dispatched a bound statement"
+                        );
+                        assert!(pending
+                            .await_result()
+                            .await
+                            .unwrap()
+                            .next_batch()
+                            .await
+                            .unwrap()
+                            .is_some());
+                        pending.close().await.unwrap();
+                        statement.close().await.unwrap();
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                },
+                _ => match statement.execute_direct().await {
+                    Ok(DirectStatement::Completed(executed)) => Ok(executed),
+                    Ok(DirectStatement::Running(_)) => panic!("terminal fixture must be ready"),
+                    Err(error) => Err(error),
+                },
+            };
+            if allowed {
+                let mut executed = result.unwrap();
+                assert!(executed.next_batch().await.unwrap().is_some());
+                executed.close().await.unwrap();
+            } else {
+                assert_eq!(result.err().unwrap().sql_state.as_deref(), Some("HYC00"));
+            }
+            statement.close().await.unwrap();
+        }
+        // Missing/old negotiation never prevents unbound execution.
+        let mut unbound = session.statement();
+        unbound.spec().sql("SELECT 7");
+        unbound.execute().await.unwrap().close().await.unwrap();
+        unbound.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let bodies: Vec<Value> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(bodies.len(), if allowed { 4 } else { 1 }, "{negotiated:?}");
+        for (index, body) in bodies[..bodies.len() - 1].iter().enumerate() {
+            assert_eq!(body["statement"], "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?");
+            assert_eq!(
+                body["parameters"],
+                json!([
+                    {"ordinal":1,"type":"BIGINT","value":i64::MIN.to_string()},
+                    {"ordinal":2,"type":"STRING","value":null},
+                    {"ordinal":3,"type":"STRING","value":"雪' ; SELECT ? -- not SQL"},
+                    {"ordinal":4,"type":"DECIMAL(12,4)","value":"-123.4567"},
+                    {"ordinal":5,"type":"TIMESTAMP_NTZ","value":"2026-05-07 12:00:00.123456"},
+                    {"ordinal":6,"type":"STRING","value":r#"{"k":[1,null,"x"]}"#},
+                    {"ordinal":7,"type":"STRING","value":"POINT(1 2)"},
+                    {"ordinal":8,"type":"STRING","value":"LINESTRING(0 0,1 1)"},
+                    {"ordinal":9,"type":"BOOLEAN","value":"true"},
+                    {"ordinal":10,"type":"DOUBLE","value":"1.25"}
+                ])
+            );
+            assert!(body.get("parameter_sets").is_none());
+            assert!(body.get("warehouse_id").is_none());
+            assert_eq!(
+                body["backend_compute"],
+                json!({"all_purpose_cluster_compute":{"cluster_id":"cluster-1"}})
+            );
+            if index == 1 {
+                assert_eq!(body["wait_timeout"], "0s");
+            } else {
+                assert!(body.get("wait_timeout").is_none());
+            }
+        }
+        session.close().await.unwrap();
+    }
+}
+
+#[test]
+fn c_abi_sequential_raw_bindings_continue_after_failure_without_replay() {
+    use databricks_sql_kernel::c_abi::error::{kernel_get_last_error, KernelError};
+    use databricks_sql_kernel::c_abi::session::*;
+    use databricks_sql_kernel::c_abi::statement::*;
+    use databricks_sql_kernel::c_abi::KernelStatusCode;
+    use std::ffi::{CStr, CString};
+    use wiremock::matchers::body_partial_json;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = runtime.block_on(server_negotiating(Some(42248), None));
+    runtime.block_on(async {
+        for (value, response) in [
+            ("1", json!({"statement_id":"first", "status":{"state":"CLOSED", "num_modified_rows":2}})),
+            ("2", json!({"statement_id":"failed", "status":{"state":"FAILED", "sql_state":"22003", "error":{"error_code":"NUMERIC_VALUE_OUT_OF_RANGE", "message":"middle set failed"}}})),
+            ("3", json!({"statement_id":"last", "status":{"state":"CLOSED", "num_modified_rows":7}})),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .and(body_partial_json(json!({"parameters":[
+                    {"ordinal":1,"type":"DECIMAL(18,4)","value":value},
+                    {"ordinal":2,"type":"VOID","value":null}
+                ]})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server).await;
+        }
+    });
+    unsafe {
+        let mut config = std::ptr::null_mut();
+        assert_eq!(
+            kernel_session_config_new(&mut config),
+            KernelStatusCode::Success
+        );
+        let host = CString::new(server.uri()).unwrap();
+        let path = CString::new("/o/123/cluster-1").unwrap();
+        let token = CString::new("test-token").unwrap();
+        assert_eq!(
+            kernel_session_config_set_http_path(config, host.as_ptr(), path.as_ptr()),
+            KernelStatusCode::Success
+        );
+        assert_eq!(
+            kernel_session_config_set_auth_pat(config, token.as_ptr()),
+            KernelStatusCode::Success
+        );
+        let mut session = std::ptr::null_mut();
+        assert_eq!(
+            kernel_session_open(config, &mut session),
+            KernelStatusCode::Success
+        );
+        let mut statement = std::ptr::null_mut();
+        assert_eq!(
+            kernel_session_new_statement(session, &mut statement),
+            KernelStatusCode::Success
+        );
+        let sql = CString::new("INSERT INTO t VALUES (?, ?)").unwrap();
+        let decimal = CString::new("DECIMAL(18,4)").unwrap();
+        let void = CString::new("VOID").unwrap();
+        for (value, count) in [("1", Some(2)), ("2", None), ("3", Some(7))] {
+            // The driver invokes one scalar execution per active array row.
+            // Reset raw bindings on the reused statement before binding the next row.
+            assert_eq!(
+                kernel_statement_set_sql(statement, sql.as_ptr()),
+                KernelStatusCode::Success
+            );
+            let value = CString::new(value).unwrap();
+            assert_eq!(
+                kernel_statement_bind_parameter(
+                    statement,
+                    std::ptr::null(),
+                    decimal.as_ptr(),
+                    value.as_ptr()
+                ),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_statement_bind_parameter(
+                    statement,
+                    std::ptr::null(),
+                    void.as_ptr(),
+                    std::ptr::null()
+                ),
+                KernelStatusCode::Success
+            );
+            let mut executed = std::ptr::null_mut();
+            let status = kernel_statement_execute(statement, &mut executed);
+            if let Some(count) = count {
+                assert_eq!(status, KernelStatusCode::Success);
+                // Each execution exposes its own count, never a sum across rows.
+                assert_eq!(kernel_executed_statement_num_modified_rows(executed), count);
+                assert_eq!(
+                    kernel_executed_statement_close(executed),
+                    KernelStatusCode::Success
+                );
+            } else {
+                assert_ne!(status, KernelStatusCode::Success);
+                assert!(executed.is_null());
+                let mut error = std::mem::MaybeUninit::<KernelError>::uninit();
+                assert!(kernel_get_last_error(error.as_mut_ptr()));
+                assert_eq!(
+                    CStr::from_ptr(error.assume_init().sql_state)
+                        .to_str()
+                        .unwrap(),
+                    "22003"
+                );
+            }
+        }
+        assert_eq!(kernel_statement_close(statement), KernelStatusCode::Success);
+        assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+    }
+    let requests = runtime.block_on(server.received_requests()).unwrap();
+    let bodies: Vec<Value> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+        .map(|r| r.body_json().unwrap())
+        .collect();
+    assert_eq!(
+        bodies.len(),
+        3,
+        "no eager describe, native batch, or failed-row replay"
+    );
+    for body in bodies {
+        assert_eq!(body["statement"], "INSERT INTO t VALUES (?, ?)");
+        assert!(body.get("parameter_sets").is_none());
+        assert!(body.get("warehouse_id").is_none());
+    }
+}
+
+#[tokio::test]
+async fn named_typed_and_raw_scalars_preserve_names_types_and_nulls() {
+    let server = server_negotiating(Some(42248), None).await;
+    let session = open(&server, false).await;
+    execute_body(&server, inline(vec![Some(7)], "ARROW_BATCH", false)).await;
+    for raw in [false, true] {
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT :Amount, :optional");
+        if raw {
+            statement.spec().param_raw(
+                Some("Amount".into()),
+                "DECIMAL(18,4)",
+                Some("-123.4567".into()),
+            );
             statement
                 .spec()
-                .sql("INSERT INTO t VALUES (?)")
-                .param(1, value)
+                .param_raw(Some("optional".into()), "VOID", None);
+        } else {
+            statement
+                .spec()
+                .param_named(
+                    "Amount",
+                    TypedValue::Decimal {
+                        value: "-123.4567".into(),
+                        precision: 18,
+                        scale: 4,
+                    },
+                )
                 .unwrap();
+            statement
+                .spec()
+                .param_named("optional", TypedValue::Null)
+                .unwrap();
+        }
+        statement.execute().await.unwrap().close().await.unwrap();
+        statement.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body = requests
+            .iter()
+            .rev()
+            .find(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+            .unwrap()
+            .body_json::<Value>()
+            .unwrap();
+        let mut parameters = body["parameters"].as_array().unwrap().clone();
+        parameters.sort_by_key(|p| p["name"].as_str().unwrap().to_owned());
+        assert_eq!(
+            parameters,
+            vec![
+                json!({"name":"Amount","type":"DECIMAL(18,4)","value":"-123.4567"}),
+                json!({"name":"optional","type":if raw { "VOID" } else { "STRING" },"value":null}),
+            ]
+        );
+        assert!(body.get("parameter_sets").is_none());
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_bindings_and_catalogs_reject_before_any_statement_dispatch() {
+    let server = server().await;
+    let session = open(&server, true).await;
+    // Even V10 does not enable native arrays in P4.
+    for (native, value) in [
+        (false, TypedValue::Binary(vec![1, 2])),
+        (true, TypedValue::Int64(1)),
+        (true, TypedValue::Binary(vec![1, 2])),
+    ] {
+        for named in [false, true] {
+            let mut statement = session.statement();
+            statement.spec().sql(if named {
+                "INSERT INTO t VALUES (:value)"
+            } else {
+                "INSERT INTO t VALUES (?)"
+            });
+            if named {
+                statement
+                    .spec()
+                    .param_named("value", value.clone())
+                    .unwrap();
+            } else {
+                statement.spec().param(1, value.clone()).unwrap();
+            }
             if native {
                 statement.spec().add_parameter_set();
             }
@@ -2692,6 +3036,38 @@ async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
                     .as_deref(),
                 Some("HYC00")
             );
+        }
+    }
+    for param_type in [
+        "BINARY",
+        "binary",
+        "VARBINARY(20)",
+        "ARRAY<INT>",
+        " MAP <STRING,INT>",
+        "STRUCT<a:INT>",
+        "VARIANT",
+        "GEOGRAPHY",
+        " gEoMeTrY (3857) ",
+    ] {
+        for value in [None, Some("x".into())] {
+            let mut statement = session.statement();
+            statement
+                .spec()
+                .sql("INSERT INTO t VALUES (?)")
+                .param_raw(None, param_type, value);
+            for dispatch in 0..3 {
+                let error = match dispatch {
+                    0 => statement.execute().await.err().unwrap(),
+                    1 => statement.submit().await.err().unwrap(),
+                    _ => statement.execute_direct().await.err().unwrap(),
+                };
+                assert_eq!(
+                    error.sql_state.as_deref(),
+                    Some("HYC00"),
+                    "{param_type}: {error:?}"
+                );
+            }
+            statement.close().await.unwrap();
         }
     }
     let metadata = session.metadata();
@@ -3489,7 +3865,7 @@ fn c_abi_reports_frozen_target_locally_and_checks_nulls() {
     use databricks_sql_kernel::c_abi::KernelStatusCode;
     use std::ffi::{CStr, CString};
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let server = runtime.block_on(server());
+    let server = runtime.block_on(server_negotiating(Some(42247), Some(99999)));
     runtime.block_on(async {
         Mock::given(method("POST"))
             .and(path("/api/2.0/sql/warehouses/wh/sessions"))
