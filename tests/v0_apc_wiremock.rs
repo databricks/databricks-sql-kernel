@@ -618,7 +618,7 @@ async fn columnar_timestamps_do_not_guess_the_zone_after_session_sql_changes() {
     use arrow_array::TimestampMicrosecondArray;
     use wiremock::matchers::body_partial_json;
 
-    for sql in [
+    for (sql, state) in [
         "SET TIME ZONE 'America/Los_Angeles'",
         "set timezone = America/Los_Angeles",
         "SET spark.sql.session.timeZone=America/Los_Angeles",
@@ -628,9 +628,20 @@ async fn columnar_timestamps_do_not_guess_the_zone_after_session_sql_changes() {
         "EXECUTE IMMEDIATE 'SET TIME ZONE LOCAL'",
         r"SELECT r'\'; SET TIME ZONE LOCAL",
         r#"SELECT R"\"; RESET"#,
-    ] {
+    ]
+    .into_iter()
+    .map(|sql| (sql, "SUCCEEDED"))
+    .chain(
+        ["PENDING", "RUNNING", "FAILED", "CANCELED"]
+            .map(|state| ("SET TIME ZONE 'America/Los_Angeles'", state)),
+    ) {
         let server = server().await;
-        let session = open(&server, false).await;
+        let mut results = ResultConfig::default();
+        results.cloudfetch_enabled = false;
+        // Hold the continuation until after the session change, so prefetch
+        // cannot accidentally make the cursor's timezone snapshot test pass.
+        results.inline_max_chunks_in_memory = 1;
+        let session = open_with_results(&server, HttpConfig::default(), results).await;
         let body = json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
             "manifest":{"schema":{"columns":[
                 {"name":"instant","type_name":"TIMESTAMP","type_text":"TIMESTAMP","position":0}]}},
@@ -650,7 +661,7 @@ async fn columnar_timestamps_do_not_guess_the_zone_after_session_sql_changes() {
             .and(path("/api/2.0/sql/statements"))
             .and(body_partial_json(json!({"statement":sql})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "statement_id":"set-zone","status":{"state":"SUCCEEDED"}
+                "statement_id":"set-zone","status":{"state":state}
             })))
             .with_priority(1)
             .expect(1)
@@ -661,8 +672,20 @@ async fn columnar_timestamps_do_not_guess_the_zone_after_session_sql_changes() {
         let mut original = statement.execute().await.unwrap();
         let mut change = session.statement();
         change.spec().sql(sql);
-        change.execute().await.unwrap().close().await.unwrap();
-        change.close().await.unwrap();
+        let pending_change = if state == "SUCCEEDED" {
+            change.execute().await.unwrap().close().await.unwrap();
+            None
+        } else {
+            // Submission alone makes the zone unknown. Do not wait for success
+            // or close the handle before checking a later statement's decoding.
+            Some(change.submit().await.unwrap())
+        };
+        assert!(!server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.method.as_str() == "GET"));
         // Existing cursors keep their decoding context; future statements must
         // not silently reuse it after SQL can have changed the server's zone.
         for _ in 0..2 {
@@ -686,9 +709,24 @@ async fn columnar_timestamps_do_not_guess_the_zone_after_session_sql_changes() {
             .await
             .err()
             .expect("unknown zone must fail");
-        assert_eq!(error.code, ErrorCode::InvalidArgument, "{sql}: {error}");
+        assert_eq!(
+            error.code,
+            ErrorCode::InvalidArgument,
+            "{sql} ({state}): {error}"
+        );
         assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
         assert!(error.message.contains("session time zone"));
+        assert!(!server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.method.as_str() == "GET"
+                && request.url.path() == "/api/2.0/sql/statements/set-zone"));
+        if let Some(pending_change) = pending_change {
+            pending_change.close().await.unwrap();
+        }
+        change.close().await.unwrap();
         statement.close().await.unwrap();
         session.close().await.unwrap();
     }
