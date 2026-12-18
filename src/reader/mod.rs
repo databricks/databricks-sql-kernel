@@ -2196,7 +2196,7 @@ mod tests {
         }
         async fn completed_result(
             &self,
-            _: ExecuteResponse,
+            _: &ExecuteResponse,
             _: crate::client::SessionAttribution,
         ) -> Result<Option<ExecuteResult>> {
             unreachable!()

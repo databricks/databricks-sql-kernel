@@ -248,13 +248,15 @@ fn slice_is_empty<T>(values: &&[T]) -> bool {
 /// so the sync polling loop and the async one-shot
 /// [`Transport::completed_result`] materialisation produce identical
 /// outcomes (and identical errors) for `FAILED` / `CANCELLED` responses.
-enum StatementOutcome {
+// R can borrow the response without copying Arrow data; keep errors inline.
+#[allow(clippy::large_enum_variant)]
+enum StatementOutcome<R> {
     /// Terminal success — `Succeeded` OR `Closed` (with or without inline
     /// data; an empty `Closed` is a valid empty result set, materialised
     /// downstream by `create_reader`'s `EmptyReader`).
-    Done(ExecuteResponse),
+    Done(R),
     /// `Pending` / `Running` — caller polls again.
-    NotReady(ExecuteResponse),
+    NotReady(R),
     /// Terminal error.
     Err(Error),
 }
@@ -740,9 +742,10 @@ impl SeaRestTransport {
     /// produce identical errors for `FAILED` / `CANCELLED`.
     /// `CLOSED` (with or without result data) is a terminal success — JDBC
     /// parity; an empty `CLOSED` materialises an empty result downstream.
-    fn terminal_outcome(response: ExecuteResponse) -> StatementOutcome {
+    fn terminal_outcome<R: std::borrow::Borrow<ExecuteResponse>>(raw: R) -> StatementOutcome<R> {
+        let response = raw.borrow();
         match response.status.state {
-            StatementState::Succeeded => StatementOutcome::Done(response),
+            StatementState::Succeeded => StatementOutcome::Done(raw),
             StatementState::Failed => {
                 let service_error = response.status.error.as_ref();
                 let error_msg = service_error
@@ -810,11 +813,9 @@ impl SeaRestTransport {
                 // manifest schema for exactly this case (see its own CLOSED arm
                 // in reader/mod.rs). Gating on `result.is_some()` here was both
                 // stricter than JDBC and internally inconsistent with that.
-                StatementOutcome::Done(response)
+                StatementOutcome::Done(raw)
             }
-            StatementState::Pending | StatementState::Running => {
-                StatementOutcome::NotReady(response)
-            }
+            StatementState::Pending | StatementState::Running => StatementOutcome::NotReady(raw),
         }
     }
 
@@ -1882,24 +1883,24 @@ impl Transport for SeaRestTransport {
 
     async fn completed_result(
         &self,
-        response: ExecuteResponse,
+        response: &ExecuteResponse,
         session_attribution: SessionAttribution,
     ) -> Result<Option<ExecuteResult>> {
         match Self::terminal_outcome(response) {
             StatementOutcome::Done(r) => {
                 let reader_factory = self.reader_factory()?;
                 let reader = reader_factory
-                    .create_reader(&r.statement_id, &r, session_attribution)
+                    .create_reader(&r.statement_id, r, session_attribution)
                     .await?;
-                let telemetry_result_format = Self::telemetry_result_format(&r);
-                let telemetry_is_compressed = Self::telemetry_is_compressed(&r);
+                let telemetry_result_format = Self::telemetry_result_format(r);
+                let telemetry_is_compressed = Self::telemetry_is_compressed(r);
                 Ok(Some(ExecuteResult {
-                    statement_id: r.statement_id,
+                    statement_id: r.statement_id.clone(),
                     reader,
-                    manifest: r.manifest,
+                    manifest: r.manifest.clone(),
                     telemetry_result_format,
                     telemetry_is_compressed,
-                    status: r.status,
+                    status: r.status.clone(),
                 }))
             }
             StatementOutcome::NotReady(_) => Ok(None),

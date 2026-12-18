@@ -160,7 +160,7 @@ impl ConnectionConfig {
     /// - `/sql/protocolv1/o/{org}/{cluster}` or `/o/{org}/{cluster}` for APC;
     ///   both segments must be concrete and nonempty, with no query or fragment.
     ///   Route keywords are case-insensitive; identifiers preserve case.
-    /// - With or without leading `/`; APC also accepts a single trailing `/`.
+    /// - With or without leading `/`; APC rejects trailing `/` and extra segments.
     /// - Warehouse paths accept an optional `?o={org_id}` query parameter
     ///   (multi-tenant workspaces), captured into [`Self::org_id`].
     ///
@@ -174,8 +174,7 @@ impl ConnectionConfig {
     ) -> crate::kernel_error::Result<Self> {
         let path = http_path.strip_prefix('/').unwrap_or(http_path);
         // Normalize route keywords, not case-sensitive compute identifiers.
-        // A single trailing slash is harmless; empty or extra segments are not.
-        let path = path.strip_suffix('/').unwrap_or(path);
+        // Preserve empty segments so trailing slashes and extra segments are rejected.
         let segments: Vec<_> = path.split('/').collect();
         let target = match segments.as_slice() {
             [o, org, cluster] if o.eq_ignore_ascii_case("o") => Some((*org, *cluster)),

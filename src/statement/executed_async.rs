@@ -363,13 +363,19 @@ impl ExecutedAsyncStatement {
         }
     }
 
-    pub(crate) fn with_initial_response(self, response: ExecuteResponse) -> Self {
-        if self.session.transport().is_all_purpose_cluster() && response.status.state.is_terminal()
+    pub(crate) fn with_initial_response(mut self, response: ExecuteResponse) -> Self {
+        if self.session.transport().is_all_purpose_cluster()
+            && matches!(
+                response.status.state,
+                StatementState::Succeeded | StatementState::Closed
+            )
         {
             if response.status.state == StatementState::Closed {
                 self.closed.store(true, Ordering::Release);
             }
-            self.record_latest_status(response.status.clone(), Some(Arc::new(response)));
+            // The constructor already latched this status; seed its payload before sharing.
+            self.pending_result =
+                std::sync::Mutex::new(Some(PendingResult::new(Arc::new(response))));
         }
         self
     }
@@ -605,9 +611,9 @@ impl ExecutedAsyncStatement {
         else {
             return;
         };
+        // The first terminal APC snapshot owns the result, even if a later poll reports CLOSED.
         if self.session.transport().is_all_purpose_cluster()
-            && latest.state.is_terminal()
-            && !fresh.state.is_terminal()
+            && self.terminal_observed.load(Ordering::Acquire)
         {
             return;
         }
@@ -1105,7 +1111,7 @@ impl ExecutedAsyncStatement {
         let result = self
             .session
             .transport()
-            .completed_result(response.clone(), self.session_attribution)
+            .completed_result(response, self.session_attribution)
             .await
             .ok()??;
         let mut stream = ResultStream::from_reader(result.reader).await.ok()?;
@@ -1170,7 +1176,7 @@ impl ExecutedAsyncStatement {
         let result = self
             .session
             .transport()
-            .completed_result(Arc::unwrap_or_clone(response), self.session_attribution)
+            .completed_result(&response, self.session_attribution)
             .await
             .map_err(batch_error)?;
         self.check_read_validity()?;

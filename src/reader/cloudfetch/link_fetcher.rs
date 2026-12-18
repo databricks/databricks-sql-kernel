@@ -1178,7 +1178,7 @@ mod tests {
 
         async fn completed_result(
             &self,
-            _response: crate::client::ExecuteResponse,
+            _response: &crate::client::ExecuteResponse,
             _session_attribution: crate::client::SessionAttribution,
         ) -> Result<Option<ExecuteResult>> {
             unimplemented!("completed_result not used by the link-fetcher mock")

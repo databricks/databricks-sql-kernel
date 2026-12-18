@@ -143,7 +143,7 @@ fn target_paths_are_strict_and_errors_do_not_echo_input() {
         "/o/123/cluster-1",
         "sql/protocolv1/o/123/cluster-1",
         "/sql/protocolv1/o/123/cluster-1",
-        "/SQL/ProtocolV1/O/123/Cluster_1/",
+        "/SQL/ProtocolV1/O/123/Cluster_1",
         "O/123/Cluster_1",
     ] {
         let config = ConnectionConfig::from_http_path("example.invalid", path).unwrap();
@@ -154,6 +154,8 @@ fn target_paths_are_strict_and_errors_do_not_echo_input() {
         "/o//secret",
         "/o/123/",
         "/o/123/secret/extra",
+        "/o/123/cluster-1/",
+        "/SQL/ProtocolV1/O/123/Cluster_1/",
         "/o/123/secret?o=456",
         "/o/123/secret#fragment",
         "/cliservice",
@@ -179,14 +181,28 @@ fn target_paths_are_strict_and_errors_do_not_echo_input() {
 
 #[tokio::test]
 async fn deferred_builder_path_errors_preserve_structural_diagnostics() {
-    let error = Session::builder()
-        .http_path("example.invalid", "/o/123/sensitive/extra")
-        .open()
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidArgument);
-    assert_eq!(error.sql_state.as_deref(), Some("HY009"));
-    assert!(!error.message.contains("sensitive"));
+    let server = server().await;
+    for path in [
+        "/o/123/sensitive/extra",
+        "/o/123/cluster-1/",
+        "o/123/cluster-1/",
+        "/SQL/ProtocolV1/O/123/Cluster_1/",
+        "SQL/ProtocolV1/O/123/Cluster_1/",
+    ] {
+        let error = Session::builder()
+            .http_path(server.uri(), path)
+            .auth(AuthConfig::Pat {
+                token: "test-token".into(),
+                identity_federation_client_id: None,
+            })
+            .open()
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert_eq!(error.sql_state.as_deref(), Some("HY009"));
+        assert!(!error.message.contains("sensitive"));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1043,7 +1059,14 @@ async fn derived_readers_keep_initial_closed_rows_without_get_or_ownership_trans
 async fn overlapping_polls_cannot_overwrite_terminal_status_or_payload() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    for stale_state in ["PENDING", "RUNNING"] {
+    for stale_state in [
+        "PENDING",
+        "RUNNING",
+        "SUCCEEDED",
+        "CLOSED",
+        "FAILED",
+        "CANCELED",
+    ] {
         let server = server().await;
         let session = open(&server, true).await;
         execute_body(
