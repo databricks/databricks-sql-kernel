@@ -23,7 +23,6 @@ use arrow_schema::{DataType, Schema, SchemaRef};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -40,7 +39,21 @@ struct ColumnVector {
     )]
     null_mask: Option<Vec<u8>>,
     #[serde(flatten)]
-    vectors: HashMap<String, VectorValues>,
+    vectors: VectorArms,
+}
+
+/// Decode known value arms without interpreting unrelated server extensions as
+/// vectors. Only the arm carrying this column's values is needed by the client.
+#[derive(Debug, Clone, Deserialize)]
+struct VectorArms {
+    bool_values: Option<VectorValues>,
+    byte_values: Option<VectorValues>,
+    i16_values: Option<VectorValues>,
+    i32_values: Option<VectorValues>,
+    i64_values: Option<VectorValues>,
+    double_values: Option<VectorValues>,
+    string_values: Option<VectorValues>,
+    binary_values: Option<VectorValues>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,12 +112,24 @@ fn integer(value: &Value) -> Result<i64> {
 
 impl ColumnVector {
     fn decode(&self) -> Result<ArrayRef> {
-        if self.vectors.len() != 1 {
-            return Err(malformed(
-                "APC column vector must contain exactly one values arm",
-            ));
+        let mut arms = [
+            ("bool_values", &self.vectors.bool_values),
+            ("byte_values", &self.vectors.byte_values),
+            ("i16_values", &self.vectors.i16_values),
+            ("i32_values", &self.vectors.i32_values),
+            ("i64_values", &self.vectors.i64_values),
+            ("double_values", &self.vectors.double_values),
+            ("string_values", &self.vectors.string_values),
+            ("binary_values", &self.vectors.binary_values),
+        ]
+        .into_iter()
+        .filter_map(|(name, values)| values.as_ref().map(|values| (name, values)));
+        let (kind, vector) = arms
+            .next()
+            .ok_or_else(|| malformed("APC column vector is missing a supported values arm"))?;
+        if arms.next().is_some() {
+            return Err(malformed("APC column vector has ambiguous values arms"));
         }
-        let (kind, vector) = self.vectors.iter().next().expect("one values arm");
         let values = vector
             .values
             .iter()
@@ -131,7 +156,7 @@ impl ColumnVector {
                 Arc::new(<$array>::from(values)) as ArrayRef
             }};
         }
-        Ok(match kind.as_str() {
+        Ok(match kind {
             "bool_values" => primitive!(BooleanArray, |value: &Value| value
                 .as_bool()
                 .ok_or_else(|| malformed("invalid APC columnar boolean"))),
@@ -274,6 +299,89 @@ mod tests {
     use arrow_array::Array;
     use arrow_schema::Field;
     use serde_json::json;
+
+    #[test]
+    fn all_eight_vector_arms_preserve_values_and_lsb_null_masks() {
+        let cases: Vec<(&str, Value, ArrayRef)> = vec![
+            (
+                "bool_values",
+                json!(true),
+                Arc::new(BooleanArray::from(vec![true])),
+            ),
+            (
+                "byte_values",
+                json!(-128),
+                Arc::new(Int8Array::from(vec![-128])),
+            ),
+            (
+                "i16_values",
+                json!(-32768),
+                Arc::new(Int16Array::from(vec![-32768])),
+            ),
+            (
+                "i32_values",
+                json!(2147483647),
+                Arc::new(Int32Array::from(vec![i32::MAX])),
+            ),
+            (
+                "i64_values",
+                json!("9007199254740993"),
+                Arc::new(Int64Array::from(vec![9007199254740993])),
+            ),
+            (
+                "double_values",
+                json!(1.25),
+                Arc::new(Float64Array::from(vec![1.25])),
+            ),
+            (
+                "string_values",
+                json!("exact 🦀"),
+                Arc::new(StringArray::from(vec!["exact 🦀"])),
+            ),
+            (
+                "binary_values",
+                json!(STANDARD.encode([0, 255, 127])),
+                Arc::new(BinaryArray::from_vec(vec![&[0, 255, 127]])),
+            ),
+        ];
+        for (arm, value, expected) in cases {
+            for mask in [
+                None,
+                Some(vec![]),
+                Some(vec![0x82]),
+                Some(vec![0x82, 0, 255]),
+            ] {
+                let mut values = vec![value.clone(); 10];
+                let has_nulls = mask.as_ref().is_some_and(|mask| !mask.is_empty());
+                if has_nulls {
+                    values[1] = json!({"ignored":"placeholder"});
+                    values[7] = Value::Null;
+                }
+                let mut vector = json!({arm:{"values":values},
+                    "future_extension":true,"future_values":{"encoding":"unknown"}});
+                if let Some(mask) = mask {
+                    vector["null_mask"] = json!(STANDARD.encode(mask));
+                }
+                let decoded = serde_json::from_value::<ColumnVector>(vector)
+                    .unwrap()
+                    .decode()
+                    .unwrap();
+                assert_eq!(decoded.data_type(), expected.data_type(), "{arm}");
+                assert_eq!(decoded.len(), 10);
+                for row in 0..10 {
+                    if has_nulls && matches!(row, 1 | 7) {
+                        assert!(decoded.is_null(row), "{arm}: {row}");
+                    } else {
+                        assert_eq!(
+                            decoded.slice(row, 1).as_ref(),
+                            expected.as_ref(),
+                            "{arm}: {row}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn unparseable_timestamp_values_or_zones_are_data_loss() {

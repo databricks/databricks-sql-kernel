@@ -75,8 +75,8 @@ APC supports unbound SQL with multiple/compressed inline `ARROW_BATCH` batches,
 complete IPC streams, and genuine resultless commands. Manifest-only results
 start with a targeted chunk-zero/row-offset-zero fetch. Continuation uses server
 chunk indices and actual per-page row counts, never deprecated manifest totals
-or chunk lists. Scalar bindings, native arrays, and remote catalogs still return
-`HYC00`; unparseable result data or a missing schema needed for bare batches or
+or chunk lists. Scalar bindings and native arrays still return `HYC00`;
+unparseable result data or a missing schema needed for bare batches or
 columnar vectors return `DataLoss` with `HY000`. Self-contained Arrow streams
 use their embedded schema. Informational format labels, logical metadata, counts,
 and echoed positions do not override usable Arrow data. Resultless commands need
@@ -91,8 +91,18 @@ TIMESTAMP_NTZ, null timestamps, and Arrow results remain readable. Unparseable
 timestamps, unknown zone names, and ambiguous/nonexistent local instants fail
 with `DataLoss` rather than silently assuming UTC. CreateSession
 protocol negotiation remains separate from FAST session versions; neither missing
-negotiation nor V10 enables bound SQL or native batching in this increment. Local
-metadata remains available.
+negotiation nor V10 enables bound SQL or native batching in this increment.
+
+Existing remote catalog APIs are supported on APC. Metadata SHOW operations
+request `ARROW_STREAM` with operation/native-metadata headers and the fully-sync
+advisory. Procedure SELECTs request `ARROW_BATCH`, retain their operation header,
+and do not request native metadata. Responses can instead contain columnar
+vectors; the shared decoder handles all eight value arms and LSB-first null masks.
+Only `is_native_metadata_result=true` selects canonical native normalization;
+other results keep existing SQL reshaping after shared result post-processing.
+The kernel exposes the 23-column JDBC GetColumns schema; ODBC-specific projection
+remains the driver's responsibility. Local and typed-empty metadata stay local.
+
 Client-visible ODBC behavior also requires a matching driver consumer and
 server admission for its real identity; local tests do not establish admission.
 

@@ -133,12 +133,16 @@ fn normalize_native_metadata_batch(
     batch: &arrow_array::RecordBatch,
     schema: SchemaRef,
 ) -> Result<arrow_array::RecordBatch> {
-    if batch.num_columns() != schema.fields().len() {
-        return Err(Error::data_loss().message(format!(
-            "invalid Thrift-native metadata result: expected {} columns, found {}",
-            schema.fields().len(),
-            batch.num_columns()
-        )));
+    // The native contract is positional, but later servers may append fields.
+    // Require the columns we expose without rejecting unused trailing columns.
+    if batch.num_columns() < schema.fields().len() {
+        return Err(Error::data_loss()
+            .message(format!(
+                "invalid Thrift-native metadata result: expected {} columns, found {}",
+                schema.fields().len(),
+                batch.num_columns()
+            ))
+            .with_sql_state("HY000"));
     }
 
     let columns = batch
@@ -531,15 +535,6 @@ impl Metadata {
         Self { session }
     }
 
-    fn require_remote_catalogs(&self) -> Result<()> {
-        if self.session.transport().is_all_purpose_cluster() {
-            return Err(Error::not_implemented()
-                .message("APC remote catalogs are not supported")
-                .with_sql_state("HYC00"));
-        }
-        Ok(())
-    }
-
     fn metadata_telemetry(&self, operation_type: OperationType) -> MetadataTelemetryGuard {
         MetadataTelemetryGuard(Some(
             self.session
@@ -577,7 +572,6 @@ impl Metadata {
     }
 
     async fn current_catalog(&self) -> Result<String> {
-        self.require_remote_catalogs()?;
         let mut statement = Statement::new(Arc::clone(&self.session));
         statement.spec().sql("SELECT CURRENT_CATALOG()");
         let mut executed = statement.execute().await?;
@@ -619,7 +613,6 @@ impl Metadata {
     }
 
     async fn current_catalog_and_schema(&self) -> Result<(String, String)> {
-        self.require_remote_catalogs()?;
         let mut statement = Statement::new(Arc::clone(&self.session));
         statement.enable_abort_cleanup();
         statement
@@ -629,9 +622,9 @@ impl Metadata {
 
         let namespace = match executed.next_batch().await {
             Ok(Some(ResultBatch::Arrow(batch))) => (|| {
-                if batch.num_columns() != 2 || batch.num_rows() == 0 {
+                if batch.num_columns() < 2 || batch.num_rows() == 0 {
                     return Err(Error::data_loss()
-                        .message("Current catalog/schema returned no rows or unexpected columns"));
+                        .message("Current catalog/schema returned no rows or missing columns"));
                 }
                 let read_name = |index: usize, function: &str| -> Result<String> {
                     let names = batch
@@ -1841,7 +1834,7 @@ mod tests {
     }
 
     #[test]
-    fn native_metadata_rejects_unexpected_column_count() {
+    fn native_metadata_rejects_missing_required_columns() {
         let batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new(
                 "UPDATE_RULE",

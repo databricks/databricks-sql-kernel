@@ -147,6 +147,19 @@ impl ResultReaderFactory {
         response: &ExecuteResponse,
         session_attribution: SessionAttribution,
     ) -> Result<Box<dyn ResultReader + Send>> {
+        self.create_reader_with_manifest(statement_id, response, session_attribution)
+            .await
+            .map(|(reader, _)| reader)
+    }
+
+    /// Preserve metadata supplied by an APC's first targeted fetch, including
+    /// the native-metadata marker needed by the catalog reshaping layer.
+    pub(crate) async fn create_reader_with_manifest(
+        &self,
+        statement_id: &str,
+        response: &ExecuteResponse,
+        session_attribution: SessionAttribution,
+    ) -> Result<(Box<dyn ResultReader + Send>, Option<ResultManifest>)> {
         let (inner, manifest) = if self.transport()?.is_all_purpose_cluster() {
             self.create_apc_reader(statement_id, response, session_attribution)
                 .await?
@@ -156,10 +169,10 @@ impl ResultReaderFactory {
                 response.manifest.clone(),
             )
         };
-        Ok(Box::new(
+        let reader =
             ResultPostProcessor::new(inner, manifest.as_ref(), self.post_process_options.clone())
-                .await?,
-        ))
+                .await?;
+        Ok((Box::new(reader), manifest))
     }
 
     /// Pick the right concrete reader for `response`: CloudFetch,
