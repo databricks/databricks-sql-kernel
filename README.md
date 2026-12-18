@@ -81,9 +81,13 @@ columnar vectors return `DataLoss` with `HY000`. Self-contained Arrow streams
 use their embedded schema. Informational format labels, logical metadata, counts,
 and echoed positions do not override usable Arrow data. Resultless commands need
 no manifest or explicit modified-row count, and SQL size limits are left to the
-server. CreateSession protocol negotiation remains separate from FAST session versions;
-neither missing negotiation nor V10 enables bound SQL or native batching in this
-increment. Local metadata remains available.
+server. Columnar TIMESTAMP strings use the session's configured `TIMEZONE`
+(including named zones and fixed offsets), while TIMESTAMP_NTZ preserves its wall
+clock. Unparseable timestamps, unknown zones, and ambiguous/nonexistent local
+instants fail with `DataLoss` rather than silently assuming UTC. CreateSession
+protocol negotiation remains separate from FAST session versions; neither missing
+negotiation nor V10 enables bound SQL or native batching in this increment. Local
+metadata remains available.
 Client-visible ODBC behavior also requires a matching driver consumer and
 server admission for its real identity; local tests do not establish admission.
 

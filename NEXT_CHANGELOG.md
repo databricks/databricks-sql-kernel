@@ -56,6 +56,10 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Fixed
 
+- APC columnar TIMESTAMP strings use the configured session time zone, including
+  named zones and UTC/GMT-prefixed offsets; TIMESTAMP_NTZ keeps its wall clock.
+  Inline and external Arrow pages reconcile names and metadata before checking
+  value types against the cursor schema.
 - APC execution uses the Arrow payload's schema and row count without requiring
   exact informational metadata, a result-format echo, or a modified-row count for
   resultless commands. SQL size limits are enforced by the server.

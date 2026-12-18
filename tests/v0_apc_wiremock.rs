@@ -71,6 +71,15 @@ async fn open_with_results(
     http: HttpConfig,
     results: ResultConfig,
 ) -> Session {
+    open_with_timezone(server, http, results, "UTC").await
+}
+
+async fn open_with_timezone(
+    server: &MockServer,
+    http: HttpConfig,
+    results: ResultConfig,
+    timezone: &str,
+) -> Session {
     Session::builder()
         .connection(
             ConnectionConfig::from_http_path(server.uri(), "/sql/protocolv1/o/123/cluster-1")
@@ -84,7 +93,7 @@ async fn open_with_results(
         .http(http)
         .session_conf(std::collections::HashMap::from([(
             "TIMEZONE".into(),
-            "UTC".into(),
+            timezone.into(),
         )]))
         .open()
         .await
@@ -92,11 +101,24 @@ async fn open_with_results(
 }
 
 fn inline(values: Vec<Option<i64>>, format: &str, compressed: bool) -> Value {
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "value",
-        DataType::Int64,
-        true,
-    )]));
+    inline_with_schema(
+        values,
+        format,
+        compressed,
+        Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            true,
+        )])),
+    )
+}
+
+fn inline_with_schema(
+    values: Vec<Option<i64>>,
+    format: &str,
+    compressed: bool,
+    schema: Arc<Schema>,
+) -> Value {
     let rows = values.len();
     let batch =
         RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(values))]).unwrap();
@@ -155,8 +177,22 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
         for (compressed, columnar) in [(false, false), (true, false), (false, true), (true, true)] {
             let server = server().await;
             let session = open(&server, false).await;
-            let mut first = inline(vec![Some(7), None], "ARROW_BATCH", compressed);
-            let extra = inline(vec![Some(9)], "ARROW_BATCH", compressed);
+            let positional = Arc::new(Schema::new(vec![Field::new(
+                "col_0",
+                DataType::Int64,
+                true,
+            )
+            .with_metadata(std::collections::HashMap::from([(
+                "wire-only".into(),
+                "metadata".into(),
+            )]))]));
+            let mut first = inline_with_schema(
+                vec![Some(7), None],
+                "ARROW_BATCH",
+                compressed,
+                positional.clone(),
+            );
+            let extra = inline_with_schema(vec![Some(9)], "ARROW_BATCH", compressed, positional);
             first["result"]["arrow_batches"]
                 .as_array_mut()
                 .unwrap()
@@ -202,6 +238,12 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
                 .mount(&server)
                 .await;
             let mut last = inline(vec![Some(11)], "ARROW_BATCH", compressed);
+            if columnar {
+                // A nonempty columnar page can reuse the logical columns from
+                // the initial Arrow manifest without echoing any manifest.
+                last["result"] =
+                    json!({"columnar_data":{"columns":[{"i64_values":{"values":[11]}}]}});
+            }
             last["result"]["chunk_index"] = json!(13);
             last["result"]["row_offset"] = json!(3);
             Mock::given(method("GET"))
@@ -215,8 +257,11 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
             let mut statement = session.statement();
             statement.spec().sql("SELECT value");
             let mut executed = statement.execute().await.unwrap();
+            let schema = executed.schema();
+            assert_eq!(schema.field(0).name(), "value");
             let mut rows = Vec::new();
             while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+                assert_eq!(batch.schema(), schema);
                 rows.extend(
                     batch
                         .column(0)
@@ -409,6 +454,96 @@ async fn columnar_logical_decimal_date_and_float_are_materialized_without_ipc() 
 }
 
 #[tokio::test]
+async fn columnar_timestamps_use_session_timezone_on_initial_and_continuation_pages() {
+    use arrow_array::TimestampMicrosecondArray;
+
+    for (timezone, wall_time, utc_time) in [
+        (
+            "UTC+05:30",
+            "2026-12-17 12:34:56.123456",
+            "2026-12-17T07:04:56.123456Z",
+        ),
+        (
+            "America/Los_Angeles",
+            "2026-12-17 12:34:56.123456",
+            "2026-12-17T20:34:56.123456Z",
+        ),
+        (
+            "America/Los_Angeles",
+            "2026-07-17 12:34:56.123456",
+            "2026-07-17T19:34:56.123456Z",
+        ),
+    ] {
+        let server = server().await;
+        let session = open_with_timezone(
+            &server,
+            HttpConfig::default(),
+            ResultConfig::default(),
+            timezone,
+        )
+        .await;
+        let mut body = json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
+            "manifest":{"schema":{"columns":[
+                {"name":"instant","type_name":"TIMESTAMP","type_text":"TIMESTAMP","position":0},
+                {"name":"wall","type_name":"TIMESTAMP_NTZ","type_text":"TIMESTAMP_NTZ","position":1}]}},
+            "result":{"columnar_data":{"columns":[
+                {"string_values":{"values":[wall_time,"ignored"]},"null_mask":STANDARD.encode([2])},
+                {"string_values":{"values":[wall_time,"ignored"]},"null_mask":STANDARD.encode([2])}]}}});
+        let last = body["result"].clone();
+        body["result"]["next_chunk_index"] = json!(7);
+        execute_body(&server, body).await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/2.0/sql/statements/raw-statement/result/chunks/7",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(last))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let expected = chrono::DateTime::parse_from_rfc3339(utc_time)
+            .unwrap()
+            .timestamp_micros();
+        let naive = chrono::NaiveDateTime::parse_from_str(wall_time, "%Y-%m-%d %H:%M:%S%.f")
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT timestamp_vectors");
+        let mut executed = statement.execute().await.unwrap();
+        for _ in 0..2 {
+            let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
+                panic!("expected timestamp page")
+            };
+            for (column, value) in [(0, expected), (1, naive)] {
+                let values = batch
+                    .column(column)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap();
+                assert_eq!(
+                    values.value(0),
+                    value,
+                    "{timezone}, {wall_time}, column {column}"
+                );
+                assert!(values.is_null(1));
+            }
+            assert_eq!(
+                batch.column(0).data_type(),
+                &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("Etc/UTC".into()))
+            );
+            assert_eq!(
+                batch.column(1).data_type(),
+                &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None)
+            );
+        }
+        assert!(executed.next_batch().await.unwrap().is_none());
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
     for compressed in [false, true] {
         for manifest_only in [false, true] {
@@ -421,7 +556,20 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                 .into_iter()
                 .enumerate()
             {
-                let stream = inline(values.clone(), "ARROW_STREAM", compressed);
+                let stream = inline_with_schema(
+                    values.clone(),
+                    "ARROW_STREAM",
+                    compressed,
+                    Arc::new(Schema::new(vec![Field::new(
+                        "col_0",
+                        DataType::Int64,
+                        true,
+                    )
+                    .with_metadata(std::collections::HashMap::from([(
+                        "wire".into(),
+                        index.to_string(),
+                    )]))])),
+                );
                 let bytes = STANDARD
                     .decode(stream["result"]["attachment"].as_str().unwrap())
                     .unwrap();
@@ -460,7 +608,8 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                 ))
                 .respond_with(
                     ResponseTemplate::new(200)
-                        .set_body_json(json!({"external_links":[links[2].clone()]})),
+                        .set_body_json(json!({"manifest":{"format":"FUTURE_ARROW_FORMAT"},
+                            "external_links":[links[2].clone()]})),
                 )
                 .expect(1)
                 .mount(&server)
@@ -468,8 +617,11 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
             let mut statement = session.statement();
             statement.spec().sql("SELECT external_values");
             let mut executed = statement.execute().await.unwrap();
+            let schema = executed.schema();
+            assert_eq!(schema.field(0).name(), "value");
             let mut rows = Vec::new();
             while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+                assert_eq!(batch.schema(), schema);
                 rows.extend(
                     batch
                         .column(0)

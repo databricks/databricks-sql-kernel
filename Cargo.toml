@@ -52,7 +52,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # `FFI_ArrowSchema`, `to_ffi`) used by the C ABI's result-stream export
 # (`src/ffi/result.rs`) so ODBC / Go consumers can pull result batches
 # across the boundary without re-encoding.
-arrow-array = { version = "59", features = ["ffi"] }
+arrow-array = { version = "59", features = ["ffi", "chrono-tz"] }
 arrow-buffer = "59"
 arrow-cast = "59"
 arrow-ord = "59"

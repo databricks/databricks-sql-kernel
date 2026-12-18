@@ -31,7 +31,6 @@ pub(super) struct ApcExternalFetcher {
     client: Arc<dyn Transport>,
     statement_id: String,
     session_attribution: SessionAttribution,
-    schema: arrow_schema::SchemaRef,
     compression: crate::types::sea::CompressionCodec,
     // Serialize metadata RPCs and their cache updates for this one cursor.
     // Downloads do not take this lock. Refresh callers retain their existing
@@ -92,7 +91,6 @@ impl ApcExternalFetcher {
         statement_id: String,
         session_attribution: SessionAttribution,
         links: Vec<CloudFetchLink>,
-        schema: arrow_schema::SchemaRef,
         compression: crate::types::sea::CompressionCodec,
     ) -> Result<Self> {
         let mut state = State {
@@ -105,7 +103,6 @@ impl ApcExternalFetcher {
             client,
             statement_id,
             session_attribution,
-            schema,
             compression,
             state: Mutex::new(state),
         })
@@ -117,16 +114,14 @@ impl ApcExternalFetcher {
             .apc_result_page(&self.statement_id, index, offset, self.session_attribution)
             .await?;
         if let Some(manifest) = manifest {
-            let schema = super::apc::physical_schema(&manifest)?;
-            if !schema
-                .fields()
-                .iter()
-                .map(|field| field.data_type())
-                .eq(self.schema.fields().iter().map(|field| field.data_type()))
-                || super::apc::compression(&manifest) != self.compression
+            // The downloader checks the actual IPC value types. A page need
+            // not repeat a manifest schema or codec, but a changed codec would
+            // require a different decoder for its signed links.
+            if manifest.result_compression.is_some()
+                && super::apc::compression(&manifest) != self.compression
             {
                 return Err(malformed(
-                    "APC external continuation changed its schema or compression",
+                    "APC external continuation changed its compression",
                 ));
             }
         }

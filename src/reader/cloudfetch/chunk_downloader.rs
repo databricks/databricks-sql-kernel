@@ -156,7 +156,7 @@ impl ChunkDownloader {
         }
 
         // Parse Arrow IPC data
-        let batches = parse_arrow_ipc(&bytes, self.compression).map_err(|error| {
+        let mut batches = parse_arrow_ipc(&bytes, self.compression).map_err(|error| {
             if self.apc_schema.is_some() {
                 Error::data_loss()
                     .message("invalid APC external Arrow stream")
@@ -170,15 +170,24 @@ impl ChunkDownloader {
                 .iter()
                 .map(|batch| batch.num_rows() as i64)
                 .sum::<i64>();
-            if batches.is_empty()
-                || rows != link.row_count
-                || batches
-                    .iter()
-                    .any(|batch| batch.schema().as_ref() != schema.as_ref())
-            {
+            if batches.is_empty() || rows != link.row_count {
                 return Err(Error::data_loss()
-                    .message("APC external payload disagrees with its schema or row count")
+                    .message("APC external payload disagrees with its row count")
                     .with_sql_state("HY000"));
+            }
+            for batch in &mut batches {
+                // Names and metadata are not a physical value-type contract.
+                // Reuse the cursor's schema, just as inline continuations do.
+                *batch = RecordBatch::try_new_with_options(
+                    schema.clone(),
+                    batch.columns().to_vec(),
+                    &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+                )
+                .map_err(|_| {
+                    Error::data_loss()
+                        .message("APC external payload changed its value types")
+                        .with_sql_state("HY000")
+                })?;
             }
         }
 

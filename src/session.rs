@@ -476,6 +476,16 @@ impl Session {
             result_to_post_process_options(&config.result),
             geospatial_result_representation,
             runtime_handle.clone(),
+        )
+        .with_session_time_zone(
+            config
+                .session_conf
+                .iter()
+                .find(|(key, _)| {
+                    key.eq_ignore_ascii_case("TIMEZONE")
+                        || key.eq_ignore_ascii_case("spark.sql.session.timeZone")
+                })
+                .map(|(_, value)| value.as_str()),
         );
         sea.set_reader_factory(reader_factory, runtime_handle.clone());
         let statement_cleanup = StatementCleanupManager::default();

@@ -244,13 +244,19 @@ impl From<ApcResultManifest> for crate::types::sea::ResultManifest {
             // Logical metadata is a hint, not a prerequisite for decoding Arrow.
             schema: manifest
                 .schema
-                .map(|schema| {
+                .map(|mut schema| {
                     let has_columns = schema["column_count"]
                         .as_i64()
                         .is_some_and(|count| count > 0)
                         || schema["columns"]
                             .as_array()
                             .is_some_and(|columns| !columns.is_empty());
+                    if let Some(columns) = schema["columns"].as_array() {
+                        // The vector decoder needs the columns, not a matching
+                        // (or even present) informational column_count.
+                        let count = columns.len();
+                        schema["column_count"] = serde_json::json!(count);
+                    }
                     serde_json::from_value(schema).unwrap_or(crate::types::sea::ResultSchema {
                         column_count: i32::from(has_columns),
                         columns: Vec::new(),
