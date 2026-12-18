@@ -11,11 +11,13 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
-- URL-selected all-purpose cluster SEA sessions with unbound execution and one
-  uncompressed inline Arrow batch or a genuine resultless command. APC continuation,
-  multiple/compressed batches, external results, bound parameters, native arrays,
-  and remote catalogs fail explicitly.
-  Deprecated APC totals never hide or truncate decoded rows.
+- URL-selected all-purpose cluster SEA sessions with unbound execution, multiple
+  compressed inline Arrow batches, Arrow streams, logical-schema columnar results,
+  external complete IPC streams, targeted continuation/first fetch, and genuine
+  resultless commands. Bound parameters, native arrays, and remote catalogs still
+  fail explicitly. Deprecated APC totals never hide or truncate decoded rows.
+  Inline payload windows include the consumer, queue, and fetch/decode in flight;
+  existing CloudFetch download, compression, retry, and refresh policy is retained.
 - **C ABI:** `kernel_session_is_all_purpose_cluster` reports the frozen target
   kind after session open without a server request. Existing result interfaces
   and warehouse routing are unchanged.
@@ -54,6 +56,14 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Fixed
 
+- APC columnar TIMESTAMP strings use the configured session time zone, including
+  named zones and UTC/GMT-prefixed offsets; TIMEZONE deterministically precedes
+  the Spark alias. Existing cursors retain their zone; after session-changing SQL,
+  new columnar TIMESTAMPs fail explicitly when the effective zone is unknown.
+  TIMESTAMP_NTZ keeps its wall clock. Partial page manifests retain omitted codecs
+  and schemas; schema-only external streams accept a declared zero row count.
+  Inline and external Arrow pages reconcile names and metadata before checking
+  value types against the cursor schema.
 - APC execution uses the Arrow payload's schema and row count without requiring
   exact informational metadata, a result-format echo, or a modified-row count for
   resultless commands. SQL size limits are enforced by the server.
@@ -61,6 +71,12 @@ changes go in their respective binding's NEXT_CHANGELOG.
   materializing retained results avoids an extra payload copy.
 - Feature-flag cache keys retain the APC workspace org ID without adding its
   SEA-only routing header to connector-service requests.
+- APC external payloads must match each link's declared row count, which supplies
+  subsequent fetch offsets. Only the final link's continuation is needed for a
+  page. Out-of-range signed columnar bytes fail instead of wrapping. Warehouse
+  look-ahead trimming is unchanged.
+- CloudFetch rejects stale scheduler claims when a late link page repopulates an
+  already-consumed chunk, preventing duplicate successful storage downloads.
 
 - Metadata calls close their server statements when they fail after the
   statement starts or when they are abandoned, including wildcard fan-out

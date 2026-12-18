@@ -37,20 +37,20 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 #[derive(Clone, Copy, PartialEq)]
 enum SqlParserState {
     Normal,
-    InSingleQuote,
-    InDoubleQuote,
+    InSingleQuote { raw: bool },
+    InDoubleQuote { raw: bool },
     InBacktickQuote,
     InLineComment,
     InBlockComment,
 }
 
-/// Walk a SQL string with a state machine, calling `on_marker` for each `?`
-/// found in normal context (outside string literals and comments).
-fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize)) {
+/// Walk SQL outside literals/comments, reporting markers, words and semicolons.
+fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize), mut on_word: impl FnMut(&str)) {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut state = SqlParserState::Normal;
+    let mut block_depth = 0;
 
     while i < len {
         match state {
@@ -59,10 +59,10 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize)) {
                     on_marker(i);
                     i += 1;
                 } else if bytes[i] == b'\'' {
-                    state = SqlParserState::InSingleQuote;
+                    state = SqlParserState::InSingleQuote { raw: false };
                     i += 1;
                 } else if bytes[i] == b'"' {
-                    state = SqlParserState::InDoubleQuote;
+                    state = SqlParserState::InDoubleQuote { raw: false };
                     i += 1;
                 } else if bytes[i] == b'`' {
                     state = SqlParserState::InBacktickQuote;
@@ -72,13 +72,38 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize)) {
                     i += 2;
                 } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
                     state = SqlParserState::InBlockComment;
+                    block_depth = 1;
                     i += 2;
+                } else if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                    let start = i;
+                    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    let word = &sql[start..i];
+                    if word.eq_ignore_ascii_case("r") && i < len && matches!(bytes[i], b'\'' | b'"')
+                    {
+                        // Spark's r/R prefix disables backslash escapes, for
+                        // either quote style. Only a standalone prefix counts.
+                        state = if bytes[i] == b'\'' {
+                            SqlParserState::InSingleQuote { raw: true }
+                        } else {
+                            SqlParserState::InDoubleQuote { raw: true }
+                        };
+                        i += 1;
+                    } else {
+                        on_word(word);
+                    }
                 } else {
+                    if bytes[i] == b';' {
+                        on_word(";");
+                    }
                     i += 1;
                 }
             }
-            SqlParserState::InSingleQuote => {
-                if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
+            SqlParserState::InSingleQuote { raw } => {
+                if !raw && i + 1 < len && bytes[i] == b'\\' {
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
                     // Escaped single quote ('')
                     i += 2;
                 } else if bytes[i] == b'\'' {
@@ -88,8 +113,10 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize)) {
                     i += 1;
                 }
             }
-            SqlParserState::InDoubleQuote => {
-                if i + 1 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' {
+            SqlParserState::InDoubleQuote { raw } => {
+                if !raw && i + 1 < len && bytes[i] == b'\\' {
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' {
                     // Escaped double quote ("")
                     i += 2;
                 } else if bytes[i] == b'"' {
@@ -108,14 +135,20 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize)) {
                 }
             }
             SqlParserState::InLineComment => {
-                if bytes[i] == b'\n' {
+                if matches!(bytes[i], b'\n' | b'\r') {
                     state = SqlParserState::Normal;
                 }
                 i += 1;
             }
             SqlParserState::InBlockComment => {
-                if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    state = SqlParserState::Normal;
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    if block_depth == 0 {
+                        state = SqlParserState::Normal;
+                    }
                     i += 2;
                 } else {
                     i += 1;
@@ -125,11 +158,38 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize)) {
     }
 }
 
+/// Whether SQL may change session configuration. Do not interpret assignments:
+/// scripts, procedures, LOCAL, expressions and failed/abandoned requests can all
+/// leave the effective timezone unknown. The server still validates the SQL.
+pub(crate) fn may_change_session_config(sql: &str) -> bool {
+    let mut first = true;
+    let mut may_change = false;
+    walk_sql(
+        sql,
+        |_| {},
+        |word| {
+            if word.eq_ignore_ascii_case("BEGIN") {
+                // Compound statements can have a leading label.
+                may_change = true;
+            }
+            if word == ";" {
+                first = true;
+            } else if first {
+                may_change |= ["SET", "RESET", "BEGIN", "CALL", "EXECUTE"]
+                    .iter()
+                    .any(|keyword| word.eq_ignore_ascii_case(keyword));
+                first = false;
+            }
+        },
+    );
+    may_change
+}
+
 /// Count parameter markers (`?`) in a SQL string, ignoring those inside
 /// string literals (`'...'`) and comments (`--`, `/* */`).
 pub fn count_parameter_markers(sql: &str) -> usize {
     let mut count = 0;
-    walk_sql(sql, |_| count += 1);
+    walk_sql(sql, |_| count += 1, |_| {});
     count
 }
 
@@ -141,7 +201,7 @@ pub fn count_parameter_markers(sql: &str) -> usize {
 pub fn replace_parameter_markers_with_literals(sql: &str) -> String {
     // Collect marker positions
     let mut positions = Vec::new();
-    walk_sql(sql, |pos| positions.push(pos));
+    walk_sql(sql, |pos| positions.push(pos), |_| {});
 
     if positions.is_empty() {
         return sql.to_string();
@@ -641,6 +701,52 @@ mod tests {
     use std::sync::Arc;
 
     // --- SQL parser tests ---
+
+    #[test]
+    fn detects_session_changing_commands_without_interpreting_assignments() {
+        for sql in [
+            "SET TIME ZONE 'America/Los_Angeles'",
+            "-- config\n set/* comment */timezone = UTC",
+            "-- config\rSET TIME ZONE LOCAL",
+            "SELECT 'escaped\\' quote'; SET TIME ZONE LOCAL",
+            "/* outer /* inner */ still comment */ SET TIME ZONE LOCAL",
+            "label: BEGIN SET TIME ZONE LOCAL; END",
+            "RESET spark.sql.session.timeZone",
+            "BEGIN SELECT 1; END",
+            "CALL change_config()",
+            "EXECUTE IMMEDIATE variable",
+            "SELECT 1; SET TIME ZONE LOCAL",
+        ] {
+            assert!(may_change_session_config(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 'SET TIME ZONE LOCAL; RESET'",
+            "SELECT \"SET\", `RESET` FROM t",
+            "/* SET TIME ZONE LOCAL */ SELECT 1 -- RESET",
+            "UPDATE t SET value = 1",
+            "SELECT asset, offset FROM t",
+        ] {
+            assert!(!may_change_session_config(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn raw_literals_do_not_hide_following_markers_or_session_changes() {
+        for literal in [r"r'\'", r"R'\'", r#"r"\""#, r#"R"\""#] {
+            let sql = format!("SELECT {literal}, ?; SET TIME ZONE LOCAL");
+            assert_eq!(count_parameter_markers(&sql), 1, "{sql}");
+            assert_eq!(
+                replace_parameter_markers_with_literals(&sql),
+                format!("SELECT {literal}, '?'; SET TIME ZONE LOCAL")
+            );
+            assert!(may_change_session_config(&sql), "{sql}");
+        }
+        for sql in [r"SELECT r'?; SET TIME ZONE LOCAL'", r#"SELECT R"?; RESET""#] {
+            assert_eq!(count_parameter_markers(sql), 0, "{sql}");
+            assert_eq!(replace_parameter_markers_with_literals(sql), sql);
+            assert!(!may_change_session_config(sql), "{sql}");
+        }
+    }
 
     #[test]
     fn test_count_simple() {

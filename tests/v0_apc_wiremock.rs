@@ -31,6 +31,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TARGET_KEY: &str = "backend_compute.all_purpose_cluster_compute.cluster_id";
 
+async fn storage_server() -> MockServer {
+    // Pooled SEA listeners can receive delayed cleanup after being reused as storage.
+    MockServer::builder().start().await
+}
+
 async fn server() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -58,6 +63,23 @@ async fn open(server: &MockServer, download: bool) -> Session {
 async fn open_with_http(server: &MockServer, download: bool, http: HttpConfig) -> Session {
     let mut results = ResultConfig::default();
     results.cloudfetch_enabled = download;
+    open_with_results(server, http, results).await
+}
+
+async fn open_with_results(
+    server: &MockServer,
+    http: HttpConfig,
+    results: ResultConfig,
+) -> Session {
+    open_with_timezone(server, http, results, Some("UTC")).await
+}
+
+async fn open_with_timezone(
+    server: &MockServer,
+    http: HttpConfig,
+    results: ResultConfig,
+    timezone: Option<&str>,
+) -> Session {
     Session::builder()
         .connection(
             ConnectionConfig::from_http_path(server.uri(), "/sql/protocolv1/o/123/cluster-1")
@@ -69,21 +91,36 @@ async fn open_with_http(server: &MockServer, download: bool, http: HttpConfig) -
         })
         .result(results)
         .http(http)
-        .session_conf(std::collections::HashMap::from([(
-            "TIMEZONE".into(),
-            "UTC".into(),
-        )]))
+        .session_conf(
+            timezone
+                .into_iter()
+                .map(|zone| ("TIMEZONE".into(), zone.into()))
+                .collect(),
+        )
         .open()
         .await
         .unwrap()
 }
 
 fn inline(values: Vec<Option<i64>>, format: &str, compressed: bool) -> Value {
-    let schema = Arc::new(Schema::new(vec![Field::new(
-        "value",
-        DataType::Int64,
-        true,
-    )]));
+    inline_with_schema(
+        values,
+        format,
+        compressed,
+        Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            true,
+        )])),
+    )
+}
+
+fn inline_with_schema(
+    values: Vec<Option<i64>>,
+    format: &str,
+    compressed: bool,
+    schema: Arc<Schema>,
+) -> Value {
     let rows = values.len();
     let batch =
         RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(values))]).unwrap();
@@ -136,6 +173,1572 @@ async fn execute_body(server: &MockServer, body: Value) {
         .await;
 }
 
+#[tokio::test]
+async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
+    for manifest_only in [false, true] {
+        for (compressed, columnar) in [(false, false), (true, false), (false, true), (true, true)] {
+            let server = server().await;
+            let session = open(&server, false).await;
+            let positional = Arc::new(Schema::new(vec![Field::new(
+                "col_0",
+                DataType::Int64,
+                true,
+            )
+            .with_metadata(std::collections::HashMap::from([(
+                "wire-only".into(),
+                "metadata".into(),
+            )]))]));
+            let mut first = inline_with_schema(
+                vec![Some(7), None],
+                "ARROW_BATCH",
+                compressed,
+                positional.clone(),
+            );
+            let extra = inline_with_schema(vec![Some(9)], "ARROW_BATCH", compressed, positional);
+            first["result"]["arrow_batches"]
+                .as_array_mut()
+                .unwrap()
+                .push(extra["result"]["arrow_batches"][0].clone());
+            first["result"]["row_count"] = json!(3);
+            first["result"]["next_chunk_index"] = json!(7);
+            first["manifest"]["total_chunk_count"] = json!(0);
+            first["manifest"]["total_row_count"] = json!(1);
+            first["manifest"]["chunks"] = json!([]);
+            let mut terminal = first.clone();
+            if manifest_only {
+                terminal.as_object_mut().unwrap().remove("result");
+                let mut page = first["result"].clone();
+                page["manifest"] = first["manifest"].clone();
+                // Logical columns may arrive only with the first targeted page.
+                terminal["manifest"]["schema"] = json!({"column_count":1});
+                Mock::given(method("GET"))
+                    .and(path(
+                        "/api/2.0/sql/statements/raw-statement/result/chunks/0",
+                    ))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            execute_body(&server, terminal).await;
+            let mut zero = inline(vec![], "ARROW_STREAM", compressed);
+            if columnar {
+                zero["manifest"]["format"] = json!("COLUMN_BASED_SET");
+                zero["manifest"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("arrow_schema");
+                zero["result"].as_object_mut().unwrap().remove("attachment");
+                zero["result"]["columnar_data"] = json!({"columns":[{"i64_values":{"values":[]}}]});
+            }
+            zero["result"]["chunk_index"] = json!(7);
+            zero["result"]["row_offset"] = json!(3);
+            zero["result"]["next_chunk_index"] = json!(13);
+            // A page can update its format without repeating the codec or schemas.
+            zero["result"]["manifest"] = json!({"format":zero["manifest"]["format"],
+                "schema":{"column_count":1}});
+            Mock::given(method("GET"))
+                .and(path(
+                    "/api/2.0/sql/statements/raw-statement/result/chunks/7",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(zero["result"].clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut last = inline(vec![Some(11)], "ARROW_BATCH", compressed);
+            if columnar {
+                // A nonempty columnar page can reuse the logical columns from
+                // the initial Arrow manifest without echoing any manifest.
+                last["result"] =
+                    json!({"columnar_data":{"columns":[{"i64_values":{"values":[11]}}]}});
+            }
+            last["result"]["chunk_index"] = json!(13);
+            last["result"]["row_offset"] = json!(3);
+            Mock::given(method("GET"))
+                .and(path(
+                    "/api/2.0/sql/statements/raw-statement/result/chunks/13",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(last["result"].clone()))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT value");
+            let mut executed = statement.execute().await.unwrap();
+            let schema = executed.schema();
+            assert_eq!(schema.field(0).name(), "value");
+            for key in ["databricks.type_name", "databricks.type_text"] {
+                assert_eq!(schema.field(0).metadata().get(key).unwrap(), "BIGINT");
+            }
+            let mut rows = Vec::new();
+            while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+                assert_eq!(batch.schema(), schema);
+                rows.extend(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter(),
+                );
+            }
+            assert_eq!(rows, vec![Some(7), None, Some(9), Some(11)]);
+            executed.close().await.unwrap();
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.method.as_str() == "POST"
+                        && r.url.path() == "/api/2.0/sql/statements")
+                    .count(),
+                1
+            );
+            for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
+                assert!(request.body.is_empty());
+                assert_eq!(request.headers.get("x-databricks-org-id").unwrap(), "123");
+                let query = request
+                    .url
+                    .query_pairs()
+                    .collect::<std::collections::HashMap<_, _>>();
+                assert_eq!(query.get(TARGET_KEY).unwrap(), "cluster-1");
+                assert_eq!(
+                    query.get("row_offset").unwrap(),
+                    if request.url.path().ends_with("/0") {
+                        "0"
+                    } else {
+                        "3"
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn columnar_vectors_use_logical_schema_and_lsb_null_masks() {
+    let arms = [
+        ("BOOLEAN", "bool_values", json!(true)),
+        ("TINYINT", "byte_values", json!(-7)),
+        ("SMALLINT", "i16_values", json!(-1234)),
+        ("INT", "i32_values", json!(123456)),
+        ("BIGINT", "i64_values", json!("9007199254740993")),
+        ("DOUBLE", "double_values", json!(1.25)),
+        ("STRING", "string_values", json!("exact")),
+        (
+            "BINARY",
+            "binary_values",
+            json!(STANDARD.encode([0, 255, 127])),
+        ),
+    ];
+    for mask in [None, Some(vec![0x82]), Some(vec![0x82, 0, 255])] {
+        let server = server().await;
+        let session = open(&server, false).await;
+        let columns = arms.iter().enumerate().map(|(position, (kind, _, _))|
+            json!({"name":format!("c{position}"), "type_name":kind, "type_text":kind, "position":position}))
+            .collect::<Vec<_>>();
+        let vectors = arms
+            .iter()
+            .map(|(_, arm, value)| {
+                let mut values = vec![value.clone(); 10];
+                if mask.is_some() {
+                    values[1] = json!({"ignored":"placeholder"});
+                    values[7] = Value::Null;
+                }
+                let mut vector = json!({(*arm):{"values":values}});
+                if let Some(ref mask) = mask {
+                    vector["null_mask"] = json!(STANDARD.encode(mask));
+                }
+                vector
+            })
+            .collect::<Vec<_>>();
+        execute_body(
+            &server,
+            json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
+            "manifest":{"format":"COLUMN_BASED_SET", "schema":{"column_count":8,"columns":columns},
+                "total_chunk_count":0,"total_row_count":0},
+            "result":{"columnar_data":{"columns":vectors},"row_count":10}}),
+        )
+        .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT vectors");
+        let mut executed = statement.execute().await.unwrap();
+        let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
+            panic!("expected batch")
+        };
+        assert_eq!(batch.num_rows(), 10);
+        assert_eq!(
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.data_type().clone())
+                .collect::<Vec<_>>(),
+            vec![
+                DataType::Boolean,
+                DataType::Int8,
+                DataType::Int16,
+                DataType::Int32,
+                DataType::Int64,
+                DataType::Float64,
+                DataType::Utf8,
+                DataType::Binary
+            ]
+        );
+        for column in batch.columns() {
+            assert_eq!(column.null_count(), if mask.is_some() { 2 } else { 0 });
+            assert_eq!(column.is_null(1), mask.is_some());
+            assert!(!column.is_null(8));
+            assert!(!column.is_null(9));
+        }
+        assert_eq!(
+            batch
+                .column(4)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            9007199254740993
+        );
+        assert_eq!(
+            batch
+                .column(7)
+                .as_any()
+                .downcast_ref::<arrow_array::BinaryArray>()
+                .unwrap()
+                .value(0),
+            &[0, 255, 127]
+        );
+        assert_eq!(
+            batch
+                .column(6)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap()
+                .value(0),
+            "exact"
+        );
+        assert!(executed.next_batch().await.unwrap().is_none());
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn columnar_logical_decimal_date_and_float_are_materialized_without_ipc() {
+    let server = server().await;
+    let session = open(&server, false).await;
+    execute_body(
+        &server,
+        json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
+        "manifest":{"format":"COLUMN_BASED_SET","schema":{"column_count":3,"columns":[
+            {"name":"d","type_name":"DECIMAL","type_text":"DECIMAL(10,2)","position":0},
+            {"name":"day","type_name":"DATE","type_text":"DATE","position":1},
+            {"name":"f","type_name":"FLOAT","type_text":"FLOAT","position":2}]}},
+        "result":{"columnar_data":{"columns":[{"string_values":{"values":["1234.56"]}},
+            {"string_values":{"values":["2026-12-17"]}},{"double_values":{"values":[1.25]}}]}}}),
+    )
+    .await;
+    let mut statement = session.statement();
+    statement.spec().sql("SELECT typed_vectors");
+    let mut executed = statement.execute().await.unwrap();
+    let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
+        panic!("expected batch")
+    };
+    assert_eq!(batch.column(0).data_type(), &DataType::Decimal128(10, 2));
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Decimal128Array>()
+            .unwrap()
+            .value(0),
+        123456
+    );
+    assert_eq!(batch.column(1).data_type(), &DataType::Date32);
+    assert_eq!(batch.column(2).data_type(), &DataType::Float32);
+    executed.close().await.unwrap();
+    statement.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn columnar_timestamps_use_session_timezone_on_initial_and_continuation_pages() {
+    use arrow_array::TimestampMicrosecondArray;
+
+    for (timezone, wall_time, utc_time) in [
+        (
+            "UTC+05:30",
+            "2026-12-17 12:34:56.123456",
+            "2026-12-17T07:04:56.123456Z",
+        ),
+        (
+            "America/Los_Angeles",
+            "2026-12-17 12:34:56.123456",
+            "2026-12-17T20:34:56.123456Z",
+        ),
+        (
+            "America/Los_Angeles",
+            "2026-07-17 12:34:56.123456",
+            "2026-07-17T19:34:56.123456Z",
+        ),
+    ] {
+        let server = server().await;
+        let session = open_with_timezone(
+            &server,
+            HttpConfig::default(),
+            ResultConfig::default(),
+            Some(timezone),
+        )
+        .await;
+        let mut body = json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
+            "manifest":{"schema":{"columns":[
+                {"name":"instant","type_name":"TIMESTAMP","type_text":"TIMESTAMP","position":0},
+                {"name":"wall","type_name":"TIMESTAMP_NTZ","type_text":"TIMESTAMP_NTZ","position":1}]}},
+            "result":{"columnar_data":{"columns":[
+                {"string_values":{"values":[wall_time,"ignored"]},"null_mask":STANDARD.encode([2])},
+                {"string_values":{"values":[wall_time,"ignored"]},"null_mask":STANDARD.encode([2])}]}}});
+        let last = body["result"].clone();
+        body["result"]["next_chunk_index"] = json!(7);
+        execute_body(&server, body).await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/2.0/sql/statements/raw-statement/result/chunks/7",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(last))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let expected = chrono::DateTime::parse_from_rfc3339(utc_time)
+            .unwrap()
+            .timestamp_micros();
+        let naive = chrono::NaiveDateTime::parse_from_str(wall_time, "%Y-%m-%d %H:%M:%S%.f")
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT timestamp_vectors");
+        let mut executed = statement.execute().await.unwrap();
+        for _ in 0..2 {
+            let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
+                panic!("expected timestamp page")
+            };
+            for (column, value) in [(0, expected), (1, naive)] {
+                let values = batch
+                    .column(column)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap();
+                assert_eq!(
+                    values.value(0),
+                    value,
+                    "{timezone}, {wall_time}, column {column}"
+                );
+                assert!(values.is_null(1));
+            }
+            assert_eq!(
+                batch.column(0).data_type(),
+                &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("Etc/UTC".into()))
+            );
+            assert_eq!(
+                batch.column(1).data_type(),
+                &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None)
+            );
+        }
+        assert!(executed.next_batch().await.unwrap().is_none());
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn columnar_timestamps_without_a_configured_zone_do_not_assume_utc() {
+    use arrow_array::TimestampMicrosecondArray;
+
+    for (type_name, is_null) in [
+        ("TIMESTAMP", false),
+        ("TIMESTAMP_NTZ", false),
+        ("TIMESTAMP", true),
+    ] {
+        let server = server().await;
+        let session = open_with_timezone(
+            &server,
+            HttpConfig::default(),
+            ResultConfig::default(),
+            None,
+        )
+        .await;
+        execute_body(
+            &server,
+            json!({
+                "statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
+                "manifest":{"schema":{"columns":[
+                    {"name":"t", "type_name":type_name, "type_text":type_name, "position":0}]}},
+                "result":{"columnar_data":{"columns":[{
+                    "string_values":{"values":["1970-01-01 00:00:00"]},
+                    "null_mask":STANDARD.encode([u8::from(is_null)])}]}}
+            }),
+        )
+        .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT timestamp_value");
+        let result = statement.execute().await;
+        if type_name == "TIMESTAMP" && !is_null {
+            let error = result.err().expect("the server's default zone is unknown");
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
+            assert!(error.message.contains("session time zone"));
+        } else {
+            let mut executed = result.unwrap();
+            let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
+                panic!("expected timestamp batch")
+            };
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap();
+            assert_eq!(values.is_null(0), is_null);
+            if !is_null {
+                assert_eq!(values.value(0), 0);
+            }
+            assert!(executed.next_batch().await.unwrap().is_none());
+            executed.close().await.unwrap();
+        }
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn columnar_timestamps_do_not_guess_the_zone_after_session_sql_changes() {
+    use arrow_array::TimestampMicrosecondArray;
+    use wiremock::matchers::body_partial_json;
+
+    for (sql, state) in [
+        "SET TIME ZONE 'America/Los_Angeles'",
+        "set timezone = America/Los_Angeles",
+        "SET spark.sql.session.timeZone=America/Los_Angeles",
+        "/* config */ SET/* comment */TIME ZONE LOCAL",
+        "/* outer /* inner */ still comment */ SET TIME ZONE LOCAL",
+        "RESET",
+        "EXECUTE IMMEDIATE 'SET TIME ZONE LOCAL'",
+        r"SELECT r'\'; SET TIME ZONE LOCAL",
+        r#"SELECT R"\"; RESET"#,
+    ]
+    .into_iter()
+    .map(|sql| (sql, "SUCCEEDED"))
+    .chain(
+        ["PENDING", "RUNNING", "FAILED", "CANCELED"]
+            .map(|state| ("SET TIME ZONE 'America/Los_Angeles'", state)),
+    ) {
+        let server = server().await;
+        let mut results = ResultConfig::default();
+        results.cloudfetch_enabled = false;
+        // Hold the continuation until after the session change, so prefetch
+        // cannot accidentally make the cursor's timezone snapshot test pass.
+        results.inline_max_chunks_in_memory = 1;
+        let session = open_with_results(&server, HttpConfig::default(), results).await;
+        let body = json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
+            "manifest":{"schema":{"columns":[
+                {"name":"instant","type_name":"TIMESTAMP","type_text":"TIMESTAMP","position":0}]}},
+            "result":{"columnar_data":{"columns":[
+                {"string_values":{"values":["1970-01-01 00:00:00"]}}]},"next_chunk_index":7}});
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/2.0/sql/statements/raw-statement/result/chunks/7",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "columnar_data":{"columns":[{"string_values":{"values":["1970-01-01 00:00:00"]}}]}
+            })))
+            .mount(&server)
+            .await;
+        execute_body(&server, body).await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .and(body_partial_json(json!({"statement":sql})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "statement_id":"set-zone","status":{"state":state}
+            })))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT timestamp_value");
+        let mut original = statement.execute().await.unwrap();
+        let mut change = session.statement();
+        change.spec().sql(sql);
+        let pending_change = if state == "SUCCEEDED" {
+            change.execute().await.unwrap().close().await.unwrap();
+            None
+        } else {
+            // Submission alone makes the zone unknown. Do not wait for success
+            // or close the handle before checking a later statement's decoding.
+            Some(change.submit().await.unwrap())
+        };
+        assert!(!server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.method.as_str() == "GET"));
+        // Existing cursors keep their decoding context; future statements must
+        // not silently reuse it after SQL can have changed the server's zone.
+        for _ in 0..2 {
+            let Some(ResultBatch::Arrow(batch)) = original.next_batch().await.unwrap() else {
+                panic!("expected original timestamp page")
+            };
+            assert_eq!(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .value(0),
+                0
+            );
+        }
+        assert!(original.next_batch().await.unwrap().is_none());
+        original.close().await.unwrap();
+        let error = statement
+            .execute()
+            .await
+            .err()
+            .expect("unknown zone must fail");
+        assert_eq!(
+            error.code,
+            ErrorCode::InvalidArgument,
+            "{sql} ({state}): {error}"
+        );
+        assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
+        assert!(error.message.contains("session time zone"));
+        assert!(!server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.method.as_str() == "GET"
+                && request.url.path() == "/api/2.0/sql/statements/set-zone"));
+        if let Some(pending_change) = pending_change {
+            pending_change.close().await.unwrap();
+        }
+        change.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
+    for compressed in [false, true] {
+        for manifest_only in [false, true] {
+            let server = server().await;
+            let storage = storage_server().await;
+            let session = open(&server, true).await;
+            let mut body = inline(vec![Some(1), None], "ARROW_BATCH", compressed);
+            let mut links = Vec::new();
+            for (index, values) in [vec![Some(1), None], vec![Some(3)], vec![Some(4), Some(5)]]
+                .into_iter()
+                .enumerate()
+            {
+                let stream = inline_with_schema(
+                    values.clone(),
+                    "ARROW_STREAM",
+                    compressed,
+                    Arc::new(Schema::new(vec![Field::new(
+                        "col_0",
+                        DataType::Int64,
+                        true,
+                    )
+                    .with_metadata(std::collections::HashMap::from([(
+                        "wire".into(),
+                        index.to_string(),
+                    )]))])),
+                );
+                let bytes = STANDARD
+                    .decode(stream["result"]["attachment"].as_str().unwrap())
+                    .unwrap();
+                let url = format!("{}/chunk{index}?sig=a%2Fb%3D&x=1%2B2", storage.uri());
+                links.push(json!({"external_link":url,"chunk_index":if index == 2 { 7 } else { index },
+                    "row_offset":([0,2,3][index]),"row_count":values.len(),"byte_count":bytes.len(),
+                    "expiration":"2099-01-01T00:00:00Z", "http_headers":{"x-storage-required":"exact"},
+                    "next_chunk_index":match index { 0 => json!(1), 1 => json!(7), _ => Value::Null }}));
+                Mock::given(method("GET"))
+                    .and(path(format!("/chunk{index}")))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+                    .expect(1)
+                    .mount(&storage)
+                    .await;
+            }
+            let initial = json!({"external_links":[links[0].clone(),links[1].clone()]});
+            body["result"] = initial.clone();
+            body["manifest"]["total_chunk_count"] = json!(99);
+            body["manifest"]["total_row_count"] = json!(0);
+            body["manifest"]["chunks"] = json!([]);
+            if manifest_only {
+                body.as_object_mut().unwrap().remove("result");
+                Mock::given(method("GET"))
+                    .and(path(
+                        "/api/2.0/sql/statements/raw-statement/result/chunks/0",
+                    ))
+                    .respond_with(ResponseTemplate::new(200).set_body_json({
+                        let mut page = initial;
+                        page["manifest"] = body["manifest"].clone();
+                        body["manifest"]["schema"] = json!({"column_count":1});
+                        page
+                    }))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            execute_body(&server, body).await;
+            Mock::given(method("GET"))
+                .and(path(
+                    "/api/2.0/sql/statements/raw-statement/result/chunks/7",
+                ))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"manifest":{"format":"FUTURE_ARROW_FORMAT"},
+                            "external_links":[links[2].clone()]})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT external_values");
+            let mut executed = statement.execute().await.unwrap();
+            let schema = executed.schema();
+            assert_eq!(schema.field(0).name(), "value");
+            for key in ["databricks.type_name", "databricks.type_text"] {
+                assert_eq!(schema.field(0).metadata().get(key).unwrap(), "BIGINT");
+            }
+            let mut rows = Vec::new();
+            while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+                assert_eq!(batch.schema(), schema);
+                rows.extend(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .iter(),
+                );
+            }
+            assert_eq!(rows, vec![Some(1), None, Some(3), Some(4), Some(5)]);
+            executed.close().await.unwrap();
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.method.as_str() == "POST"
+                        && r.url.path() == "/api/2.0/sql/statements")
+                    .count(),
+                1
+            );
+            for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
+                assert!(request.body.is_empty());
+                let query = request
+                    .url
+                    .query_pairs()
+                    .collect::<std::collections::HashMap<_, _>>();
+                assert_eq!(query.get(TARGET_KEY).unwrap(), "cluster-1");
+                assert_eq!(
+                    query.get("row_offset").unwrap(),
+                    if request.url.path().ends_with("/0") {
+                        "0"
+                    } else {
+                        "3"
+                    }
+                );
+            }
+            for request in storage.received_requests().await.unwrap() {
+                let index: usize = request
+                    .url
+                    .path()
+                    .trim_start_matches("/chunk")
+                    .parse()
+                    .unwrap();
+                let expected =
+                    reqwest::Url::parse(links[index]["external_link"].as_str().unwrap()).unwrap();
+                assert_eq!(request.url.path(), expected.path());
+                assert_eq!(request.url.query(), expected.query());
+                assert_eq!(
+                    request.headers.get("host").unwrap(),
+                    storage.address().to_string().as_str()
+                );
+                assert_eq!(request.headers.get("x-storage-required").unwrap(), "exact");
+                assert!(request.headers.get("authorization").is_none());
+                assert!(request.headers.get("x-databricks-org-id").is_none());
+                assert!(request.body.is_empty());
+            }
+        }
+    }
+}
+
+fn external_link(
+    url: &str,
+    index: i64,
+    offset: i64,
+    rows: i64,
+    bytes: usize,
+    next: Option<i64>,
+) -> Value {
+    json!({"external_link":url,"chunk_index":index,"row_offset":offset,"row_count":rows,
+        "byte_count":bytes,"expiration":"2099-01-01T00:00:00Z",
+        "http_headers":{"x-storage-required":"exact"},"next_chunk_index":next})
+}
+
+fn external_stream_bytes(values: Vec<Option<i64>>, compressed: bool) -> Vec<u8> {
+    let response = inline(values, "ARROW_STREAM", compressed);
+    STANDARD
+        .decode(response["result"]["attachment"].as_str().unwrap())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn external_payload_rows_must_equal_declared_link_rows() {
+    for compressed in [false, true] {
+        for (decoded_rows, declared_rows, schema_only) in [
+            (0, 0, true),
+            (0, 1, true),
+            (0, 0, false),
+            (2, 2, false),
+            (2, 1, false),
+            (1, 2, false),
+        ] {
+            let server = server().await;
+            let storage = storage_server().await;
+            let session = open(&server, true).await;
+            let bytes = if schema_only {
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "value",
+                    DataType::Int64,
+                    true,
+                )]));
+                let mut bytes = Vec::new();
+                StreamWriter::try_new(&mut bytes, &schema)
+                    .unwrap()
+                    .finish()
+                    .unwrap();
+                if compressed {
+                    let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+                    encoder.write_all(&bytes).unwrap();
+                    bytes = encoder.finish().unwrap();
+                }
+                bytes
+            } else {
+                external_stream_bytes(vec![Some(7); decoded_rows], compressed)
+            };
+            let mut body = inline(vec![Some(7); decoded_rows], "ARROW_BATCH", compressed);
+            body["result"] = json!({"external_links":[external_link(&format!("{}/chunk",storage.uri()),0,0,
+                declared_rows,bytes.len(),None)]});
+            execute_body(&server, body).await;
+            Mock::given(method("GET"))
+                .and(path("/chunk"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+                .expect(1..)
+                .mount(&storage)
+                .await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT external_rows");
+            let result = statement.execute().await;
+            if decoded_rows as i64 != declared_rows {
+                let error = result
+                    .err()
+                    .expect("mismatched APC payload count must fail");
+                assert_eq!(
+                    error.code,
+                    ErrorCode::DataLoss,
+                    "{decoded_rows}/{declared_rows}: {error}"
+                );
+                assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+            } else {
+                let mut executed = result.unwrap();
+                let schema = executed.schema();
+                assert_eq!(schema.field(0).name(), "value");
+                assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+                let mut rows = 0;
+                while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+                    assert_eq!(batch.schema(), schema);
+                    rows += batch.num_rows();
+                }
+                assert_eq!(rows, decoded_rows);
+                let downloads = storage.received_requests().await.unwrap();
+                assert_eq!(downloads.len(), 1,
+                    "compressed={compressed}, decoded_rows={decoded_rows}, declared_rows={declared_rows}, requests={downloads:?}");
+                executed.close().await.unwrap();
+            }
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+            assert_eq!(
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|request| request.method.as_str() == "POST"
+                        && request.url.path() == "/api/2.0/sql/statements")
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_pages_need_only_the_final_links_continuation() {
+    for first_next in [None, Some(1), Some(5), Some(7)] {
+        let server = server().await;
+        let storage = storage_server().await;
+        let session = open(&server, true).await;
+        let bytes = external_stream_bytes(vec![Some(7)], false);
+        let mut body = inline(vec![Some(7)], "ARROW_BATCH", false);
+        body["result"] = json!({"external_links":[
+            external_link(&format!("{}/first",storage.uri()),0,0,1,bytes.len(),first_next),
+            external_link(&format!("{}/last",storage.uri()),7,1,1,bytes.len(),None)]});
+        execute_body(&server, body).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .mount(&storage)
+            .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT external_chain");
+        let result = statement.execute().await;
+        let mut executed = result.unwrap();
+        let mut rows = 0;
+        while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 2, "only the final link's continuation is needed");
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn columnar_bytes_preserve_signed_boundaries_and_ignore_only_null_placeholders() {
+    for (value, is_null, valid) in [
+        (-128, false, true),
+        (127, false, true),
+        (-129, false, false),
+        (128, false, false),
+        (200, false, false),
+        (255, false, false),
+        (200, true, true),
+        (-129, true, true),
+    ] {
+        let server = server().await;
+        let session = open(&server, false).await;
+        execute_body(
+            &server,
+            json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
+            "manifest":{"format":"COLUMN_BASED_SET","schema":{"column_count":1,"columns":[
+                {"name":"value","type_name":"TINYINT","type_text":"TINYINT","position":0}]}},
+            "result":{"row_count":1,"columnar_data":{"columns":[{"byte_values":{"values":[value]},
+                "null_mask":STANDARD.encode([u8::from(is_null)])}]}}}),
+        )
+        .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT signed_byte");
+        let result = statement.execute().await;
+        if valid {
+            let mut executed = result.unwrap();
+            let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
+                panic!("expected batch")
+            };
+            let bytes = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int8Array>()
+                .unwrap();
+            assert_eq!(bytes.is_null(0), is_null);
+            if !is_null {
+                assert_eq!(i64::from(bytes.value(0)), value);
+            }
+            executed.close().await.unwrap();
+        } else {
+            let error = result.err().expect("out-of-range signed byte must fail");
+            assert_eq!(error.code, ErrorCode::DataLoss);
+            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+        }
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn expired_external_link_refresh_uses_actual_server_cursor() {
+    let server = server().await;
+    let storage = storage_server().await;
+    let session = open(&server, true).await;
+    let first = external_stream_bytes(vec![Some(1), None], false);
+    let last = external_stream_bytes(vec![Some(3)], false);
+    let mut body = inline(vec![Some(1), None], "ARROW_BATCH", false);
+    body["result"] = json!({"external_links":[external_link(&format!("{}/first",storage.uri()),0,0,2,first.len(),Some(7))]});
+    execute_body(&server, body).await;
+    let mut expired = external_link(
+        &format!("{}/expired?sig=old%2Furl", storage.uri()),
+        7,
+        2,
+        1,
+        last.len(),
+        None,
+    );
+    expired["expiration"] = json!("2000-01-01T00:00:00Z");
+    let fresh = external_link(
+        &format!("{}/fresh?sig=new%2Furl", storage.uri()),
+        7,
+        2,
+        1,
+        last.len(),
+        None,
+    );
+    let route = "/api/2.0/sql/statements/raw-statement/result/chunks/7";
+    Mock::given(method("GET"))
+        .and(path(route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"external_links":[expired]})))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"external_links":[fresh]})))
+        .with_priority(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (route, bytes) in [("/first", first), ("/fresh", last)] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .expect(1)
+            .mount(&storage)
+            .await;
+    }
+    let mut statement = session.statement();
+    statement.spec().sql("SELECT refreshed_external");
+    let mut executed = statement.execute().await.unwrap();
+    let mut rows = Vec::new();
+    while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+        rows.extend(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter(),
+        );
+    }
+    assert_eq!(rows, vec![Some(1), None, Some(3)]);
+    executed.close().await.unwrap();
+    statement.close().await.unwrap();
+    session.close().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let fetches = requests
+        .iter()
+        .filter(|request| request.method.as_str() == "GET")
+        .collect::<Vec<_>>();
+    assert_eq!(fetches.len(), 2, "discovery and refresh only");
+    for request in fetches {
+        assert_eq!(request.url.path(), route);
+        assert!(request.body.is_empty());
+        let query = request
+            .url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(query.get("row_offset").unwrap(), "2");
+        assert_eq!(query.get(TARGET_KEY).unwrap(), "cluster-1");
+        assert_eq!(request.headers.get("x-databricks-org-id").unwrap(), "123");
+    }
+    let downloads = storage.received_requests().await.unwrap();
+    assert_eq!(downloads.len(), 2);
+    assert!(!downloads
+        .iter()
+        .any(|request| request.url.path() == "/expired"));
+    let fresh_request = downloads
+        .iter()
+        .find(|request| request.url.path() == "/fresh")
+        .unwrap();
+    assert_eq!(fresh_request.url.query(), Some("sig=new%2Furl"));
+    assert_eq!(
+        fresh_request.headers.get("x-storage-required").unwrap(),
+        "exact"
+    );
+    assert!(fresh_request.headers.get("authorization").is_none());
+    assert!(fresh_request.headers.get("x-databricks-org-id").is_none());
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method.as_str() == "POST"
+                && request.url.path() == "/api/2.0/sql/statements")
+            .count(),
+        1,
+        "no SQL replay"
+    );
+}
+
+#[tokio::test]
+async fn download_disabled_rejects_pure_external_page_without_storage_access() {
+    for stage in ["initial", "first_fetch", "continuation"] {
+        let server = server().await;
+        let storage = storage_server().await;
+        let session = open(&server, false).await;
+        let mut body = inline(vec![Some(1)], "ARROW_BATCH", false);
+        let index = if stage == "continuation" { 7 } else { 0 };
+        let external = json!({"external_links":[external_link(
+            &format!("{}/never",storage.uri()), index, i64::from(index != 0), 1, 1, None)]});
+        match stage {
+            "initial" => body["result"] = external,
+            _ => {
+                if stage == "first_fetch" {
+                    body.as_object_mut().unwrap().remove("result");
+                } else {
+                    body["result"]["next_chunk_index"] = json!(index);
+                }
+                Mock::given(method("GET"))
+                    .and(path(format!(
+                        "/api/2.0/sql/statements/raw-statement/result/chunks/{index}"
+                    )))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(external))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+        }
+        execute_body(&server, body).await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT external");
+        let error = match statement.execute().await {
+            Err(error) => error,
+            Ok(mut executed) => {
+                assert_eq!(stage, "continuation");
+                assert!(executed.next_batch().await.unwrap().is_some());
+                let error = executed
+                    .next_batch()
+                    .await
+                    .expect_err("external page must fail, not EOF");
+                assert_eq!(executed.next_batch().await.unwrap_err().code, error.code);
+                executed.close().await.unwrap();
+                error
+            }
+        };
+        assert_eq!(error.code, ErrorCode::DataLoss);
+        assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+        assert!(storage.received_requests().await.unwrap().is_empty());
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let create = requests
+            .iter()
+            .find(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/sessions"))
+            .unwrap()
+            .body_json::<Value>()
+            .unwrap();
+        assert_eq!(create["session_confs"]["can_cloud_download"], "false");
+    }
+}
+
+#[tokio::test]
+async fn malformed_columnar_payloads_fail_without_empty_success() {
+    for vectors in [
+        json!([]),
+        json!([{"i64_values":{"values":[1]},"string_values":{"values":["1"]}}]),
+        json!([{"future_values":{"values":[1]}}]),
+        json!([{"i64_values":{"values":["not an integer"]}}]),
+    ] {
+        let server = server().await;
+        let session = open(&server, false).await;
+        execute_body(
+            &server,
+            json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
+            "manifest":{"format":"COLUMN_BASED_SET","schema":{"column_count":1,"columns":[
+                {"name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0}]}},
+            "result":{"columnar_data":{"columns":vectors}}}),
+        )
+        .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT malformed");
+        let error = statement
+            .execute()
+            .await
+            .err()
+            .expect("malformed result must fail");
+        assert_eq!(error.code, ErrorCode::DataLoss);
+        assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn storage_listener_cannot_recycle_a_retired_sea_endpoint() {
+    let retired_api = server().await;
+    let retired_uri = retired_api.uri();
+    let session = open(&retired_api, false).await;
+    execute_body(&retired_api, inline(vec![Some(7)], "ARROW_BATCH", false)).await;
+    let mut statement = session.statement();
+    statement.spec().sql("SELECT retired_endpoint");
+    let executed = statement.execute().await.unwrap();
+    drop(retired_api);
+
+    // Deliver real kernel cleanup only after the old API fixture is retired.
+    let storage = storage_server().await;
+    let close_execution = executed.close().await;
+    let close_statement = statement.close().await;
+    let close_session = session.close().await;
+    let received = storage.received_requests().await.unwrap();
+    assert!(
+        received.is_empty(),
+        "retired_api={retired_uri}; storage={}; requests={received:?}",
+        storage.uri()
+    );
+    assert_ne!(retired_uri, storage.uri());
+    close_execution.unwrap();
+    close_statement.unwrap();
+    close_session.unwrap();
+}
+
+#[tokio::test]
+async fn apc_compression_uses_existing_session_and_statement_options() {
+    for enabled in [false, true] {
+        let server = server().await;
+        let mut results = ResultConfig::default();
+        results.lz4_compression_enabled = enabled;
+        let session = open_with_results(&server, HttpConfig::default(), results).await;
+        execute_body(&server, inline(vec![Some(42)], "ARROW_BATCH", true)).await;
+        let mut statement = session.statement();
+        for option in [None, Some(!enabled), Some(enabled)] {
+            statement.spec().sql("SELECT 42").lz4_compression(option);
+            let mut executed = statement.execute().await.unwrap();
+            assert!(executed.next_batch().await.unwrap().is_some());
+            assert!(executed.next_batch().await.unwrap().is_none());
+            executed.close().await.unwrap();
+        }
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let codecs = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/statements"))
+            .map(|r| {
+                r.body_json::<Value>().unwrap()["result_compression"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        let codec = |enabled| if enabled { "LZ4_FRAME" } else { "NONE" };
+        assert_eq!(
+            codecs,
+            vec![codec(enabled), codec(!enabled), codec(enabled)]
+        );
+    }
+}
+
+/// R17/AC17 fixture proof, not a measurement of an admitted live server.
+#[tokio::test]
+async fn three_status_only_running_polls_then_terminal_pages_deliver_once_with_fetch_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for asynchronous in [false, true] {
+        let server = server().await;
+        let mut http = HttpConfig::default();
+        http.retry_min_wait = std::time::Duration::from_millis(1);
+        http.retry_max_wait = std::time::Duration::from_millis(1);
+        let session = open_with_http(&server, false, http).await;
+        execute_body(
+            &server,
+            json!({"statement_id":"raw-statement","status":{"state":"RUNNING"}}),
+        )
+        .await;
+        let mut terminal = inline(vec![Some(1), None], "ARROW_BATCH", true);
+        let mut first = terminal["result"].take();
+        first["next_chunk_internal_link"] =
+            json!("/api/2.0/sql/statements/raw-statement/result/chunks/7?row_offset=2");
+        terminal["result"] = json!({"next_chunk_index":0,
+            "next_chunk_internal_link":"/api/2.0/sql/statements/raw-statement/result/chunks/0?row_offset=0"});
+        terminal["manifest"]["total_chunk_count"] = json!(0);
+        terminal["manifest"]["total_row_count"] = json!(0);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = polls.clone();
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/sql/statements/raw-statement"))
+            .respond_with(move |_: &wiremock::Request| {
+                let response = if count.fetch_add(1, Ordering::SeqCst) < 3 {
+                    let running =
+                        json!({"statement_id":"raw-statement","status":{"state":"RUNNING"}});
+                    assert!(running.get("result").is_none(), "zero result-payload bytes");
+                    running
+                } else {
+                    terminal.clone()
+                };
+                ResponseTemplate::new(200).set_body_json(response)
+            })
+            .expect(4)
+            .mount(&server)
+            .await;
+        let mut last = inline(vec![Some(3), Some(4)], "ARROW_BATCH", true)["result"].take();
+        last["chunk_index"] = json!(7);
+        last["row_offset"] = json!(2);
+        for (index, data) in [(0, first), (7, last)] {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/api/2.0/sql/statements/raw-statement/result/chunks/{index}"
+                )))
+                .respond_with(ResponseTemplate::new(503))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/api/2.0/sql/statements/raw-statement/result/chunks/{index}"
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_json(data))
+                .with_priority(2)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT large_result");
+        let pending = if asynchronous {
+            Some(statement.submit().await.unwrap())
+        } else {
+            None
+        };
+        let mut sync_owner = None;
+        let mut async_stream = None;
+        let executed = if let Some(pending) = pending.as_ref() {
+            for _ in 0..3 {
+                assert!(matches!(
+                    pending.status().await.unwrap(),
+                    StatementStatus::Running
+                ));
+            }
+            assert!(matches!(
+                pending.status().await.unwrap(),
+                StatementStatus::Succeeded
+            ));
+            async_stream.insert(pending.fetch_result().await.unwrap())
+        } else {
+            sync_owner
+                .insert(statement.execute().await.unwrap())
+                .result_stream_mut()
+        };
+        let mut rows = Vec::new();
+        while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+            rows.extend(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter(),
+            );
+        }
+        assert_eq!(rows, vec![Some(1), None, Some(3), Some(4)]);
+        assert_eq!(polls.load(Ordering::SeqCst), 4);
+        assert!(executed.next_batch().await.unwrap().is_none());
+        if let Some(stream) = async_stream {
+            stream.close();
+        }
+        if let Some(pending) = pending {
+            pending.close().await.unwrap();
+        }
+        if let Some(owner) = sync_owner {
+            owner.close().await.unwrap();
+        }
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let submits = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+            .collect::<Vec<_>>();
+        assert_eq!(submits.len(), 1, "fetch retry must not replay SQL");
+        let submit: Value = submits[0].body_json().unwrap();
+        if asynchronous {
+            assert_eq!(submit["wait_timeout"], "0s");
+        } else {
+            assert!(submit.get("wait_timeout").is_none());
+        }
+        for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
+            assert!(request.body.is_empty());
+            assert_eq!(request.headers.get("x-databricks-org-id").unwrap(), "123");
+            let pairs = request.url.query_pairs().collect::<Vec<_>>();
+            assert_eq!(pairs.iter().filter(|(key, _)| key == TARGET_KEY).count(), 1);
+            assert!(pairs
+                .iter()
+                .any(|(key, value)| key == TARGET_KEY && value == "cluster-1"));
+            assert!(pairs.iter().any(|(key, value)| key == "row_offset"
+                && value
+                    == if request.url.path().ends_with("/7") {
+                        "2"
+                    } else {
+                        "0"
+                    }));
+        }
+        for index in [0, 7] {
+            let retry = requests
+                .iter()
+                .filter(|r| r.url.path().ends_with(&format!("/chunks/{index}")))
+                .collect::<Vec<_>>();
+            assert_eq!(retry.len(), 2);
+            assert_eq!(retry[0].url, retry[1].url);
+            assert_eq!(retry[0].body, retry[1].body);
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_values_match_across_columnar_and_compressed_arrow_formats() {
+    use arrow_array::{
+        ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
+        Float64Array, Int16Array, Int32Array, Int8Array, StringArray, TimestampMicrosecondArray,
+    };
+    let timestamp = 86_400_123_456_i64;
+    let specs: Vec<(&str, &str, Value, ArrayRef)> = vec![
+        (
+            "BOOLEAN",
+            "bool_values",
+            json!(true),
+            Arc::new(BooleanArray::from(vec![Some(true), None, Some(true)])),
+        ),
+        (
+            "TINYINT",
+            "byte_values",
+            json!(-128),
+            Arc::new(Int8Array::from(vec![Some(-128), None, Some(-128)])),
+        ),
+        (
+            "SMALLINT",
+            "i16_values",
+            json!(-32768),
+            Arc::new(Int16Array::from(vec![Some(-32768), None, Some(-32768)])),
+        ),
+        (
+            "INT",
+            "i32_values",
+            json!(i32::MAX),
+            Arc::new(Int32Array::from(vec![Some(i32::MAX), None, Some(i32::MAX)])),
+        ),
+        (
+            "BIGINT",
+            "i64_values",
+            json!(i64::MIN.to_string()),
+            Arc::new(Int64Array::from(vec![Some(i64::MIN), None, Some(i64::MIN)])),
+        ),
+        (
+            "FLOAT",
+            "double_values",
+            json!(1.25),
+            Arc::new(Float32Array::from(vec![Some(1.25), None, Some(1.25)])),
+        ),
+        (
+            "DOUBLE",
+            "double_values",
+            json!(-5.5),
+            Arc::new(Float64Array::from(vec![Some(-5.5), None, Some(-5.5)])),
+        ),
+        (
+            "STRING",
+            "string_values",
+            json!("snow ☃\u{0000}"),
+            Arc::new(StringArray::from(vec![
+                Some("snow ☃\u{0000}"),
+                None,
+                Some("snow ☃\u{0000}"),
+            ])),
+        ),
+        (
+            "BINARY",
+            "binary_values",
+            json!(STANDARD.encode([0, 255, 127])),
+            Arc::new(BinaryArray::from(vec![
+                Some(&[0, 255, 127][..]),
+                None,
+                Some(&[0, 255, 127][..]),
+            ])),
+        ),
+        (
+            "DATE",
+            "string_values",
+            json!("1970-01-02"),
+            Arc::new(Date32Array::from(vec![Some(1), None, Some(1)])),
+        ),
+        (
+            "TIMESTAMP",
+            "string_values",
+            json!("1970-01-02 00:00:00.123456"),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![Some(timestamp), None, Some(timestamp)])
+                    .with_timezone("Etc/UTC"),
+            ),
+        ),
+        (
+            "TIMESTAMP_NTZ",
+            "string_values",
+            json!("1970-01-02 00:00:00.123456"),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(timestamp),
+                None,
+                Some(timestamp),
+            ])),
+        ),
+        (
+            "DECIMAL(20,2)",
+            "string_values",
+            json!("1234567890123456.78"),
+            Arc::new(
+                Decimal128Array::from(vec![
+                    Some(123456789012345678),
+                    None,
+                    Some(123456789012345678),
+                ])
+                .with_precision_and_scale(20, 2)
+                .unwrap(),
+            ),
+        ),
+        (
+            "ARRAY<INT>",
+            "string_values",
+            json!("[1,null,2]"),
+            Arc::new(StringArray::from(vec![
+                Some("[1,null,2]"),
+                None,
+                Some("[1,null,2]"),
+            ])),
+        ),
+        (
+            "STRUCT<x:INT>",
+            "string_values",
+            json!("{\"x\":7}"),
+            Arc::new(StringArray::from(vec![
+                Some("{\"x\":7}"),
+                None,
+                Some("{\"x\":7}"),
+            ])),
+        ),
+        (
+            "MAP<STRING,INT>",
+            "string_values",
+            json!("{\"k\":1}"),
+            Arc::new(StringArray::from(vec![
+                Some("{\"k\":1}"),
+                None,
+                Some("{\"k\":1}"),
+            ])),
+        ),
+    ];
+    let fields = specs
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, _, array))| Field::new(format!("c{i}"), array.data_type().clone(), true))
+        .collect::<Vec<_>>();
+    let expected = RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        specs.iter().map(|(_, _, _, array)| array.clone()).collect(),
+    )
+    .unwrap();
+    let columns = specs
+        .iter()
+        .enumerate()
+        .map(|(i, (kind, _, _, _))| {
+            let name = kind.split(['(', '<']).next().unwrap();
+            let mut column =
+                json!({"name":format!("c{i}"),"type_name":name,"type_text":kind,"position":i});
+            if name == "DECIMAL" {
+                // Qualifiers win over unqualified/default type text.
+                column["type_text"] = json!("DECIMAL");
+                column["type_precision"] = json!(20);
+                column["type_scale"] = json!(2);
+            }
+            column
+        })
+        .collect::<Vec<_>>();
+    let mut schema_bytes = Vec::new();
+    StreamWriter::try_new(&mut schema_bytes, &expected.schema())
+        .unwrap()
+        .finish()
+        .unwrap();
+    let schema_len = schema_bytes.len() - 8;
+    let mut stream = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut stream, &expected.schema()).unwrap();
+        writer.write(&expected).unwrap();
+        writer.finish().unwrap();
+    }
+    for (format, compressed) in [
+        ("COLUMN_BASED_SET", false),
+        ("ARROW_BATCH", false),
+        ("ARROW_BATCH", true),
+        ("ARROW_STREAM", true),
+    ] {
+        let server = server().await;
+        let session = open(&server, false).await;
+        let mut manifest = json!({"format":format,"schema":{"column_count":specs.len(),"columns":columns},"result_compression":if compressed {"LZ4_FRAME"} else {"NONE"}});
+        let result = if format == "COLUMN_BASED_SET" {
+            let vectors = specs.iter().map(|(_,arm,value,_)| json!({(*arm):{"values":[value, {"ignored":"null placeholder"}, value]},"null_mask":STANDARD.encode([2])})).collect::<Vec<_>>();
+            json!({"row_count":3,"columnar_data":{"columns":vectors}})
+        } else {
+            manifest["arrow_schema"] = json!(STANDARD.encode(&schema_bytes));
+            let mut bytes = if format == "ARROW_BATCH" {
+                stream[schema_len..stream.len() - 8].to_vec()
+            } else {
+                stream.clone()
+            };
+            if compressed {
+                let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+                encoder.write_all(&bytes).unwrap();
+                bytes = encoder.finish().unwrap();
+            }
+            if format == "ARROW_BATCH" {
+                json!({"row_count":3,"arrow_batches":[{"row_count":3,"batch":STANDARD.encode(bytes)}]})
+            } else {
+                json!({"row_count":3,"attachment":STANDARD.encode(bytes)})
+            }
+        };
+        execute_body(&server, json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"manifest":manifest,"result":result})).await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT ordinary_types");
+        let mut executed = statement.execute().await.unwrap();
+        let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
+            panic!("expected data")
+        };
+        for (i, array) in batch.columns().iter().enumerate() {
+            assert_eq!(
+                array.to_data(),
+                expected.column(i).to_data(),
+                "{format}/{compressed} column {i}"
+            );
+        }
+        assert_eq!(
+            batch
+                .schema()
+                .field(12)
+                .metadata()
+                .get("databricks.type_precision")
+                .map(String::as_str),
+            Some("20")
+        );
+        assert!(executed.next_batch().await.unwrap().is_none());
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
 #[test]
 fn target_paths_are_strict_and_errors_do_not_echo_input() {
     for path in [
@@ -181,7 +1784,8 @@ fn target_paths_are_strict_and_errors_do_not_echo_input() {
 
 #[tokio::test]
 async fn deferred_builder_path_errors_preserve_structural_diagnostics() {
-    let server = server().await;
+    // A pooled API listener can receive cleanup from its previous owner.
+    let server = MockServer::builder().start().await;
     for path in [
         "/o/123/sensitive/extra",
         "/o/123/cluster-1/",
@@ -207,7 +1811,8 @@ async fn deferred_builder_path_errors_preserve_structural_diagnostics() {
 
 #[tokio::test]
 async fn ambiguous_apc_configuration_is_rejected_before_network_access() {
-    let server = server().await;
+    // Keep the no-network assertion independent of delayed cleanup in other tests.
+    let server = MockServer::builder().start().await;
     for change in [0, 1, 2] {
         let mut connection =
             ConnectionConfig::from_http_path(server.uri(), "/o/123/cluster-1").unwrap();
@@ -323,8 +1928,7 @@ async fn actual_inline_batches_ignore_deprecated_totals() {
                 .unwrap();
             let body: Value = execute.body_json().unwrap();
             assert_eq!(body["format"], "ARROW_BATCH");
-            // P1 cannot decode compressed APC batches, even with default LZ4 enabled.
-            assert_eq!(body["result_compression"], "NONE");
+            assert_eq!(body["result_compression"], "LZ4_FRAME");
             assert_eq!(body["disposition"], "INLINE_OR_EXTERNAL_LINKS");
             assert_eq!(body["session_id"], "raw-session");
             assert_eq!(body["row_limit"], 3);
@@ -989,11 +2593,8 @@ async fn schema_only_apc_arrow_stream_is_a_valid_empty_result() {
 #[tokio::test]
 async fn unfinished_and_malformed_results_fail_before_cursor_success() {
     let good = inline(vec![Some(1)], "ARROW_BATCH", false);
-    let storage = MockServer::start().await;
+    let storage = storage_server().await;
     let mut cases = Vec::new();
-    for format in ["ARROW_BATCH", "ARROW_STREAM"] {
-        cases.push((inline(vec![Some(1)], format, true), "HYC00"));
-    }
     for (field, value) in [
         ("arrow_schema", Value::Null),
         ("arrow_schema", json!("")),
@@ -1005,7 +2606,6 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
         cases.push((body, "HY000"));
     }
     for (field, value) in [
-        ("next_chunk_index", json!(1)),
         ("next_chunk_internal_link", json!("/next")),
         (
             "external_links",
@@ -1014,7 +2614,7 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
     ] {
         let mut body = good.clone();
         body["result"][field] = value;
-        cases.push((body, "HYC00"));
+        cases.push((body, "HY000"));
     }
     for manifest in [
         None,
@@ -1026,20 +2626,6 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
         }
         cases.push((body, "HYC00"));
     }
-    let mut manifest_only = good.clone();
-    manifest_only.as_object_mut().unwrap().remove("result");
-    cases.push((manifest_only, "HYC00"));
-    cases.push((
-        json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
-        "manifest":{"schema":{"columns":[{"name":"value"}]}}}),
-        "HYC00",
-    ));
-    let mut multiple = good.clone();
-    multiple["result"]["arrow_batches"]
-        .as_array_mut()
-        .unwrap()
-        .push(good["result"]["arrow_batches"][0].clone());
-    cases.push((multiple, "HYC00"));
     let mut invalid_stream = inline(vec![Some(1)], "ARROW_STREAM", false);
     invalid_stream["result"]["attachment"] = json!(STANDARD.encode(b"not IPC"));
     cases.push((invalid_stream, "HY000"));
