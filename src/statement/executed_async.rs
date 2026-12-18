@@ -221,8 +221,9 @@ pub struct ExecutedAsyncStatement {
     /// don't `.await` and the poll loop releases the lock before
     /// every network round-trip.
     latest_status: Arc<std::sync::Mutex<crate::types::sea::StatementStatus>>,
-    /// Take-once ownership avoids retaining raw payloads after reader construction.
-    pending_result: std::sync::Mutex<Option<ExecuteResponse>>,
+    /// Take-once ownership avoids retaining raw payloads after reader construction for warehouses.
+    /// APC keeps one shared immutable terminal snapshot for independent reads after CLOSED.
+    pending_result: std::sync::Mutex<Option<PendingResult>>,
     parameter_set_count: usize,
     statement_telemetry: StatementTelemetry,
     /// Set once result materialisation hands success finalization to
@@ -249,6 +250,20 @@ pub struct ExecutedAsyncStatement {
     /// statement.
     terminal_observed: AtomicBool,
     volume: Option<Arc<crate::volume::VolumeState>>,
+}
+
+struct PendingResult {
+    response: Arc<ExecuteResponse>,
+    consumed: bool,
+}
+
+impl PendingResult {
+    fn new(response: Arc<ExecuteResponse>) -> Self {
+        Self {
+            response,
+            consumed: false,
+        }
+    }
 }
 
 /// Map an [`ExecutionTimeout`] onto the async handle's two deadline
@@ -348,6 +363,17 @@ impl ExecutedAsyncStatement {
         }
     }
 
+    pub(crate) fn with_initial_response(self, response: ExecuteResponse) -> Self {
+        if self.session.transport().is_all_purpose_cluster() && response.status.state.is_terminal()
+        {
+            if response.status.state == StatementState::Closed {
+                self.closed.store(true, Ordering::Release);
+            }
+            self.record_latest_status(response.status.clone(), Some(response));
+        }
+        self
+    }
+
     pub(crate) fn with_parameter_set_count(mut self, count: usize) -> Self {
         self.parameter_set_count = count;
         self
@@ -393,6 +419,7 @@ impl ExecutedAsyncStatement {
             Arc::new(AtomicBool::new(false)),
             SessionAttribution::Detached,
             initial_status,
+            None,
         )
     }
 
@@ -403,6 +430,7 @@ impl ExecutedAsyncStatement {
         owner_released: Arc<AtomicBool>,
         session_attribution: SessionAttribution,
         initial_status: crate::types::sea::StatementStatus,
+        pending_result: Option<Arc<ExecuteResponse>>,
     ) -> Self {
         let initial_terminal = initial_status.state.is_terminal();
         Self {
@@ -414,7 +442,7 @@ impl ExecutedAsyncStatement {
             owning: false,
             session_attribution,
             latest_status: Arc::new(std::sync::Mutex::new(initial_status)),
-            pending_result: std::sync::Mutex::new(None),
+            pending_result: std::sync::Mutex::new(pending_result.map(PendingResult::new)),
             parameter_set_count: 0,
             statement_telemetry: StatementTelemetry::noop(),
             result_stream_owns_success_telemetry: AtomicBool::new(false),
@@ -430,6 +458,21 @@ impl ExecutedAsyncStatement {
     pub fn reader(&self) -> Result<AsyncStatementReader> {
         self.valid.check()?;
         self.check_owner_available()?;
+        // Match record_latest_status's lock order so payload and status form one snapshot.
+        let pending = if self.session.transport().is_all_purpose_cluster() {
+            Some(
+                self.pending_result
+                    .lock()
+                    .map_err(|_| Error::internal().message("statement result lock poisoned"))?,
+            )
+        } else {
+            None
+        };
+        let pending_result = pending.as_ref().and_then(|pending| {
+            pending
+                .as_ref()
+                .map(|pending| Arc::clone(&pending.response))
+        });
         let status = self
             .latest_status
             .lock()
@@ -443,6 +486,7 @@ impl ExecutedAsyncStatement {
                 Arc::clone(&self.owner_released),
                 self.session_attribution,
                 status,
+                pending_result,
             )
             .with_parameter_set_count(self.parameter_set_count)
             .with_volume(self.volume.clone()),
@@ -564,12 +608,14 @@ impl ExecutedAsyncStatement {
             *guard = fresh;
         }
         if let Some(mut pending) = pending {
-            *pending = response.filter(|response| {
-                matches!(
-                    response.status.state,
-                    StatementState::Succeeded | StatementState::Closed
-                ) && !self.owner_released.load(Ordering::Acquire)
-            });
+            *pending = response
+                .filter(|response| {
+                    matches!(
+                        response.status.state,
+                        StatementState::Succeeded | StatementState::Closed
+                    ) && !self.owner_released.load(Ordering::Acquire)
+                })
+                .map(|response| PendingResult::new(Arc::new(response)));
         }
     }
 
@@ -589,7 +635,8 @@ impl ExecutedAsyncStatement {
             && self.pending_result.lock().is_ok_and(|pending| {
                 pending
                     .as_ref()
-                    .and_then(|response| response.manifest.as_ref())
+                    .filter(|pending| !pending.consumed)
+                    .and_then(|pending| pending.response.manifest.as_ref())
                     .is_some_and(|manifest| manifest.is_volume_operation)
             }))
     }
@@ -600,7 +647,15 @@ impl ExecutedAsyncStatement {
             *pending = None;
             return None;
         }
-        pending.take()
+        let response = if self.session.transport().is_all_purpose_cluster() {
+            let pending = pending.as_mut()?;
+            pending.consumed = true;
+            Arc::clone(&pending.response)
+        } else {
+            pending.take()?.response
+        };
+        drop(pending);
+        Some(Arc::unwrap_or_clone(response))
     }
 
     fn cancelled_error(&self, status: &crate::types::sea::StatementStatus) -> Error {
@@ -634,6 +689,21 @@ impl ExecutedAsyncStatement {
         }
     }
 
+    fn finalize_status_error_telemetry(
+        &self,
+        status: &StatementStatus,
+        raw_status: &crate::types::sea::StatementStatus,
+    ) {
+        match status {
+            StatementStatus::Failed(error) => self.statement_telemetry.finalize(Some(error)),
+            StatementStatus::Cancelled => {
+                let error = self.cancelled_error(raw_status);
+                self.statement_telemetry.finalize(Some(&error));
+            }
+            _ => {}
+        }
+    }
+
     /// One-shot status check. Non-blocking. Issues a single
     /// GetStatementStatus RPC. Returns `Err(InvalidStatementHandle)`
     /// locally — without hitting the wire — if the parent `Statement`
@@ -647,6 +717,24 @@ impl ExecutedAsyncStatement {
         let span = self.session.log_span().clone();
         let result = async {
             self.check_read_validity()?;
+            if self.session.transport().is_all_purpose_cluster()
+                && self.terminal_observed.load(Ordering::Acquire)
+            {
+                let status = self
+                    .latest_status
+                    .lock()
+                    .map_err(|_| Error::internal().message("statement status lock poisoned"))?
+                    .clone();
+                let response = ExecuteResponse {
+                    statement_id: self.statement_id.clone(),
+                    status,
+                    manifest: None,
+                    result: None,
+                };
+                let status = StatementStatus::from_sea_response(&response);
+                self.finalize_status_error_telemetry(&status, &response.status);
+                return Ok(status);
+            }
             self.clear_pending_result();
             // The client deadline governs only the pre-terminal window
             // ("initial submit through observed terminal status"). Once
@@ -705,19 +793,7 @@ impl ExecutedAsyncStatement {
                 self.record_latest_status(response.status.clone(), None);
                 return Err(self.expire_client_query_timeout());
             }
-            match &status {
-                StatementStatus::Failed(error) => {
-                    self.statement_telemetry.finalize(Some(error));
-                }
-                StatementStatus::Cancelled => {
-                    let error = self.cancelled_error(&response.status);
-                    self.statement_telemetry.finalize(Some(&error));
-                }
-                StatementStatus::Pending
-                | StatementStatus::Running
-                | StatementStatus::Succeeded
-                | StatementStatus::Closed => {}
-            }
+            self.finalize_status_error_telemetry(&status, &response.status);
             let batch_count = match status {
                 StatementStatus::Succeeded | StatementStatus::Closed => {
                     self.read_batch_count(&response).await
@@ -742,6 +818,30 @@ impl ExecutedAsyncStatement {
         result
     }
 
+    fn check_apc_terminal_error(&self) -> Result<()> {
+        if !self.session.transport().is_all_purpose_cluster()
+            || !self.terminal_observed.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let status = self
+            .latest_status
+            .lock()
+            .map_err(|_| Error::internal().message("statement status lock poisoned"))?
+            .clone();
+        let response = ExecuteResponse {
+            statement_id: self.statement_id.clone(),
+            status,
+            manifest: None,
+            result: None,
+        };
+        match StatementStatus::from_sea_response(&response) {
+            StatementStatus::Failed(error) => Err(error),
+            StatementStatus::Cancelled => Err(self.cancelled_error(&response.status)),
+            _ => Ok(()),
+        }
+    }
+
     /// Block until the server reaches a terminal state, then return
     /// the result stream. Internally polls using the session's
     /// [`crate::client::TransportConfig`] cadence and ceiling.
@@ -763,6 +863,7 @@ impl ExecutedAsyncStatement {
         let span = self.session.log_span().clone();
         let result = async {
             self.check_read_validity()?;
+            self.check_apc_terminal_error()?;
             if let Some(response) = self.take_pending_result() {
                 return self.materialise_result(response).await;
             }
@@ -933,6 +1034,7 @@ impl ExecutedAsyncStatement {
         let span = self.session.log_span().clone();
         let result = async {
             self.check_read_validity()?;
+            self.check_apc_terminal_error()?;
             let response = match self.take_pending_result() {
                 Some(response) => response,
                 None => {
@@ -988,6 +1090,32 @@ impl ExecutedAsyncStatement {
     /// actionable follow-up.
     async fn materialise_result(&self, response: ExecuteResponse) -> Result<ResultStream> {
         self.check_read_validity()?;
+        if self.session.transport().is_all_purpose_cluster()
+            && matches!(
+                response.status.state,
+                StatementState::Succeeded | StatementState::Closed
+            )
+        {
+            // Both owning result APIs can receive terminal rows without going through status().
+            // Publish one coherent snapshot for readers created after materialization as well.
+            let mut pending = self
+                .pending_result
+                .lock()
+                .map_err(|_| Error::internal().message("statement result lock poisoned"))?;
+            if pending.is_none() {
+                self.check_owner_available()?;
+                *self
+                    .latest_status
+                    .lock()
+                    .map_err(|_| Error::internal().message("statement status lock poisoned"))? =
+                    response.status.clone();
+                *pending = Some(PendingResult {
+                    response: Arc::new(response.clone()),
+                    consumed: true,
+                });
+            }
+            self.terminal_observed.store(true, Ordering::Release);
+        }
         let observed = match response.status.state {
             StatementState::Pending => "Pending",
             StatementState::Running => "Running",
@@ -1405,6 +1533,158 @@ impl Drop for ExecutedAsyncStatement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cached_apc_volume_marker_tracks_reader_consumption() {
+        use crate::{AuthConfig, ConnectionConfig, Session};
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/sessions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"session_id":"marker-session"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/api/2.0/sql/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"statement_id":"marker-statement", "status":{"state":"CLOSED"},
+                "manifest":{"format":"ARROW_BATCH", "schema":{"column_count":0,"columns":[]}, "is_volume_operation":true}})))
+            .mount(&server).await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let session = Session::builder()
+            .connection(ConnectionConfig::from_http_path(server.uri(), "/o/123/cluster-1").unwrap())
+            .auth(AuthConfig::Pat {
+                token: "test-token".into(),
+                identity_federation_client_id: None,
+            })
+            .open()
+            .await
+            .unwrap();
+        let mut statement = session.statement();
+        statement.spec().sql("resultless Volume command");
+        let executed = statement.submit().await.unwrap();
+        assert!(executed.is_volume_operation().unwrap());
+        let stream = executed.fetch_result().await.unwrap();
+        assert!(!executed.is_volume_operation().unwrap());
+        drop(stream);
+        let reader = executed.reader().unwrap();
+        assert!(reader.inner.is_volume_operation().unwrap());
+        let stream = reader.fetch_result().await.unwrap();
+        assert!(!reader.inner.is_volume_operation().unwrap());
+        drop(stream);
+        drop(reader);
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+        assert!(!server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.method.as_str() == "GET"));
+    }
+
+    #[tokio::test]
+    async fn cached_apc_terminal_status_finalizes_error_telemetry_once() {
+        use crate::telemetry::test_support::CapturingTelemetryExporter;
+        use crate::{AuthConfig, ConnectionConfig, Session, TelemetryConfig};
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (state, error_name) in [("FAILED", "SqlError"), ("CANCELED", "Cancelled")] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/sessions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"session_id":"telemetry-session"})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST")).and(path("/api/2.0/sql/statements"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"statement_id":"terminal-error", "status":{"state":state, "sql_state":"42000", "error":{"message":"server failure"}}})))
+                .mount(&server).await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            let exporter = CapturingTelemetryExporter::default();
+            let session = Session::builder()
+                .connection(
+                    ConnectionConfig::from_http_path(server.uri(), "/o/123/cluster-1").unwrap(),
+                )
+                .auth(AuthConfig::Pat {
+                    token: "test-token".into(),
+                    identity_federation_client_id: None,
+                })
+                .telemetry(TelemetryConfig {
+                    enabled: Some(true),
+                    batch_size: 1,
+                    flush_interval: Duration::from_millis(10),
+                    exporter: Some(Arc::new(exporter.clone())),
+                    ..TelemetryConfig::default()
+                })
+                .open()
+                .await
+                .unwrap();
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT missing_column");
+            let executed = statement.submit().await.unwrap();
+            for _ in 0..2 {
+                let status = executed.status().await.unwrap();
+                assert!(matches!(
+                    (state, status),
+                    ("FAILED", StatementStatus::Failed(_))
+                        | ("CANCELED", StatementStatus::Cancelled)
+                ));
+            }
+            let events = || {
+                exporter
+                    .requests()
+                    .into_iter()
+                    .flat_map(|r| r.proto_logs)
+                    .map(|log| serde_json::from_str::<serde_json::Value>(&log).unwrap())
+                    .filter(|log| {
+                        log["entry"]["sql_driver_log"]["sql_operation"]["operation_detail"]
+                            ["operation_type"]
+                            == "EXECUTE_STATEMENT_ASYNC"
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // Observe finalization while the owner remains open: close/drop must not supply it.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while events().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("cached terminal status must export an error event before owner close");
+            executed.close().await.unwrap();
+            drop(executed);
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+            let captured = events();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(
+                captured[0]["entry"]["sql_driver_log"]["error_info"]["error_name"].as_str(),
+                Some(error_name)
+            );
+            assert!(!server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.method.as_str() == "GET"));
+        }
+    }
 
     #[test]
     fn status_as_str_covers_all_variants() {

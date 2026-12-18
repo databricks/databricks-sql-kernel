@@ -289,6 +289,26 @@ pub struct ResultData {
     pub attachment: Option<Vec<u8>>,
 }
 
+/// One bare Arrow IPC record-batch message; the schema lives in the manifest.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct NativeArrowBatch {
+    #[serde(default, deserialize_with = "deserialize_base64_attachment")]
+    pub batch: Option<Vec<u8>>,
+    #[serde(default)]
+    pub row_count: Option<i64>,
+}
+
+pub(crate) fn deserialize_base64_schema<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<u8>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .map(|value| STANDARD.decode(value).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
 /// Deserialize base64-encoded attachment field from JSON.
 ///
 /// Decodes from the JSON string in place (borrowed when it has no escapes)

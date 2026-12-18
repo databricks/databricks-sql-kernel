@@ -255,6 +255,10 @@ void kernel_session_config_free(KernelSessionConfig* config);
 KernelStatusCode kernel_session_config_set_warehouse(KernelSessionConfig* config,
                                                      const char* host,
                                                      const char* warehouse_id);
+/* URL-only target selection: warehouse/endpoint paths, or concrete
+ * /o/<org>/<cluster> and /sql/protocolv1/o/<org>/<cluster> APC paths.
+ * Malformed or ambiguous paths fail at open with InvalidArgument / HY009.
+ * No APC enablement setter is needed. */
 KernelStatusCode kernel_session_config_set_http_path(KernelSessionConfig* config,
                                                      const char* host,
                                                      const char* http_path);
@@ -781,6 +785,13 @@ KernelStatusCode kernel_session_close(kernel_session_t* session);
  * A host backing SQL_ATTR_CONNECTION_DEAD should read `true` as
  * "not known-dead", not a positive liveness guarantee. No ownership. */
 KernelStatusCode kernel_session_is_open(const kernel_session_t* session, bool* out);
+
+/* Read the frozen URL-selected target kind: true for an all-purpose cluster,
+ * false for a SQL warehouse. Local read; no I/O or ownership transfer.
+ * Call only after a successful kernel_session_open and before kernel_session_close.
+ * Both pointers must be non-NULL; invalid arguments return InvalidArgument. */
+KernelStatusCode kernel_session_is_all_purpose_cluster(const kernel_session_t* session,
+                                                       bool* out);
 
 /* Actively validate the session against the server by round-tripping a
  * lightweight `SELECT 1` test query (result discarded). This is the

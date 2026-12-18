@@ -458,7 +458,13 @@ fn build_connection_params(
     DriverConnectionParameters {
         check_certificate_revocation: tls.check_certificate_revocation,
         accept_undetermined_certificate_revocation: tls.accept_undetermined_certificate_revocation,
-        http_path: Some(format!("/sql/1.0/warehouses/{}", connection.warehouse_id)),
+        http_path: Some(match &connection.cluster_id {
+            Some(cluster) => format!(
+                "/o/{}/{cluster}",
+                connection.org_id.as_deref().unwrap_or_default()
+            ),
+            None => format!("/sql/1.0/warehouses/{}", connection.warehouse_id),
+        }),
         mode: Some(DriverMode::Sea),
         host_info: Some(HostDetails {
             host_url: Some(connection.host.clone()),
@@ -473,6 +479,21 @@ fn build_connection_params(
         auto_commit: Some(true),
         ..Default::default()
     }
+}
+
+#[test]
+fn apc_connection_telemetry_uses_the_cluster_path_not_a_warehouse_placeholder() {
+    let connection =
+        ConnectionConfig::from_http_path("example.invalid", "/o/123/cluster-1").unwrap();
+    let parameters = build_connection_params(
+        &connection,
+        &AuthConfig::Pat {
+            token: "test-token".into(),
+            identity_federation_client_id: None,
+        },
+        &crate::config::TlsConfig::default(),
+    );
+    assert_eq!(parameters.http_path.as_deref(), Some("/o/123/cluster-1"));
 }
 
 fn auth_type(auth: &AuthConfig) -> String {

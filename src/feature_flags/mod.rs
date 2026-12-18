@@ -545,6 +545,58 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn apc_org_header_is_not_added_to_connector_requests() {
+        for sea_only in [true, false] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            let target = if sea_only {
+                crate::config::ComputeTarget::AllPurposeCluster("cluster-1".into())
+            } else {
+                crate::config::ComputeTarget::Warehouse("wh".into())
+            };
+            let client = Arc::new(
+                DatabricksHttpClient::new(
+                    HttpClientConfig {
+                        org_id: Some("123".into()),
+                        ..HttpClientConfig::default()
+                    },
+                    HashMap::new(),
+                )
+                .unwrap()
+                .scope_org_id_to_target(&target),
+            );
+            client.set_auth_provider(Arc::new(PersonalAccessToken::new("test-token")));
+            let resolver = FeatureFlagResolver::with_cache(
+                server.uri(),
+                client,
+                ClientIdentity::new(ClientType::Odbc, "1.2.3"),
+                Arc::new(FeatureFlagCache::default()),
+            );
+            resolver
+                .authenticated_request()
+                .await
+                .unwrap()
+                .send()
+                .await
+                .unwrap();
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let request = &requests[0];
+            assert_eq!(request.headers["authorization"], "Bearer test-token");
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-databricks-org-id")
+                    .map(|v| v.to_str().unwrap()),
+                if sea_only { None } else { Some("123") }
+            );
+        }
+    }
+
     #[test]
     fn request_timeout_respects_a_shorter_client_timeout() {
         let http_client = Arc::new(
