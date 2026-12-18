@@ -43,6 +43,7 @@ impl TelemetryRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_config(
         config: &TelemetryConfig,
         connection: &ConnectionConfig,
@@ -51,6 +52,7 @@ impl TelemetryRuntime {
         system_configuration: Option<DriverSystemConfiguration>,
         http_client: Arc<DatabricksHttpClient>,
         session_id: String,
+        proxy_relay: bool,
     ) -> Self {
         if !valid_config(config) {
             return Self::disabled();
@@ -67,8 +69,16 @@ impl TelemetryRuntime {
             connection_params: build_connection_params(connection, auth, tls),
             auth_type: auth_type(auth),
         });
-        let cache_key = telemetry_cache_key(&connection.host, http_client.revocation());
-        let (exporter, bypass_cache) = exporter_for_config(config, connection, http_client);
+        let cache_key = session_cache_key(
+            &connection.host,
+            http_client.revocation(),
+            proxy_relay.then_some(session.session_id.as_str()),
+        );
+        // The process-global breaker map never evicts, so the breaker stays keyed by host and
+        // revocation mode, not by a relayed session's own cache key.
+        let breaker_key = telemetry_cache_key(&connection.host, http_client.revocation());
+        let (exporter, bypass_cache) =
+            exporter_for_config(config, connection, http_client, &breaker_key);
         let Some(lease) = TelemetryClientManager::global().get_or_create(
             &cache_key,
             config,
@@ -326,8 +336,9 @@ fn exporter_for_config(
     config: &TelemetryConfig,
     connection: &ConnectionConfig,
     http_client: Arc<DatabricksHttpClient>,
+    breaker_key: &str,
 ) -> (Arc<dyn TelemetryExporter>, bool) {
-    // The circuit breaker follows the client cache key, so sessions with different revocation
+    // `breaker_key` is the host plus the revocation mode, so sessions with different revocation
     // modes to one host get separate breakers.
     // A session whose requests go through a host HTTP sender gets its own
     // unmanaged telemetry client: a cached per-host client keeps the HTTP client
@@ -338,12 +349,11 @@ fn exporter_for_config(
     // host proxy resolver is isolated the same way, so its telemetry follows its
     // own routing and the resolver is released when the session is dropped.
     let host_sender = http_client.host_sender().is_some() || http_client.proxy_resolver().is_some();
-    let breaker_key = telemetry_cache_key(&connection.host, http_client.revocation());
     let wrap = |exporter: Arc<dyn TelemetryExporter>| {
         if host_sender {
             maybe_wrap_exporter_unshared(&connection.host, config, exporter)
         } else {
-            maybe_wrap_exporter(&connection.host, &breaker_key, config, exporter)
+            maybe_wrap_exporter(&connection.host, breaker_key, config, exporter)
         }
     };
     #[cfg(test)]
@@ -381,6 +391,22 @@ pub(super) fn telemetry_cache_key(host: &str, revocation: Option<bool>) -> Strin
         Some(true) => "accept_undetermined",
     };
     format!("{host}|revocation={mode}")
+}
+
+/// The cache key of a session's telemetry client. A Negotiate session's HTTP
+/// client goes through its own proxy relay, which stops when that session
+/// is dropped, so its telemetry client is keyed by `relayed_session_id` and
+/// never shared with another session.
+fn session_cache_key(
+    host: &str,
+    revocation: Option<bool>,
+    relayed_session_id: Option<&str>,
+) -> String {
+    let key = telemetry_cache_key(host, revocation);
+    match relayed_session_id {
+        Some(session_id) => format!("{key}|proxy_relay_session={session_id}"),
+        None => key,
+    }
 }
 
 fn build_system_configuration(
@@ -534,6 +560,18 @@ mod tests {
         let params = build_connection_params(&connection, &auth, &unset);
         assert_eq!(params.check_certificate_revocation, None);
         assert_eq!(params.accept_undetermined_certificate_revocation, None);
+    }
+
+    #[test]
+    fn relayed_sessions_get_their_own_telemetry_client() {
+        let plain = session_cache_key("example.com", None, None);
+        assert_eq!(plain, telemetry_cache_key("example.com", None));
+        let relayed = session_cache_key("example.com", None, Some("sess-1"));
+        assert_ne!(relayed, plain);
+        assert_ne!(
+            relayed,
+            session_cache_key("example.com", None, Some("sess-2"))
+        );
     }
 
     #[test]

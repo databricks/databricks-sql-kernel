@@ -58,7 +58,7 @@ use crate::client::transport::ExecutionParams;
 use crate::client::{DirectOutcome, ExecutionTimeout};
 use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
-use crate::result_stream::ResultStream;
+use crate::result_stream::{ResultStream, StatementCloseGuard};
 use crate::session::SessionInner;
 use crate::statement::executed::ExecutedStatement;
 use crate::statement::executed_async::ExecutedAsyncStatement;
@@ -158,6 +158,7 @@ fn build_execute_params(
         parameter_sets: Vec::new(),
         status_poll_telemetry: None,
         lz4_compression: spec.lz4_compression,
+        abort_cleanup: false,
     };
     if spec.parameter_sets.is_empty() {
         exec_params.scalar.parameters = build_parameters(
@@ -311,6 +312,9 @@ pub struct Statement {
     /// The current execution's Volume transfer state, shared with
     /// [`StatementCanceller`].
     volume: VolumeSlot,
+    /// When set, arms best-effort server cleanup if `execute` is dropped before
+    /// returning an `ExecutedStatement`.
+    abort_cleanup: bool,
 }
 
 impl Statement {
@@ -326,7 +330,14 @@ impl Statement {
             last_closed: None,
             inflight_id: Arc::new(Mutex::new(None)),
             volume,
+            abort_cleanup: false,
         }
+    }
+
+    /// Arm best-effort server cleanup if an execution future is dropped before
+    /// returning an `ExecutedStatement`.
+    pub(crate) fn enable_abort_cleanup(&mut self) {
+        self.abort_cleanup = true;
     }
 
     /// Produce a detached [`StatementCanceller`] that can cancel the
@@ -419,6 +430,9 @@ impl Statement {
         let volume = self.begin_volume();
         let telemetry = self.statement_telemetry(OperationType::ExecuteStatement);
         let telemetry_for_body = telemetry.clone();
+        // With abort cleanup on, this owns the statement from the transport's
+        // return until its handle exists, so a dropped execution still closes it.
+        let mut abort_close: Option<StatementCloseGuard> = None;
         let mut result = async {
             self.invalidate_prior().await;
             let (sql, mut exec_params) = self.prepare_for_dispatch(None)?;
@@ -427,7 +441,9 @@ impl Statement {
                 Arc::clone(&self.session),
                 Arc::clone(&self.inflight_id),
             );
-            let guard = cancel_state.guard();
+            // Transport abort cleanup cancels and closes on drop; skip the
+            // statement-level cancel guard when opted in to avoid a duplicate cancel RPC.
+            let guard = (!self.abort_cleanup).then(|| cancel_state.guard());
 
             // Publish the server statement id to the shared in-flight
             // slot as soon as the initial POST returns (the transport
@@ -437,6 +453,7 @@ impl Statement {
             // now.
             exec_params.scalar.inflight_id_observer = Some(Arc::clone(&self.inflight_id));
             exec_params.status_poll_telemetry = Some(telemetry_for_body.clone());
+            exec_params.abort_cleanup = self.abort_cleanup;
 
             // SeaRestTransport::execute_statement polls to completion
             // (10s server-side wait_timeout, then GetStatementStatus
@@ -450,7 +467,9 @@ impl Statement {
                 Ok(result) => result,
                 Err(error) if crate::statement::timeout::is_client_query_timeout(&error) => {
                     // Cleanup owns only the attempt id; defuse the duplicate guard.
-                    guard.defuse();
+                    if let Some(guard) = guard {
+                        guard.defuse();
+                    }
                     self.session
                         .dispatch_timeout_cleanup(error.query_id.clone());
                     return Err(error);
@@ -464,7 +483,9 @@ impl Statement {
             );
 
             cancel_state.observe(&result.statement_id);
-            guard.defuse();
+            if let Some(guard) = guard {
+                guard.defuse();
+            }
 
             let valid = ValidityFlag::new();
             // Only `Closed` triggers the short-circuit. `Succeeded` means
@@ -479,6 +500,12 @@ impl Statement {
             self.last_statement_id = Some(result.statement_id.clone());
             self.last_valid = Some(valid.clone());
             self.last_closed = Some(Arc::clone(&closed));
+            if self.abort_cleanup && !already_closed {
+                abort_close = StatementCloseGuard::new(
+                    Arc::clone(&self.session),
+                    result.statement_id.clone(),
+                );
+            }
 
             let mut result_stream = ResultStream::from_reader(result.reader).await?;
             result_stream.attach_telemetry(telemetry_for_body.clone());
@@ -510,11 +537,18 @@ impl Statement {
                 closed,
                 status,
             );
+            if let Some(guard) = abort_close.take() {
+                guard.disarm();
+            }
             Ok(executed)
         }
         .instrument(span)
         .await;
         if let Err(error) = &mut result {
+            // The failed-execute cleanup below closes the statement instead.
+            if let Some(guard) = abort_close.take() {
+                guard.disarm();
+            }
             self.finish_failed_batch(error).await;
             // A failed execute returns no handle, so close a statement it already ran.
             self.invalidate_prior().await;
