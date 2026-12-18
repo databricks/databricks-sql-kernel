@@ -125,7 +125,7 @@ struct InlineChunkEntry {
     /// `.into_iter()` once we own the entry on the consumer side, so
     /// no shared interior mutability is needed.
     batches: Vec<RecordBatch>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Multi-chunk inline-Arrow streaming provider.
@@ -264,11 +264,14 @@ impl InlineStreamingProvider {
             },
             compression,
             max_chunks_in_memory,
+            false,
             manifest_schema,
             runtime_handle,
         )
     }
 
+    /// APC bounds all payloads, including the consumer's active chunk. Warehouse
+    /// readers retain channel-based prefetch so a window of one still overlaps IO.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_batches(
         source: Arc<dyn InlineChunkSource>,
@@ -276,6 +279,7 @@ impl InlineStreamingProvider {
         initial: DecodedInlineChunk,
         compression: CompressionCodec,
         max_chunks_in_memory: usize,
+        bound_consumer_chunk: bool,
         manifest_schema: Option<SchemaRef>,
         runtime_handle: tokio::runtime::Handle,
     ) -> Result<Arc<Self>> {
@@ -286,8 +290,9 @@ impl InlineStreamingProvider {
             row_count: initial_row_count,
             next_chunk_index,
         } = initial;
-        // Permits cover the consumer, queued chunks and the fetch/decode in flight.
-        let permits = Arc::new(tokio::sync::Semaphore::new(max_chunks_in_memory.max(1)));
+        // APC permits cover the consumer, queue and fetch/decode in flight.
+        let permits = bound_consumer_chunk
+            .then(|| Arc::new(tokio::sync::Semaphore::new(max_chunks_in_memory.max(1))));
 
         // Schema source priority:
         // 1. The first batch of the initial chunk (most-authoritative,
@@ -304,10 +309,12 @@ impl InlineStreamingProvider {
         let initial_entry = InlineChunkEntry {
             chunk_index: initial_chunk_index,
             batches: initial_batches,
-            _permit: permits
-                .clone()
-                .try_acquire_owned()
-                .expect("initial chunk permit"),
+            _permit: permits.as_ref().map(|permits| {
+                permits
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("initial chunk permit")
+            }),
         };
 
         // Bound the window at >=1 so the channel can always accept
@@ -315,10 +322,9 @@ impl InlineStreamingProvider {
         // caller passed 0 by mistake.
         let max_in_memory = max_chunks_in_memory.max(1);
 
-        // Channel capacity = max_in_memory - 1: the consumer always
-        // holds one chunk in `current`, so total chunks in memory =
-        // 1 (current) + channel.len() ≤ max_in_memory. mpsc requires
-        // capacity ≥ 1, so saturate at 1.
+        // Preserve the warehouse channel bound (plus its in-flight fetch).
+        // APC's semaphore additionally bounds all live chunks, even at one.
+        // mpsc requires capacity >= 1, so saturate at 1.
         let channel_cap = max_in_memory.saturating_sub(1).max(1);
         let (tx, rx) = mpsc::channel::<Result<InlineChunkEntry>>(channel_cap);
 
@@ -472,7 +478,7 @@ struct PrefetchTask {
     tx: mpsc::Sender<Result<InlineChunkEntry>>,
     next_chunk_index: i64,
     next_row_offset: i64,
-    permits: Arc<tokio::sync::Semaphore>,
+    permits: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl PrefetchTask {
@@ -485,8 +491,13 @@ impl PrefetchTask {
             let chunk_index = self.next_chunk_index;
             let row_offset = self.next_row_offset;
 
-            let Ok(permit) = self.permits.clone().acquire_owned().await else {
-                return;
+            let permit = if let Some(permits) = &self.permits {
+                let Ok(permit) = permits.clone().acquire_owned().await else {
+                    return;
+                };
+                Some(permit)
+            } else {
+                None
             };
             let fetch_result = match self
                 .source
@@ -1089,6 +1100,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warehouse_window_one_prefetches_while_consumer_holds_initial_chunk() {
+        let (initial_bytes, c0, c1, c2) = three_chunk_fixture();
+        let mock = MockSource::new(vec![c1, c2]);
+        let provider = InlineStreamingProvider::new(
+            mock.clone(),
+            "warehouse",
+            &initial_bytes,
+            c0.chunk_index,
+            c0.row_offset,
+            c0.row_count,
+            c0.next_chunk_index,
+            CompressionCodec::None,
+            1,
+            None,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while mock.call_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("warehouse prefetch must overlap consumption even with a window of one");
+        let mut rows = 0;
+        while let Some(batch) = provider.next_batch().await.unwrap() {
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 9);
+        assert_eq!(mock.call_count(), 2);
+    }
+
+    #[tokio::test]
     async fn payload_window_includes_consumer_queue_and_inflight_fetch() {
         for window in [1, 2, 4] {
             let chunks = (1..10)
@@ -1101,16 +1145,20 @@ mod tests {
                 })
                 .collect();
             let mock = MockSource::new(chunks);
-            let provider = InlineStreamingProvider::new(
+            let provider = InlineStreamingProvider::from_batches(
                 mock.clone(),
-                "bounded",
-                &build_ipc_bytes(&[0]),
-                0,
-                0,
-                1,
-                Some(1),
+                "bounded".into(),
+                DecodedInlineChunk {
+                    batches: parse_arrow_ipc(&build_ipc_bytes(&[0]), CompressionCodec::None)
+                        .unwrap(),
+                    chunk_index: 0,
+                    row_offset: 0,
+                    row_count: 1,
+                    next_chunk_index: Some(1),
+                },
                 CompressionCodec::None,
                 window,
+                true,
                 None,
                 tokio::runtime::Handle::current(),
             )

@@ -71,14 +71,14 @@ async fn open_with_results(
     http: HttpConfig,
     results: ResultConfig,
 ) -> Session {
-    open_with_timezone(server, http, results, "UTC").await
+    open_with_timezone(server, http, results, Some("UTC")).await
 }
 
 async fn open_with_timezone(
     server: &MockServer,
     http: HttpConfig,
     results: ResultConfig,
-    timezone: &str,
+    timezone: Option<&str>,
 ) -> Session {
     Session::builder()
         .connection(
@@ -91,10 +91,12 @@ async fn open_with_timezone(
         })
         .result(results)
         .http(http)
-        .session_conf(std::collections::HashMap::from([(
-            "TIMEZONE".into(),
-            timezone.into(),
-        )]))
+        .session_conf(
+            timezone
+                .into_iter()
+                .map(|zone| ("TIMEZONE".into(), zone.into()))
+                .collect(),
+        )
         .open()
         .await
         .unwrap()
@@ -206,7 +208,9 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
             if manifest_only {
                 terminal.as_object_mut().unwrap().remove("result");
                 let mut page = first["result"].clone();
-                page["manifest"] = json!({"format":"ARROW_BATCH"});
+                page["manifest"] = first["manifest"].clone();
+                // Logical columns may arrive only with the first targeted page.
+                terminal["manifest"]["schema"] = json!({"column_count":1});
                 Mock::given(method("GET"))
                     .and(path(
                         "/api/2.0/sql/statements/raw-statement/result/chunks/0",
@@ -263,6 +267,9 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
             let mut executed = statement.execute().await.unwrap();
             let schema = executed.schema();
             assert_eq!(schema.field(0).name(), "value");
+            for key in ["databricks.type_name", "databricks.type_text"] {
+                assert_eq!(schema.field(0).metadata().get(key).unwrap(), "BIGINT");
+            }
             let mut rows = Vec::new();
             while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
                 assert_eq!(batch.schema(), schema);
@@ -483,7 +490,7 @@ async fn columnar_timestamps_use_session_timezone_on_initial_and_continuation_pa
             &server,
             HttpConfig::default(),
             ResultConfig::default(),
-            timezone,
+            Some(timezone),
         )
         .await;
         let mut body = json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
@@ -548,6 +555,65 @@ async fn columnar_timestamps_use_session_timezone_on_initial_and_continuation_pa
 }
 
 #[tokio::test]
+async fn columnar_timestamps_without_a_configured_zone_do_not_assume_utc() {
+    use arrow_array::TimestampMicrosecondArray;
+
+    for (type_name, is_null) in [
+        ("TIMESTAMP", false),
+        ("TIMESTAMP_NTZ", false),
+        ("TIMESTAMP", true),
+    ] {
+        let server = server().await;
+        let session = open_with_timezone(
+            &server,
+            HttpConfig::default(),
+            ResultConfig::default(),
+            None,
+        )
+        .await;
+        execute_body(
+            &server,
+            json!({
+                "statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
+                "manifest":{"schema":{"columns":[
+                    {"name":"t", "type_name":type_name, "type_text":type_name, "position":0}]}},
+                "result":{"columnar_data":{"columns":[{
+                    "string_values":{"values":["1970-01-01 00:00:00"]},
+                    "null_mask":STANDARD.encode([u8::from(is_null)])}]}}
+            }),
+        )
+        .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT timestamp_value");
+        let result = statement.execute().await;
+        if type_name == "TIMESTAMP" && !is_null {
+            let error = result.err().expect("the server's default zone is unknown");
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
+            assert!(error.message.contains("session time zone"));
+        } else {
+            let mut executed = result.unwrap();
+            let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
+                panic!("expected timestamp batch")
+            };
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap();
+            assert_eq!(values.is_null(0), is_null);
+            if !is_null {
+                assert_eq!(values.value(0), 0);
+            }
+            assert!(executed.next_batch().await.unwrap().is_none());
+            executed.close().await.unwrap();
+        }
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn columnar_timestamps_do_not_guess_the_zone_after_session_sql_changes() {
     use arrow_array::TimestampMicrosecondArray;
     use wiremock::matchers::body_partial_json;
@@ -560,6 +626,8 @@ async fn columnar_timestamps_do_not_guess_the_zone_after_session_sql_changes() {
         "/* outer /* inner */ still comment */ SET TIME ZONE LOCAL",
         "RESET",
         "EXECUTE IMMEDIATE 'SET TIME ZONE LOCAL'",
+        r"SELECT r'\'; SET TIME ZONE LOCAL",
+        r#"SELECT R"\"; RESET"#,
     ] {
         let server = server().await;
         let session = open(&server, false).await;
@@ -681,7 +749,8 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                     ))
                     .respond_with(ResponseTemplate::new(200).set_body_json({
                         let mut page = initial;
-                        page["manifest"] = json!({"format":"ARROW_STREAM"});
+                        page["manifest"] = body["manifest"].clone();
+                        body["manifest"]["schema"] = json!({"column_count":1});
                         page
                     }))
                     .expect(1)
@@ -706,6 +775,9 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
             let mut executed = statement.execute().await.unwrap();
             let schema = executed.schema();
             assert_eq!(schema.field(0).name(), "value");
+            for key in ["databricks.type_name", "databricks.type_text"] {
+                assert_eq!(schema.field(0).metadata().get(key).unwrap(), "BIGINT");
+            }
             let mut rows = Vec::new();
             while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
                 assert_eq!(batch.schema(), schema);
@@ -1674,7 +1746,8 @@ fn target_paths_are_strict_and_errors_do_not_echo_input() {
 
 #[tokio::test]
 async fn deferred_builder_path_errors_preserve_structural_diagnostics() {
-    let server = server().await;
+    // A pooled API listener can receive cleanup from its previous owner.
+    let server = MockServer::builder().start().await;
     for path in [
         "/o/123/sensitive/extra",
         "/o/123/cluster-1/",
@@ -1700,7 +1773,8 @@ async fn deferred_builder_path_errors_preserve_structural_diagnostics() {
 
 #[tokio::test]
 async fn ambiguous_apc_configuration_is_rejected_before_network_access() {
-    let server = server().await;
+    // Keep the no-network assertion independent of delayed cleanup in other tests.
+    let server = MockServer::builder().start().await;
     for change in [0, 1, 2] {
         let mut connection =
             ConnectionConfig::from_http_path(server.uri(), "/o/123/cluster-1").unwrap();
