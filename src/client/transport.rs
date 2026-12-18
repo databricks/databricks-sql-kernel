@@ -193,6 +193,7 @@ pub(crate) struct ExecuteResultData {
     /// Present when server returns inline results instead of CloudFetch.
     pub(crate) inline_arrow_data: Option<Vec<u8>>,
     pub(crate) inline_arrow_batches: Option<Vec<crate::types::sea::NativeArrowBatch>>,
+    pub(crate) columnar_data: Option<crate::reader::columnar::ColumnarData>,
     /// Per-chunk metadata for the inline-Arrow streaming path. Only
     /// meaningful when `inline_arrow_data` is `Some(_)`. The
     /// `inline_next_chunk_index` field is the signal: `Some(N)` →
@@ -217,7 +218,8 @@ impl ExecuteResponse {
                     || result
                         .inline_arrow_batches
                         .as_ref()
-                        .is_some_and(|b| !b.is_empty()))
+                        .is_some_and(|b| !b.is_empty())
+                    || result.columnar_data.is_some())
                 && result.inline_next_chunk_index.is_none()
         })
     }
@@ -407,6 +409,18 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
     ) -> Result<ExecuteResponse>;
 
     // --- Result Fetching (CloudFetch) ---
+
+    /// Fetch APC result data without assuming inline or external delivery.
+    async fn apc_result_page(
+        &self,
+        _statement_id: &str,
+        _chunk_index: i64,
+        _row_offset: i64,
+        _session_attribution: SessionAttribution,
+    ) -> Result<(Option<ResultManifest>, ExecuteResultData)> {
+        Err(crate::kernel_error::Error::not_implemented()
+            .message("transport does not support APC result pages"))
+    }
 
     /// Fetch chunk links for CloudFetch.
     ///

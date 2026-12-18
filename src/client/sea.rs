@@ -518,11 +518,92 @@ impl SeaRestTransport {
             external_links,
             inline_arrow_data: result.attachment,
             inline_arrow_batches: result.arrow_batches,
+            columnar_data: result.columnar_data,
             inline_chunk_index: result.chunk_index,
             inline_row_offset: result.row_offset,
             inline_row_count: result.row_count,
             inline_next_chunk_index: result.next_chunk_index,
         })
+    }
+
+    fn convert_apc_result_data(
+        result: crate::types::sea::ResultData,
+        statement_id: &str,
+    ) -> Result<ExecuteResultData> {
+        let has_payload = result.attachment.is_some()
+            || result.columnar_data.is_some()
+            || result.arrow_batches.as_ref().is_some_and(|b| !b.is_empty())
+            || result
+                .external_links
+                .as_ref()
+                .is_some_and(|l| !l.is_empty());
+        if !has_payload
+            && result.data_array.as_ref().is_some_and(|data| {
+                !data.is_empty()
+            })
+        {
+            return Err(Error::not_implemented()
+                .message("APC JSON results are not supported")
+                .with_sql_state("HYC00"));
+        }
+        let external_links = result
+            .external_links
+            .as_ref()
+            .map(|links| {
+                links
+                    .iter()
+                    .map(CloudFetchLink::from_external_link)
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()
+            .map_err(|_| {
+                Error::data_loss()
+                    .message("malformed APC external result link")
+                    .with_sql_state("HY000")
+            })?;
+        let mut converted = ExecuteResultData {
+            next_chunk_internal_link: result.next_chunk_internal_link,
+            external_links,
+            inline_arrow_data: result.attachment,
+            inline_arrow_batches: result.arrow_batches,
+            columnar_data: result.columnar_data,
+            inline_chunk_index: None,
+            inline_row_offset: None,
+            inline_row_count: None,
+            inline_next_chunk_index: result.next_chunk_index,
+        };
+        if let Some(link) = converted
+            .next_chunk_internal_link
+            .as_deref()
+            .filter(|_| converted.inline_next_chunk_index.is_none())
+        {
+            // Extract only the cursor. Never follow a server-provided URL: fetches
+            // use the saved SEA host, statement identity and APC target.
+            let url = reqwest::Url::parse(link).or_else(|_| {
+                reqwest::Url::parse("https://sea.invalid/")
+                    .expect("static base URL")
+                    .join(link)
+            });
+            let index = url
+                .ok()
+                .filter(|url| url.fragment().is_none())
+                .and_then(|url| {
+                    url.path()
+                        .strip_prefix(&format!(
+                            "/api/2.0/sql/statements/{statement_id}/result/chunks/"
+                        ))?
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|index| *index >= 0)
+                })
+                .ok_or_else(|| {
+                    Error::data_loss()
+                        .message("invalid APC internal continuation link")
+                        .with_sql_state("HY000")
+                })?;
+            converted.inline_next_chunk_index = Some(index);
+        }
+        Ok(converted)
     }
 
     fn parse_response(body: &[u8], apc: bool, phase: &str) -> Result<ExecuteResponse> {
@@ -557,36 +638,20 @@ impl SeaRestTransport {
                     .message(format!("APC {phase} response is missing statement_id"))
                     .with_sql_state("HY000"));
             }
-            if let Some(result) = &response.result {
-                let unsupported = if result
-                    .external_links
-                    .as_ref()
-                    .is_some_and(|links| !links.is_empty())
-                {
-                    Some("APC external delivery is not supported")
-                } else if result.attachment.is_none()
-                    && result
-                        .arrow_batches
-                        .as_ref()
-                        .is_none_or(|batches| batches.is_empty())
-                    && result
-                        .data_array
-                        .as_ref()
-                        .is_some_and(|rows| !rows.is_empty())
-                {
-                    Some("APC JSON results are not supported")
-                } else {
-                    None
-                };
-                if let Some(message) = unsupported {
-                    return Err(Error::not_implemented()
-                        .message(message)
-                        .with_sql_state("HYC00")
-                        .with_query_id(&response.statement_id));
-                }
-            }
+            let result = response
+                .result
+                .map(|result| Self::convert_apc_result_data(result, &response.statement_id))
+                .transpose()
+                .map_err(|error| error.with_query_id(&response.statement_id))?;
+            Ok(ExecuteResponse {
+                statement_id: response.statement_id,
+                status: response.status,
+                manifest: response.manifest,
+                result,
+            })
+        } else {
+            Self::convert_response(response)
         }
-        Self::convert_response(response)
     }
 
     /// Fetch and decode a statement status without materialising any result data.
@@ -929,11 +994,9 @@ impl SeaRestTransport {
             ),
             Some(SessionRoute::Realtime { .. }) => (None, None),
         };
-        // P1 APC only supports uncompressed inline Arrow. Preserve warehouse overrides.
-        let compression = if !self.is_all_purpose_cluster()
-            && params
-                .lz4_compression
-                .unwrap_or(self.config.lz4_compression_enabled)
+        let compression = if params
+            .lz4_compression
+            .unwrap_or(self.config.lz4_compression_enabled)
         {
             "LZ4_FRAME"
         } else {
@@ -1927,6 +1990,58 @@ impl Transport for SeaRestTransport {
     ) -> Result<ExecuteResponse> {
         self.get_statement_status(statement_id, session_attribution)
             .await
+    }
+
+    async fn apc_result_page(
+        &self,
+        statement_id: &str,
+        chunk_index: i64,
+        row_offset: i64,
+        session_attribution: SessionAttribution,
+    ) -> Result<(Option<crate::types::sea::ResultManifest>, ExecuteResultData)> {
+        if statement_id.is_empty() || chunk_index < 0 || row_offset < 0 {
+            return Err(Error::data_loss()
+                .message("invalid APC result cursor")
+                .with_sql_state("HY000"));
+        }
+        let url = self.target_query(format!(
+            "{}/statements/{}/result/chunks/{}?row_offset={}",
+            self.statement_read_base_url(session_attribution),
+            statement_id,
+            chunk_index,
+            row_offset,
+        ))?;
+        let request = self
+            .http_client
+            .inner()
+            .request(Method::GET, &url)
+            .build()
+            .map_err(|e| {
+                Error::invalid_argument().message(format!("Failed to build request: {e}"))
+            })?;
+        let response = self
+            .http_client
+            .execute(request, RequestType::GetResultChunks)
+            .await?;
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| Error::network_error().message(format!("Failed to read response: {e}")))?;
+        #[derive(serde::Deserialize)]
+        struct Page {
+            #[serde(default)]
+            manifest: Option<crate::types::sea::ResultManifest>,
+            #[serde(flatten)]
+            data: crate::types::sea::ResultData,
+        }
+        let page: Page = serde_json::from_slice(&body).map_err(|_| {
+            Error::data_loss()
+                .message("malformed APC result page")
+                .with_sql_state("HY000")
+        })?;
+        let manifest = page.manifest.map(Into::into);
+        let data = Self::convert_apc_result_data(page.data, statement_id)?;
+        Ok((manifest, data))
     }
 
     async fn get_result_chunks(

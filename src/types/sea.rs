@@ -290,6 +290,8 @@ pub struct ResultData {
     /// Bare Arrow IPC batches whose physical schema is carried in the manifest.
     #[serde(default)]
     pub arrow_batches: Option<Vec<NativeArrowBatch>>,
+    #[serde(default)]
+    pub(crate) columnar_data: Option<crate::reader::columnar::ColumnarData>,
 }
 
 /// One bare Arrow IPC record-batch message; the schema lives in the manifest.

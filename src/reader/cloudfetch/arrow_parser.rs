@@ -117,28 +117,28 @@ impl<'a> Read for MultiFrameLz4Reader<'a> {
     }
 }
 
-/// Decode uncompressed bare APC batch messages after their separate schema.
+/// Decode APC batch messages after their separate schema, or a complete stream
+/// when `schema` is empty. Compression applies only to the payload bytes.
 pub(crate) fn parse_arrow_batch(
     schema: &[u8],
     batch: &[u8],
+    compression: CompressionCodec,
 ) -> Result<(arrow_schema::SchemaRef, Vec<RecordBatch>)> {
     let schema = schema
         .strip_suffix(&[255, 255, 255, 255, 0, 0, 0, 0])
         .unwrap_or(schema);
-    let reader = StreamReader::try_new(
-        BufReader::new(Cursor::new(schema).chain(Cursor::new(batch))),
-        None,
-    )
-    .map_err(|e| {
-        Error::data_loss()
-            .message(format!("invalid APC Arrow stream: {e}"))
-            .with_sql_state("HY000")
-    })?;
+    let payload: Box<dyn Read + '_> = match compression {
+        CompressionCodec::None => Box::new(Cursor::new(batch)),
+        CompressionCodec::Lz4Frame => Box::new(MultiFrameLz4Reader::new(batch)),
+    };
+    let reader = StreamReader::try_new(BufReader::new(Cursor::new(schema).chain(payload)), None)
+        .map_err(|e| {
+            Error::data_loss()
+                .message(format!("invalid APC Arrow stream: {e}"))
+                .with_sql_state("HY000")
+        })?;
     let schema = reader.schema();
-    // One batch is supported; a second proves unsupported multi-batch delivery.
-    // Never decode the rest of an arbitrarily large result to make that decision.
     let batches = reader
-        .take(2)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| {
             Error::data_loss()

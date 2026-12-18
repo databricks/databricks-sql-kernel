@@ -42,6 +42,7 @@ pub struct ChunkDownloader {
     http_client: Arc<DatabricksHttpClient>,
     compression: CompressionCodec,
     speed_threshold_mbps: f64,
+    apc_schema: Option<arrow_schema::SchemaRef>,
 }
 
 impl ChunkDownloader {
@@ -60,7 +61,13 @@ impl ChunkDownloader {
             http_client,
             compression,
             speed_threshold_mbps,
+            apc_schema: None,
         }
+    }
+
+    pub(crate) fn with_apc_schema(mut self, schema: arrow_schema::SchemaRef) -> Self {
+        self.apc_schema = Some(schema);
+        self
     }
 
     /// Download a chunk from the given link.
@@ -149,7 +156,31 @@ impl ChunkDownloader {
         }
 
         // Parse Arrow IPC data
-        let batches = parse_arrow_ipc(&bytes, self.compression)?;
+        let batches = parse_arrow_ipc(&bytes, self.compression).map_err(|error| {
+            if self.apc_schema.is_some() {
+                Error::data_loss()
+                    .message("invalid APC external Arrow stream")
+                    .with_sql_state("HY000")
+            } else {
+                error
+            }
+        })?;
+        if let Some(ref schema) = self.apc_schema {
+            let rows = batches
+                .iter()
+                .map(|batch| batch.num_rows() as i64)
+                .sum::<i64>();
+            if batches.is_empty()
+                || rows != link.row_count
+                || batches
+                    .iter()
+                    .any(|batch| batch.schema().as_ref() != schema.as_ref())
+            {
+                return Err(Error::data_loss()
+                    .message("APC external payload disagrees with its schema or row count")
+                    .with_sql_state("HY000"));
+            }
+        }
 
         debug!(
             "Parsed chunk {}: {} batches, {} total rows",

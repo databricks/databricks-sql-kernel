@@ -69,19 +69,20 @@ extra segments, query strings, fragments, and legacy `cliservice` placeholders
 are rejected with `HY009`. Existing warehouse and endpoint paths keep their
 warehouse behavior. No enablement setter is required.
 
-This first increment supports unbound SQL, one actual uncompressed inline Arrow
-batch (including a zero-row batch), and genuine resultless commands. Continuation,
-multiple inline batches, external or manifest-only Arrow results, scalar bindings,
-native arrays, and remote catalogs return `HYC00`. Unparseable Arrow payloads
-(including unsupported compression), or a missing physical schema needed by a bare batch, return
-`DataLoss` with `HY000`. Self-contained streams use their embedded schema.
-Informational format labels, logical metadata, counts, and initial positions do
-not override usable Arrow data. Resultless commands need no manifest or explicit
-modified-row count, and SQL size limits are left to the server.
-Deprecated APC row/chunk totals never establish emptiness or truncate rows.
-CreateSession protocol negotiation is captured separately from the FAST session
-version; neither missing negotiation nor V10 enables bindings or native batching
-in this increment. Local metadata remains available.
+APC supports unbound SQL with multiple/compressed inline `ARROW_BATCH` batches,
+`ARROW_STREAM` attachments, logical-schema `COLUMN_BASED_SET` vectors, external
+complete IPC streams, and genuine resultless commands. Manifest-only results
+start with a targeted chunk-zero/row-offset-zero fetch. Continuation uses server
+chunk indices and actual per-page row counts, never deprecated manifest totals
+or chunk lists. Scalar bindings, native arrays, and remote catalogs still return
+`HYC00`; unparseable result data or a missing schema needed for bare batches or
+columnar vectors return `DataLoss` with `HY000`. Self-contained Arrow streams
+use their embedded schema. Informational format labels, logical metadata, counts,
+and echoed positions do not override usable Arrow data. Resultless commands need
+no manifest or explicit modified-row count, and SQL size limits are left to the
+server. CreateSession protocol negotiation remains separate from FAST session versions;
+neither missing negotiation nor V10 enables bound SQL or native batching in this
+increment. Local metadata remains available.
 Client-visible ODBC behavior also requires a matching driver consumer and
 server admission for its real identity; local tests do not establish admission.
 
@@ -92,7 +93,22 @@ Open APC async handles retain one shared immutable terminal response so derived
 readers can read initially delivered rows even when the server reports `CLOSED`.
 Each reader has independent cursor/consumption state and never owns server
 cleanup. Closing the owner or reusing its statement invalidates derived readers.
-Warehouse response buffering remains take-once; this adds no APC paging support.
+Warehouse response buffering remains take-once. Each APC reader has its own
+continuation cursor and bounded payload window. Inline defaults to four chunks;
+standalone CloudFetch defaults to 16. ODBC supplies its own `MaxChunksInMemory`
+policy (default 32, ceiling 256), not the standalone default. CloudFetch retains
+its existing download/concurrency, retry, expiration-refresh, and compression
+policies. Disabling downloads rejects unexpected external links before storage
+access. CloudFetch retains link metadata for fetched pages. Each page selects its
+inline decoder from its payload; changes between inline and external delivery
+within one cursor fail explicitly rather than losing rows.
+
+Payload windows count the active chunk, queued chunks, and fetch/decode work in
+flight; they do not bound chunk bytes or RSS. The shared async terminal snapshot
+can retain initial-response bytes alongside independently decoded reader windows.
+Materialization borrows that snapshot without cloning its payload. Continuation
+does not retain raw inline pages after decoding. No whole-result or RSS bound is
+promised.
 
 ## Community and support
 
