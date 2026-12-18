@@ -1051,7 +1051,9 @@ impl ExecutedAsyncStatement {
         .instrument(span)
         .await;
         if let Err(error) = &result {
-            self.clear_pending_result();
+            if !self.session.transport().is_all_purpose_cluster() {
+                self.clear_pending_result();
+            }
             self.statement_telemetry.finalize(Some(error));
         }
         result
@@ -1083,7 +1085,18 @@ impl ExecutedAsyncStatement {
                     if !self.session.transport().is_all_purpose_cluster() {
                         self.clear_pending_result();
                     }
-                    Arc::new(response)
+                    let response = Arc::new(response);
+                    if self.session.transport().is_all_purpose_cluster() {
+                        // A concurrent poll may have published the first terminal snapshot.
+                        self.record_latest_status(
+                            response.status.clone(),
+                            Some(Arc::clone(&response)),
+                        );
+                        self.check_apc_terminal_error()?;
+                        self.take_pending_result().unwrap_or(response)
+                    } else {
+                        response
+                    }
                 }
             };
             self.materialise_result(response).await
@@ -1091,7 +1104,9 @@ impl ExecutedAsyncStatement {
         .instrument(span)
         .await;
         if let Err(error) = &result {
-            self.clear_pending_result();
+            if !self.session.transport().is_all_purpose_cluster() {
+                self.clear_pending_result();
+            }
             self.statement_telemetry.finalize(Some(error));
         }
         result

@@ -209,6 +209,7 @@ struct ApcCreateSessionResponse {
 
 #[derive(serde::Deserialize)]
 struct ApcExecuteResponse {
+    // Synchronous rejections can omit the ID; parse_response validates it by state.
     #[serde(default)]
     statement_id: String,
     status: crate::types::sea::StatementStatus,
@@ -583,6 +584,16 @@ impl SeaRestTransport {
                     .message(format!("malformed APC {phase} response"))
                     .with_sql_state("HY000")
             })?;
+            if response.statement_id.is_empty()
+                && !matches!(
+                    response.status.state,
+                    StatementState::Failed | StatementState::Canceled
+                )
+            {
+                return Err(Error::data_loss()
+                    .message(format!("APC {phase} response is missing statement_id"))
+                    .with_sql_state("HY000"));
+            }
             let result = response
                 .result
                 .map(|result| {

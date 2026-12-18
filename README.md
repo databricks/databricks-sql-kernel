@@ -63,10 +63,11 @@ See [CONNECTION_PARAMETERS.md](CONNECTION_PARAMETERS.md) for every connection, a
 `ConnectionConfig::from_http_path` and the C ABI's
 `kernel_session_config_set_http_path` select the target from the HTTP path.
 `/o/<org>/<cluster>` and `/sql/protocolv1/o/<org>/<cluster>` select an all-purpose
-cluster, with or without a leading slash or a single trailing slash. Route
-keywords are case-insensitive; org and cluster identities preserve their case.
-Both identifiers must be concrete, nonempty path segments; extra segments,
-query strings, fragments, and legacy `cliservice` placeholders are rejected. Existing warehouse and endpoint paths keep their
+cluster, with or without a leading slash. Route keywords are case-insensitive;
+org and cluster identities preserve their case.
+Both identifiers must be concrete, nonempty path segments; trailing slashes,
+extra segments, query strings, fragments, and legacy `cliservice` placeholders
+are rejected with `HY009`. Existing warehouse and endpoint paths keep their
 warehouse behavior. No enablement setter is required.
 
 This first increment supports unbound SQL, one actual uncompressed inline Arrow

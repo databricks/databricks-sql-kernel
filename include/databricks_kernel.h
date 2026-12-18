@@ -257,7 +257,8 @@ KernelStatusCode kernel_session_config_set_warehouse(KernelSessionConfig* config
                                                      const char* warehouse_id);
 /* URL-only target selection: warehouse/endpoint paths, or concrete
  * /o/<org>/<cluster> and /sql/protocolv1/o/<org>/<cluster> APC paths.
- * Malformed or ambiguous paths fail at open with InvalidArgument / HY009.
+ * Trailing slashes are rejected. Malformed or ambiguous paths fail at open
+ * with InvalidArgument / HY009.
  * No APC enablement setter is needed. */
 KernelStatusCode kernel_session_config_set_http_path(KernelSessionConfig* config,
                                                      const char* host,

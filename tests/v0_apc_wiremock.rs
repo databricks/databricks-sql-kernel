@@ -630,6 +630,59 @@ async fn resultless_initial_metadata_is_validated_before_empty_success() {
 }
 
 #[tokio::test]
+async fn non_error_apc_responses_require_a_statement_id() {
+    for state in ["PENDING", "RUNNING", "SUCCEEDED", "CLOSED"] {
+        for statement_id in [None, Some("")] {
+            for poll in [false, true] {
+                let server = server().await;
+                let session = open(&server, true).await;
+                let mut body = json!({"status":{"state":state}});
+                if let Some(id) = statement_id {
+                    body["statement_id"] = json!(id);
+                }
+                if poll {
+                    execute_body(
+                        &server,
+                        json!({"statement_id":"raw-statement","status":{"state":"RUNNING"}}),
+                    )
+                    .await;
+                    Mock::given(method("GET"))
+                        .and(path("/api/2.0/sql/statements/raw-statement"))
+                        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                } else {
+                    execute_body(&server, body).await;
+                }
+                let mut statement = session.statement();
+                statement.spec().sql("SELECT 42");
+                let error = if poll {
+                    let executed = statement.submit().await.unwrap();
+                    let error = executed.status().await.expect_err("missing ID must fail");
+                    executed.close().await.unwrap();
+                    error
+                } else {
+                    statement
+                        .submit()
+                        .await
+                        .err()
+                        .expect("missing ID must fail")
+                };
+                assert_eq!(
+                    error.code,
+                    ErrorCode::DataLoss,
+                    "{state}, {statement_id:?}, poll={poll}"
+                );
+                assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+                statement.close().await.unwrap();
+                session.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn missing_apc_statement_id_skips_explicit_and_drop_cleanup() {
     for state in ["FAILED", "CANCELED"] {
         for explicit_close in [true, false] {
@@ -716,11 +769,20 @@ async fn missing_apc_statement_id_cancels_are_noops_and_keep_server_diagnostics(
 #[tokio::test]
 async fn initial_async_failures_reach_result_consumers_without_get() {
     for state in ["FAILED", "CANCELED"] {
-        for wait in [false, true] {
+        for (wait, statement_id) in [
+            (false, None),
+            (true, None),
+            (false, Some("")),
+            (true, Some("")),
+        ] {
             let server = server().await;
             let session = open(&server, true).await;
             // A synchronous rejection can omit statement_id because no statement opened.
-            execute_body(&server, json!({"status":{"state":state, "sql_state":"42P01", "error":{"error_code":"TABLE_OR_VIEW_NOT_FOUND","message":"missing table"}, "display_message":"server terminal detail"}})).await;
+            let mut body = json!({"status":{"state":state, "sql_state":"42P01", "error":{"error_code":"TABLE_OR_VIEW_NOT_FOUND","message":"missing table"}, "display_message":"server terminal detail"}});
+            if let Some(id) = statement_id {
+                body["statement_id"] = json!(id);
+            }
+            execute_body(&server, body).await;
             let mut statement = session.statement();
             statement.spec().sql("SELECT * FROM missing_table");
             let executed = statement.submit().await.unwrap();
@@ -1139,6 +1201,133 @@ async fn overlapping_polls_cannot_overwrite_terminal_status_or_payload() {
                 42
             );
             assert!(stream.next_batch().await.unwrap().is_none());
+        }
+        drop(reader);
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn overlapping_fetch_uses_the_first_terminal_snapshot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (winner, stale, wait) in [
+        ("SUCCEEDED", "RUNNING", false),
+        ("SUCCEEDED", "CLOSED", false),
+        ("SUCCEEDED", "FAILED", false),
+        ("SUCCEEDED", "CANCELED", false),
+        ("FAILED", "SUCCEEDED", false),
+        ("CANCELED", "SUCCEEDED", false),
+        ("SUCCEEDED", "HTTP_400", false),
+        ("SUCCEEDED", "HTTP_400", true),
+    ] {
+        let server = server().await;
+        let session = open(&server, true).await;
+        execute_body(
+            &server,
+            json!({"statement_id":"raw-statement","status":{"state":"RUNNING"}}),
+        )
+        .await;
+        let first_seen = Arc::new(tokio::sync::Notify::new());
+        let received = Arc::clone(&first_seen);
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/sql/statements/raw-statement"))
+            .respond_with(move |_: &wiremock::Request| {
+                let state = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    received.notify_one();
+                    stale
+                } else {
+                    winner
+                };
+                if state == "HTTP_400" {
+                    return ResponseTemplate::new(400)
+                        .set_body_json(json!({"message":"late poll failed"}));
+                }
+                let mut body = if state == "SUCCEEDED" {
+                    inline(vec![Some(42)], "ARROW_BATCH", false)
+                } else {
+                    json!({"statement_id":"raw-statement","status":{"state":state}})
+                };
+                body["status"]["state"] = json!(state);
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT 42");
+        let executed = statement.submit().await.unwrap();
+        let stale_fetch = async {
+            if wait {
+                executed.await_result().await
+            } else {
+                executed.fetch_result().await
+            }
+        };
+        tokio::pin!(stale_fetch);
+        tokio::select! {
+            biased;
+            () = first_seen.notified() => {},
+            _ = &mut stale_fetch => panic!("first fetch completed before overlap"),
+        }
+        // Keep the fetch suspended until status() publishes the winning terminal response.
+        let status = executed.status().await.unwrap();
+        assert_eq!(
+            status.as_str(),
+            match winner {
+                "SUCCEEDED" => "Succeeded",
+                "FAILED" => "Failed",
+                _ => "Cancelled",
+            }
+        );
+        let result = stale_fetch.await;
+        let reader = executed.reader().unwrap();
+        for (index, result) in [
+            result,
+            executed.fetch_result().await,
+            reader.fetch_result().await,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if stale == "HTTP_400" && index == 0 {
+                assert!(
+                    result.is_err(),
+                    "the failed request must still report its error"
+                );
+                continue;
+            }
+            if winner == "SUCCEEDED" {
+                let mut stream =
+                    result.unwrap_or_else(|error| panic!("{winner} before stale {stale}: {error}"));
+                let ResultBatch::Arrow(batch) = stream.next_batch().await.unwrap().unwrap() else {
+                    panic!("expected retained Arrow batch")
+                };
+                assert_eq!(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .value(0),
+                    42
+                );
+                assert!(stream.next_batch().await.unwrap().is_none());
+            } else {
+                let error = result.err().expect("first terminal error must survive");
+                assert_eq!(
+                    error.code,
+                    if winner == "FAILED" {
+                        ErrorCode::SqlError
+                    } else {
+                        ErrorCode::Cancelled
+                    },
+                    "{winner} before stale {stale}"
+                );
+            }
         }
         drop(reader);
         executed.close().await.unwrap();
