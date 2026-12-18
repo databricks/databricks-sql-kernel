@@ -202,11 +202,13 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
             let mut terminal = first.clone();
             if manifest_only {
                 terminal.as_object_mut().unwrap().remove("result");
+                let mut page = first["result"].clone();
+                page["manifest"] = json!({"format":"ARROW_BATCH"});
                 Mock::given(method("GET"))
                     .and(path(
                         "/api/2.0/sql/statements/raw-statement/result/chunks/0",
                     ))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(first["result"].clone()))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(page))
                     .expect(1)
                     .mount(&server)
                     .await;
@@ -225,7 +227,9 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
             zero["result"]["chunk_index"] = json!(7);
             zero["result"]["row_offset"] = json!(3);
             zero["result"]["next_chunk_index"] = json!(13);
-            zero["result"]["manifest"] = zero["manifest"].clone();
+            // A page can update its format without repeating the codec or schemas.
+            zero["result"]["manifest"] = json!({"format":zero["manifest"]["format"],
+                "schema":{"column_count":1}});
             Mock::given(method("GET"))
                 .and(path(
                     "/api/2.0/sql/statements/raw-statement/result/chunks/7",
@@ -541,6 +545,85 @@ async fn columnar_timestamps_use_session_timezone_on_initial_and_continuation_pa
 }
 
 #[tokio::test]
+async fn columnar_timestamps_do_not_guess_the_zone_after_session_sql_changes() {
+    use arrow_array::TimestampMicrosecondArray;
+    use wiremock::matchers::body_partial_json;
+
+    for sql in [
+        "SET TIME ZONE 'America/Los_Angeles'",
+        "set timezone = America/Los_Angeles",
+        "SET spark.sql.session.timeZone=America/Los_Angeles",
+        "/* config */ SET/* comment */TIME ZONE LOCAL",
+        "/* outer /* inner */ still comment */ SET TIME ZONE LOCAL",
+        "RESET",
+        "EXECUTE IMMEDIATE 'SET TIME ZONE LOCAL'",
+    ] {
+        let server = server().await;
+        let session = open(&server, false).await;
+        let body = json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
+            "manifest":{"schema":{"columns":[
+                {"name":"instant","type_name":"TIMESTAMP","type_text":"TIMESTAMP","position":0}]}},
+            "result":{"columnar_data":{"columns":[
+                {"string_values":{"values":["1970-01-01 00:00:00"]}}]},"next_chunk_index":7}});
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/2.0/sql/statements/raw-statement/result/chunks/7",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "columnar_data":{"columns":[{"string_values":{"values":["1970-01-01 00:00:00"]}}]}
+            })))
+            .mount(&server)
+            .await;
+        execute_body(&server, body).await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .and(body_partial_json(json!({"statement":sql})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "statement_id":"set-zone","status":{"state":"SUCCEEDED"}
+            })))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT timestamp_value");
+        let mut original = statement.execute().await.unwrap();
+        let mut change = session.statement();
+        change.spec().sql(sql);
+        change.execute().await.unwrap().close().await.unwrap();
+        change.close().await.unwrap();
+        // Existing cursors keep their decoding context; future statements must
+        // not silently reuse it after SQL can have changed the server's zone.
+        for _ in 0..2 {
+            let Some(ResultBatch::Arrow(batch)) = original.next_batch().await.unwrap() else {
+                panic!("expected original timestamp page")
+            };
+            assert_eq!(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .value(0),
+                0
+            );
+        }
+        assert!(original.next_batch().await.unwrap().is_none());
+        original.close().await.unwrap();
+        let error = statement
+            .execute()
+            .await
+            .err()
+            .expect("unknown zone must fail");
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "{sql}: {error}");
+        assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
+        assert!(error.message.contains("session time zone"));
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
     for compressed in [false, true] {
         for manifest_only in [false, true] {
@@ -593,7 +676,11 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                     .and(path(
                         "/api/2.0/sql/statements/raw-statement/result/chunks/0",
                     ))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(initial))
+                    .respond_with(ResponseTemplate::new(200).set_body_json({
+                        let mut page = initial;
+                        page["manifest"] = json!({"format":"ARROW_STREAM"});
+                        page
+                    }))
                     .expect(1)
                     .mount(&server)
                     .await;
@@ -704,11 +791,37 @@ fn external_stream_bytes(values: Vec<Option<i64>>, compressed: bool) -> Vec<u8> 
 #[tokio::test]
 async fn external_payload_rows_must_equal_declared_link_rows() {
     for compressed in [false, true] {
-        for (decoded_rows, declared_rows) in [(0, 0), (2, 2), (2, 1), (1, 2)] {
+        for (decoded_rows, declared_rows, schema_only) in [
+            (0, 0, true),
+            (0, 1, true),
+            (0, 0, false),
+            (2, 2, false),
+            (2, 1, false),
+            (1, 2, false),
+        ] {
             let server = server().await;
             let storage = storage_server().await;
             let session = open(&server, true).await;
-            let bytes = external_stream_bytes(vec![Some(7); decoded_rows], compressed);
+            let bytes = if schema_only {
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "value",
+                    DataType::Int64,
+                    true,
+                )]));
+                let mut bytes = Vec::new();
+                StreamWriter::try_new(&mut bytes, &schema)
+                    .unwrap()
+                    .finish()
+                    .unwrap();
+                if compressed {
+                    let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+                    encoder.write_all(&bytes).unwrap();
+                    bytes = encoder.finish().unwrap();
+                }
+                bytes
+            } else {
+                external_stream_bytes(vec![Some(7); decoded_rows], compressed)
+            };
             let mut body = inline(vec![Some(7); decoded_rows], "ARROW_BATCH", compressed);
             body["result"] = json!({"external_links":[external_link(&format!("{}/chunk",storage.uri()),0,0,
                 declared_rows,bytes.len(),None)]});
@@ -734,8 +847,12 @@ async fn external_payload_rows_must_equal_declared_link_rows() {
                 assert_eq!(error.sql_state.as_deref(), Some("HY000"));
             } else {
                 let mut executed = result.unwrap();
+                let schema = executed.schema();
+                assert_eq!(schema.field(0).name(), "value");
+                assert_eq!(schema.field(0).data_type(), &DataType::Int64);
                 let mut rows = 0;
                 while let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() {
+                    assert_eq!(batch.schema(), schema);
                     rows += batch.num_rows();
                 }
                 assert_eq!(rows, decoded_rows);

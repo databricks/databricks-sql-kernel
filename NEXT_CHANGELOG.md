@@ -61,7 +61,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
 ### Fixed
 
 - APC columnar TIMESTAMP strings use the configured session time zone, including
-  named zones and UTC/GMT-prefixed offsets; TIMESTAMP_NTZ keeps its wall clock.
+  named zones and UTC/GMT-prefixed offsets; TIMEZONE deterministically precedes
+  the Spark alias. Existing cursors retain their zone; after session-changing SQL,
+  new columnar TIMESTAMPs fail explicitly when the effective zone is unknown.
+  TIMESTAMP_NTZ keeps its wall clock. Partial page manifests retain omitted codecs
+  and schemas; schema-only external streams accept a declared zero row count.
   Inline and external Arrow pages reconcile names and metadata before checking
   value types against the cursor schema.
 - APC execution uses the Arrow payload's schema and row count without requiring

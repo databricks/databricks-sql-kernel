@@ -81,9 +81,14 @@ use their embedded schema. Informational format labels, logical metadata, counts
 and echoed positions do not override usable Arrow data. Resultless commands need
 no manifest or explicit modified-row count, and SQL size limits are left to the
 server. Columnar TIMESTAMP strings use the session's configured `TIMEZONE`
-(including named zones and fixed offsets), while TIMESTAMP_NTZ preserves its wall
-clock. Unparseable timestamps, unknown zones, and ambiguous/nonexistent local
-instants fail with `DataLoss` rather than silently assuming UTC. CreateSession
+(including named zones and fixed offsets), ahead of `spark.sql.session.timeZone`,
+while TIMESTAMP_NTZ preserves its wall clock. Each cursor retains its decode zone.
+After SQL that may change session configuration (`SET`, `RESET`, scripts, `CALL`,
+or dynamic execution), new columnar TIMESTAMP results fail with `HYC00` rather
+than guessing the effective zone; use Arrow results or reopen the session.
+TIMESTAMP_NTZ, null timestamps, and Arrow results remain readable. Unparseable
+timestamps, unknown zone names, and ambiguous/nonexistent local instants fail
+with `DataLoss` rather than silently assuming UTC. CreateSession
 protocol negotiation remains separate from FAST session versions; neither missing
 negotiation nor V10 enables bound SQL or native batching in this increment. Local
 metadata remains available.

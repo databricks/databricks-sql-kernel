@@ -170,10 +170,15 @@ impl ChunkDownloader {
                 .iter()
                 .map(|batch| batch.num_rows() as i64)
                 .sum::<i64>();
-            if batches.is_empty() || rows != link.row_count {
+            if rows != link.row_count {
                 return Err(Error::data_loss()
                     .message("APC external payload disagrees with its row count")
                     .with_sql_state("HY000"));
+            }
+            if batches.is_empty() {
+                // A schema-only IPC stream is a valid zero-row chunk. Preserve
+                // its cursor schema for the streaming provider's first batch.
+                batches.push(RecordBatch::new_empty(schema.clone()));
             }
             for batch in &mut batches {
                 // Names and metadata are not a physical value-type contract.
