@@ -241,12 +241,14 @@ impl InlineChunkSource for ApcInlineSource {
 }
 
 impl ResultReaderFactory {
+    /// Return the effective manifest too: the first fetch can supply logical
+    /// columns needed by the shared post-processor but absent from the response.
     pub(super) async fn create_apc_reader(
         &self,
         statement_id: &str,
         response: &ExecuteResponse,
         session_attribution: SessionAttribution,
-    ) -> Result<Box<dyn ResultReader + Send>> {
+    ) -> Result<(Box<dyn ResultReader + Send>, Option<ResultManifest>)> {
         if !matches!(
             response.status.state,
             StatementState::Succeeded | StatementState::Closed
@@ -275,7 +277,7 @@ impl ResultReaderFactory {
             if !has_columns {
                 // Resultless commands need neither a manifest nor an explicit
                 // modified-row count. Deprecated totals never establish EOF.
-                return Ok(Box::new(EmptyReader::new(schema)));
+                return Ok((Box::new(EmptyReader::new(schema)), manifest.cloned()));
             }
         }
         let fetched = if result.is_none_or(|r| !has_payload(r)) {
@@ -344,7 +346,10 @@ impl ResultReaderFactory {
                 None,
                 self.runtime_handle.clone(),
             );
-            return Ok(Box::new(CloudFetchResultReader::new(provider)));
+            return Ok((
+                Box::new(CloudFetchResultReader::new(provider)),
+                page_manifest,
+            ));
         }
         let (schema, initial) = decode_inline(
             page_manifest.as_ref(),
@@ -355,7 +360,7 @@ impl ResultReaderFactory {
         )?;
         let source = Arc::new(ApcInlineSource {
             client: self.transport()?,
-            manifest: std::sync::Mutex::new(page_manifest),
+            manifest: std::sync::Mutex::new(page_manifest.clone()),
             schema: schema.clone(),
             session_attribution,
             session_time_zone,
@@ -366,9 +371,13 @@ impl ResultReaderFactory {
             initial,
             codec,
             self.config.inline_max_chunks_in_memory,
+            true,
             Some(schema),
             self.runtime_handle.clone(),
         )?;
-        Ok(Box::new(InlineStreamingReader::new(provider)))
+        Ok((
+            Box::new(InlineStreamingReader::new(provider)),
+            page_manifest,
+        ))
     }
 }

@@ -65,7 +65,8 @@ pub(crate) struct ResultReaderFactory {
     config: CloudFetchConfig,
     post_process_options: PostProcessOptions,
     runtime_handle: tokio::runtime::Handle,
-    /// Initial zone, invalidated before SQL that may change server configuration.
+    /// Configured zone, unknown if omitted or after SQL that may change
+    /// server configuration.
     /// Each cursor snapshots it; None rejects only zoned columnar TIMESTAMPs.
     session_time_zone: RwLock<Option<String>>,
 }
@@ -87,14 +88,12 @@ impl ResultReaderFactory {
             config,
             post_process_options,
             runtime_handle,
-            session_time_zone: RwLock::new(Some("UTC".into())),
+            session_time_zone: RwLock::new(None),
         }
     }
 
     pub(crate) fn with_session_time_zone(mut self, time_zone: Option<&str>) -> Self {
-        if let Some(time_zone) = time_zone {
-            self.session_time_zone = RwLock::new(Some(time_zone.into()));
-        }
+        self.session_time_zone = RwLock::new(time_zone.map(str::to_owned));
         self
     }
 
@@ -148,19 +147,18 @@ impl ResultReaderFactory {
         response: &ExecuteResponse,
         session_attribution: SessionAttribution,
     ) -> Result<Box<dyn ResultReader + Send>> {
-        let inner = if self.transport()?.is_all_purpose_cluster() {
+        let (inner, manifest) = if self.transport()?.is_all_purpose_cluster() {
             self.create_apc_reader(statement_id, response, session_attribution)
                 .await?
         } else {
-            self.create_inner_reader(statement_id, response, session_attribution)?
+            (
+                self.create_inner_reader(statement_id, response, session_attribution)?,
+                response.manifest.clone(),
+            )
         };
         Ok(Box::new(
-            ResultPostProcessor::new(
-                inner,
-                response.manifest.as_ref(),
-                self.post_process_options.clone(),
-            )
-            .await?,
+            ResultPostProcessor::new(inner, manifest.as_ref(), self.post_process_options.clone())
+                .await?,
         ))
     }
 

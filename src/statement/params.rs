@@ -37,8 +37,8 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 #[derive(Clone, Copy, PartialEq)]
 enum SqlParserState {
     Normal,
-    InSingleQuote,
-    InDoubleQuote,
+    InSingleQuote { raw: bool },
+    InDoubleQuote { raw: bool },
     InBacktickQuote,
     InLineComment,
     InBlockComment,
@@ -59,10 +59,10 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize), mut on_word: impl FnMut
                     on_marker(i);
                     i += 1;
                 } else if bytes[i] == b'\'' {
-                    state = SqlParserState::InSingleQuote;
+                    state = SqlParserState::InSingleQuote { raw: false };
                     i += 1;
                 } else if bytes[i] == b'"' {
-                    state = SqlParserState::InDoubleQuote;
+                    state = SqlParserState::InDoubleQuote { raw: false };
                     i += 1;
                 } else if bytes[i] == b'`' {
                     state = SqlParserState::InBacktickQuote;
@@ -79,7 +79,20 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize), mut on_word: impl FnMut
                     while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                         i += 1;
                     }
-                    on_word(&sql[start..i]);
+                    let word = &sql[start..i];
+                    if word.eq_ignore_ascii_case("r") && i < len && matches!(bytes[i], b'\'' | b'"')
+                    {
+                        // Spark's r/R prefix disables backslash escapes, for
+                        // either quote style. Only a standalone prefix counts.
+                        state = if bytes[i] == b'\'' {
+                            SqlParserState::InSingleQuote { raw: true }
+                        } else {
+                            SqlParserState::InDoubleQuote { raw: true }
+                        };
+                        i += 1;
+                    } else {
+                        on_word(word);
+                    }
                 } else {
                     if bytes[i] == b';' {
                         on_word(";");
@@ -87,8 +100,8 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize), mut on_word: impl FnMut
                     i += 1;
                 }
             }
-            SqlParserState::InSingleQuote => {
-                if i + 1 < len && bytes[i] == b'\\' {
+            SqlParserState::InSingleQuote { raw } => {
+                if !raw && i + 1 < len && bytes[i] == b'\\' {
                     i += 2;
                 } else if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
                     // Escaped single quote ('')
@@ -100,8 +113,8 @@ fn walk_sql(sql: &str, mut on_marker: impl FnMut(usize), mut on_word: impl FnMut
                     i += 1;
                 }
             }
-            SqlParserState::InDoubleQuote => {
-                if i + 1 < len && bytes[i] == b'\\' {
+            SqlParserState::InDoubleQuote { raw } => {
+                if !raw && i + 1 < len && bytes[i] == b'\\' {
                     i += 2;
                 } else if i + 1 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' {
                     // Escaped double quote ("")
@@ -713,6 +726,24 @@ mod tests {
             "UPDATE t SET value = 1",
             "SELECT asset, offset FROM t",
         ] {
+            assert!(!may_change_session_config(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn raw_literals_do_not_hide_following_markers_or_session_changes() {
+        for literal in [r"r'\'", r"R'\'", r#"r"\""#, r#"R"\""#] {
+            let sql = format!("SELECT {literal}, ?; SET TIME ZONE LOCAL");
+            assert_eq!(count_parameter_markers(&sql), 1, "{sql}");
+            assert_eq!(
+                replace_parameter_markers_with_literals(&sql),
+                format!("SELECT {literal}, '?'; SET TIME ZONE LOCAL")
+            );
+            assert!(may_change_session_config(&sql), "{sql}");
+        }
+        for sql in [r"SELECT r'?; SET TIME ZONE LOCAL'", r#"SELECT R"?; RESET""#] {
+            assert_eq!(count_parameter_markers(sql), 0, "{sql}");
+            assert_eq!(replace_parameter_markers_with_literals(sql), sql);
             assert!(!may_change_session_config(sql), "{sql}");
         }
     }
