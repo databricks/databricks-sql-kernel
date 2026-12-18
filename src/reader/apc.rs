@@ -34,6 +34,65 @@ pub(super) fn compression(manifest: &ResultManifest) -> CompressionCodec {
     CompressionCodec::from_manifest(manifest.result_compression.as_deref())
 }
 
+/// APC pages may supply only the metadata that changed. Keep schemas and the
+/// codec until the server supplies replacements, including across later pages.
+fn merge_manifest(retained: &mut Option<ResultManifest>, page: Option<ResultManifest>) {
+    let Some(mut page) = page else { return };
+    if let Some(previous) = retained.take() {
+        if page.format.is_empty() {
+            page.format = previous.format;
+        }
+        if page.schema.columns.is_empty() {
+            page.schema.columns = previous.schema.columns;
+        }
+        if page.schema.column_count == 0 {
+            page.schema.column_count = previous.schema.column_count;
+        }
+        page.arrow_schema = page.arrow_schema.or(previous.arrow_schema);
+        page.result_compression = page.result_compression.or(previous.result_compression);
+        page.total_chunk_count = page.total_chunk_count.or(previous.total_chunk_count);
+        page.total_row_count = page.total_row_count.or(previous.total_row_count);
+        page.total_byte_count = page.total_byte_count.or(previous.total_byte_count);
+        page.chunks = page.chunks.or(previous.chunks);
+        page.is_native_metadata_result = page
+            .is_native_metadata_result
+            .or(previous.is_native_metadata_result);
+        page.truncated |= previous.truncated;
+        page.is_volume_operation |= previous.is_volume_operation;
+    }
+    *retained = Some(page);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::json;
+
+    #[test]
+    fn page_metadata_replacements_survive_later_omissions() {
+        let manifest = |value| Some(serde_json::from_value::<ResultManifest>(value).unwrap());
+        let mut retained = manifest(json!({"format":"ARROW_BATCH",
+            "schema":{"column_count":0},"arrow_schema":STANDARD.encode([1]),
+            "result_compression":"LZ4_FRAME"}));
+        merge_manifest(
+            &mut retained,
+            manifest(json!({"format":"", "schema":{"column_count":0},
+            "arrow_schema":STANDARD.encode([2]),"result_compression":"NONE"})),
+        );
+        merge_manifest(
+            &mut retained,
+            manifest(json!({"format":"FUTURE_FORMAT",
+            "schema":{"column_count":0}})),
+        );
+        merge_manifest(&mut retained, None);
+        let retained = retained.unwrap();
+        assert_eq!(retained.format, "FUTURE_FORMAT");
+        assert_eq!(retained.arrow_schema, Some(vec![2]));
+        assert_eq!(retained.result_compression.as_deref(), Some("NONE"));
+    }
+}
+
 fn has_payload(result: &ExecuteResultData) -> bool {
     result.inline_arrow_data.is_some()
         || result.columnar_data.is_some()
@@ -52,7 +111,7 @@ fn decode_inline(
     result: &ExecuteResultData,
     chunk_index: i64,
     row_offset: i64,
-    session_time_zone: &str,
+    session_time_zone: Option<&str>,
 ) -> Result<(SchemaRef, DecodedInlineChunk)> {
     // Guard only what the cursor needs to make progress. Echoed positions and
     // informational row counts do not override the requested cursor or payload.
@@ -127,10 +186,10 @@ fn decode_inline(
 #[derive(Debug)]
 struct ApcInlineSource {
     client: Arc<dyn Transport>,
-    manifest: Option<ResultManifest>,
+    manifest: std::sync::Mutex<Option<ResultManifest>>,
     schema: SchemaRef,
     session_attribution: SessionAttribution,
-    session_time_zone: String,
+    session_time_zone: Option<String>,
 }
 
 #[async_trait]
@@ -155,14 +214,17 @@ impl InlineChunkSource for ApcInlineSource {
                 self.session_attribution,
             )
             .await?;
-        let manifest = manifest.as_ref().or(self.manifest.as_ref());
-        let (_, mut chunk) = decode_inline(
-            manifest,
-            &data,
-            chunk_index,
-            row_offset,
-            &self.session_time_zone,
-        )?;
+        let (_, mut chunk) = {
+            let mut retained = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
+            merge_manifest(&mut retained, manifest);
+            decode_inline(
+                retained.as_ref(),
+                &data,
+                chunk_index,
+                row_offset,
+                self.session_time_zone.as_deref(),
+            )?
+        };
         // Arrow may use positional names and transport-specific metadata while
         // columnar pages use logical names. Reproject to the cursor's schema
         // before the provider compares schemas; Arrow still checks value types.
@@ -191,6 +253,11 @@ impl ResultReaderFactory {
         ) {
             return Err(Error::invalid_state().message("APC statement has not succeeded"));
         }
+        let session_time_zone = self
+            .session_time_zone
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let manifest = response.manifest.as_ref();
         let result = response.result.as_ref();
         if result.is_none_or(|r| {
@@ -220,16 +287,17 @@ impl ResultReaderFactory {
         } else {
             None
         };
-        let page_manifest = fetched
-            .as_ref()
-            .and_then(|page| page.0.as_ref())
-            .or(manifest);
+        let mut page_manifest = manifest.cloned();
+        merge_manifest(
+            &mut page_manifest,
+            fetched.as_ref().and_then(|page| page.0.clone()),
+        );
         let result = fetched
             .as_ref()
             .map(|page| &page.1)
             .or(result)
             .expect("initial result or first fetch");
-        let codec = page_manifest.map(compression).unwrap_or_default();
+        let codec = page_manifest.as_ref().map(compression).unwrap_or_default();
         if let Some(links) = result
             .external_links
             .as_ref()
@@ -251,6 +319,7 @@ impl ResultReaderFactory {
             }
             let schema = physical_schema(
                 page_manifest
+                    .as_ref()
                     .ok_or_else(|| malformed("APC external result is missing its manifest"))?,
             )?;
             let fetcher = Arc::new(super::apc_external::ApcExternalFetcher::new(
@@ -277,14 +346,19 @@ impl ResultReaderFactory {
             );
             return Ok(Box::new(CloudFetchResultReader::new(provider)));
         }
-        let (schema, initial) =
-            decode_inline(page_manifest, result, 0, 0, &self.session_time_zone)?;
+        let (schema, initial) = decode_inline(
+            page_manifest.as_ref(),
+            result,
+            0,
+            0,
+            session_time_zone.as_deref(),
+        )?;
         let source = Arc::new(ApcInlineSource {
             client: self.transport()?,
-            manifest: page_manifest.cloned(),
+            manifest: std::sync::Mutex::new(page_manifest),
             schema: schema.clone(),
             session_attribution,
-            session_time_zone: self.session_time_zone.clone(),
+            session_time_zone,
         });
         let provider = InlineStreamingProvider::from_batches(
             source,

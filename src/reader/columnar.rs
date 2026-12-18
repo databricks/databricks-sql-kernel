@@ -194,7 +194,7 @@ impl ColumnVector {
 pub(super) fn decode(
     data: &ColumnarData,
     schema: SchemaRef,
-    session_time_zone: &str,
+    session_time_zone: Option<&str>,
 ) -> Result<RecordBatch> {
     if data.columns.len() != schema.fields().len() {
         return Err(malformed(
@@ -225,7 +225,12 @@ pub(super) fn decode(
             // then restore the canonical UTC label without shifting the instant.
             // TIMESTAMP_NTZ has no zone and must keep its wall-clock value.
             let parse_type = match field.data_type() {
-                DataType::Timestamp(unit, Some(_)) => {
+                DataType::Timestamp(unit, Some(_)) if array.null_count() < array.len() => {
+                    let session_time_zone = session_time_zone.ok_or_else(|| {
+                        Error::not_implemented()
+                            .message("APC columnar TIMESTAMP has an unknown session time zone after session-changing SQL; use Arrow results or reopen the session")
+                            .with_sql_state("HYC00")
+                    })?;
                     // Spark accepts UTC/GMT-prefixed offsets, while Arrow's
                     // timezone parser expects just the signed offset.
                     let zone = session_time_zone
@@ -287,9 +292,31 @@ mod tests {
                 "string_values":{"values":[value]}
             }]}))
             .unwrap();
-            let error = decode(&data, schema.clone(), zone).unwrap_err();
+            let error = decode(&data, schema.clone(), Some(zone)).unwrap_err();
             assert_eq!(error.code, crate::ErrorCode::DataLoss, "{zone}: {value}");
             assert_eq!(error.sql_state.as_deref(), Some("HY000"));
+        }
+    }
+
+    #[test]
+    fn unknown_zone_does_not_block_ntz_null_or_empty_timestamps() {
+        for (zone, values, mask) in [
+            (None, json!(["1970-01-01 00:00:00"]), vec![0]),
+            (Some("Etc/UTC".into()), json!(["ignored"]), vec![1]),
+            (Some("Etc/UTC".into()), json!([]), vec![]),
+        ] {
+            let data: ColumnarData = serde_json::from_value(json!({"columns":[{
+                "string_values":{"values":values}, "null_mask":STANDARD.encode(&mask)
+            }]}))
+            .unwrap();
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "t",
+                DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, zone),
+                true,
+            )]));
+            let batch = decode(&data, schema.clone(), None).unwrap();
+            assert_eq!(batch.schema(), schema);
+            assert_eq!(batch.num_rows(), values.as_array().unwrap().len());
         }
     }
 
@@ -301,7 +328,7 @@ mod tests {
         }]}))
         .unwrap();
         let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
-        let batch = decode(&data, schema, "UTC").unwrap();
+        let batch = decode(&data, schema, Some("UTC")).unwrap();
         let values = batch
             .column(0)
             .as_any()
@@ -313,7 +340,7 @@ mod tests {
         assert!(values.is_null(3));
         // A plausible Arrow cast is not evidence of a matching SEA vector arm.
         let wrong = Arc::new(Schema::new(vec![Field::new("f", DataType::Utf8, true)]));
-        let error = decode(&data, wrong, "UTC").unwrap_err();
+        let error = decode(&data, wrong, Some("UTC")).unwrap_err();
         assert_eq!(error.code, crate::ErrorCode::DataLoss);
         assert_eq!(error.sql_state.as_deref(), Some("HY000"));
     }

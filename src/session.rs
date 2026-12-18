@@ -477,16 +477,7 @@ impl Session {
             geospatial_result_representation,
             runtime_handle.clone(),
         )
-        .with_session_time_zone(
-            config
-                .session_conf
-                .iter()
-                .find(|(key, _)| {
-                    key.eq_ignore_ascii_case("TIMEZONE")
-                        || key.eq_ignore_ascii_case("spark.sql.session.timeZone")
-                })
-                .map(|(_, value)| value.as_str()),
-        );
+        .with_session_time_zone(configured_session_time_zone(&config.session_conf));
         sea.set_reader_factory(reader_factory, runtime_handle.clone());
         let statement_cleanup = StatementCleanupManager::default();
         sea.set_statement_cleanup(statement_cleanup.clone());
@@ -908,6 +899,48 @@ impl Session {
         }
         .instrument(span)
         .await
+    }
+}
+
+/// TIMEZONE takes precedence over the Spark alias. Sort case variants too,
+/// rather than depending on randomized HashMap iteration order.
+fn configured_session_time_zone(conf: &HashMap<String, String>) -> Option<&str> {
+    ["TIMEZONE", "spark.sql.session.timeZone"]
+        .into_iter()
+        .find_map(|name| {
+            conf.iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .min_by_key(|(key, _)| *key)
+                .map(|(_, value)| value.as_str())
+        })
+}
+
+#[cfg(test)]
+mod session_time_zone_tests {
+    use super::*;
+
+    #[test]
+    fn timezone_alias_precedence_is_deterministic() {
+        for _ in 0..32 {
+            let mut conf = HashMap::from([
+                ("TIMEZONE".into(), "UTC".into()),
+                ("timezone".into(), "+05:30".into()),
+                (
+                    "spark.sql.session.timeZone".into(),
+                    "America/Los_Angeles".into(),
+                ),
+            ]);
+            assert_eq!(configured_session_time_zone(&conf), Some("UTC"));
+            conf.remove("TIMEZONE");
+            assert_eq!(configured_session_time_zone(&conf), Some("+05:30"));
+            conf.remove("timezone");
+            assert_eq!(
+                configured_session_time_zone(&conf),
+                Some("America/Los_Angeles")
+            );
+            conf.clear();
+            assert_eq!(configured_session_time_zone(&conf), None);
+        }
     }
 }
 

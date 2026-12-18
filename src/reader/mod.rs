@@ -45,7 +45,7 @@ use arrow_ipc::reader::StreamReader;
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use std::io::Cursor;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 pub use cloudfetch::StreamingCloudFetchProvider as CloudFetchReader;
@@ -65,8 +65,9 @@ pub(crate) struct ResultReaderFactory {
     config: CloudFetchConfig,
     post_process_options: PostProcessOptions,
     runtime_handle: tokio::runtime::Handle,
-    /// Zone for Hive's wall-clock TIMESTAMP strings (not TIMESTAMP_NTZ).
-    session_time_zone: String,
+    /// Initial zone, invalidated before SQL that may change server configuration.
+    /// Each cursor snapshots it; None rejects only zoned columnar TIMESTAMPs.
+    session_time_zone: RwLock<Option<String>>,
 }
 
 impl ResultReaderFactory {
@@ -86,15 +87,28 @@ impl ResultReaderFactory {
             config,
             post_process_options,
             runtime_handle,
-            session_time_zone: "UTC".into(),
+            session_time_zone: RwLock::new(Some("UTC".into())),
         }
     }
 
     pub(crate) fn with_session_time_zone(mut self, time_zone: Option<&str>) -> Self {
         if let Some(time_zone) = time_zone {
-            self.session_time_zone = time_zone.into();
+            self.session_time_zone = RwLock::new(Some(time_zone.into()));
         }
         self
+    }
+
+    pub(crate) fn observe_session_sql(&self, sql: &str) {
+        if crate::statement::params::may_change_session_config(sql) {
+            // Invalidate before dispatch, not on success: cancellation, pending
+            // execution or a lost response does not prove the SQL had no effect.
+            // SEA does not return an authoritative per-statement timezone, so
+            // never guess a replacement by parsing the assignment's expression.
+            *self
+                .session_time_zone
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 
     /// Readers hold a strong reference so an open result stream keeps the

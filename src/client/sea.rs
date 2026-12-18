@@ -1088,6 +1088,9 @@ impl SeaRestTransport {
                     .message("APC bound parameters and native arrays are not supported")
                     .with_sql_state("HYC00"));
             }
+            if let Some(factory) = self.reader_factory.get() {
+                factory.observe_session_sql(sql);
+            }
         }
         let url = format!("{}/statements", self.base_url());
 
