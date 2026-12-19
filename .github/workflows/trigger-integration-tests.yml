@@ -88,12 +88,14 @@ on:
 #   group / branch so push-spam and label cycles don't burn through
 #   the GitHub App rate limit. `cancel-in-progress: true` lets a
 #   newer push supersede a stale dispatch.
+# - Unrelated label events use a separate group: their jobs are all skipped,
+#   so they must not cancel the PR auto-pass or a real integration dispatch.
 # - The label-cleanup job (`remove-label-on-new-commit`) runs in its
 #   own group with `cancel-in-progress: false` — cancelling
 #   mid-flight could leave the label attached after a push, which
 #   would defeat the "re-review on each push" security contract.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'integration-test' && '-unrelated-label' || '' }}
   cancel-in-progress: true
 
 jobs:
