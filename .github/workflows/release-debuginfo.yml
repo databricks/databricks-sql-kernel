@@ -108,10 +108,22 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           toolchain: stable
+          cache: "false"
+
+      - name: Fetch macOS dependencies
+        timeout-minutes: 5
+        env:
+          CARGO_HTTP_TIMEOUT: "15"
+          CARGO_NET_RETRY: "1"
+        shell: bash
+        run: cargo fetch --locked --target aarch64-apple-darwin
 
       - name: Verify dSYM
+        timeout-minutes: 30
+        env:
+          CARGO_NET_OFFLINE: "true"
         shell: bash
-        run: bash .github/scripts/check-release-debuginfo.sh
+        run: bash -x .github/scripts/check-release-debuginfo.sh
 
   windows:
     name: Windows linker PDB
