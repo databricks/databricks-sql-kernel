@@ -17,14 +17,19 @@ changes go in their respective binding's NEXT_CHANGELOG.
   resultless commands. Scalar bindings and driver-managed sequential parameter
   arrays require the current session's negotiated protocol V8 (42248) or later.
   Missing/older negotiation and binary/native complex inputs fail with `HYC00`
-  before dispatch; native arrays and remote catalogs remain unsupported, even at
-  V10. Existing scalar conversions and per-execution counts are preserved.
+  before dispatch. Explicit native parameter sets require V10 (42250) or later,
+  with all sets checked before submission, nested bindings, aggregate/unknown
+  affected-row counts, and no sequential replay after dispatch. Remote catalogs
+  remain unsupported. Existing scalar conversions and per-execution counts are
+  preserved.
   Deprecated APC totals never hide or truncate decoded rows.
   Inline payload windows include the consumer, queue, and fetch/decode in flight;
   existing CloudFetch download, compression, retry, and refresh policy is retained.
 - **C ABI:** `kernel_session_is_all_purpose_cluster` reports the frozen target
-  kind after session open without a server request. Existing result interfaces
-  and warehouse routing are unchanged.
+  kind after session open without a server request.
+  `kernel_session_supports_native_parameter_sets` exposes the same current-session
+  protocol capability enforced at dispatch for the ODBC eligibility caller.
+  Existing result interfaces and warehouse routing are unchanged.
 
 - Kerberos (`Proxy-Authorization: Negotiate`) authentication to HTTP proxies via `ProxyConfig::auth` and the C ABI setter `kernel_session_config_set_proxy_negotiate`, behind the non-default cargo feature `proxy-negotiate`. Each new proxy connection gets a fresh token.
 - **C ABI:** Added `kernel_set_call_context` and the context-aware

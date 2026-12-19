@@ -582,6 +582,10 @@ impl Session {
         self.inner.config.connection.cluster_id.is_some()
     }
 
+    pub(crate) fn supports_native_parameter_sets(&self) -> bool {
+        self.inner.transport.supports_native_parameter_sets()
+    }
+
     /// Metadata operations — flat, per-method (ODBC-shaped).
     pub fn metadata(&self) -> Metadata {
         Metadata::new(Arc::clone(&self.inner))

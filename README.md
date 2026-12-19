@@ -80,9 +80,13 @@ or chunk lists. Scalar bindings require the current session's CreateSession
 and binary or native complex inputs return `HYC00` before dispatch. Existing
 string-backed value conversions are preserved. Repeated scalar executions support
 driver-managed sequential parameter arrays, including reuse after a failed row.
-Native arrays and remote catalogs still return `HYC00`; unparseable result data
-or a missing schema needed for bare batches or
-columnar vectors return `DataLoss` with `HY000`. Self-contained Arrow streams
+Explicit native parameter sets require V10 (42250) or later and preflight every
+set before dispatch. They use nested `parameter_sets[].parameters`, omit scalar
+`parameters`, and preserve aggregate affected-row counts (unknown if unavailable).
+Dispatched batches are never replayed sequentially. Driver opt-in, eligible SQL
+selection, and ODBC array outcomes remain caller policy. Remote catalogs still
+return `HYC00`; unparseable result data or a missing schema needed for bare batches
+or columnar vectors return `DataLoss` with `HY000`. Self-contained Arrow streams
 use their embedded schema. Informational format labels, logical metadata, counts,
 and echoed positions do not override usable Arrow data. Resultless commands need
 no manifest or explicit modified-row count, and SQL size limits are left to the
@@ -96,8 +100,7 @@ TIMESTAMP_NTZ, null timestamps, and Arrow results remain readable. Unparseable
 timestamps, unknown zone names, and ambiguous/nonexistent local instants fail
 with `DataLoss` rather than silently assuming UTC. CreateSession
 protocol negotiation remains separate from FAST session versions, which grant no
-binding capability. APC native batching remains unavailable even at V10. Local
-metadata remains available.
+binding capability. Local metadata remains available.
 Client-visible ODBC behavior also requires a matching driver consumer and
 server admission for its real identity; local tests do not establish admission.
 
@@ -105,6 +108,10 @@ After a successful `kernel_session_open`, native consumers can call
 `kernel_session_is_all_purpose_cluster(session, &is_apc)` to cache the frozen
 target kind. This local query performs no I/O and transfers no ownership. It
 requires a live session and must not run concurrently with session close.
+`kernel_session_supports_native_parameter_sets(session, &supported)` reads the
+same current-session capability enforced by execution without I/O; it does not
+check caller opt-in, SQL eligibility, or the batch's bindings. Warehouses retain
+their existing native parameter-set support without a negotiation requirement.
 The existing Arrow C Data result interface and teardown ordering are unchanged.
 
 Open APC async handles retain one shared immutable terminal response so derived
