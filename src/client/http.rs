@@ -473,6 +473,8 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
 pub struct DatabricksHttpClient {
     client: Client,
     config: HttpClientConfig,
+    /// Kept out of cloneable storage/auth configuration; only SEA may add it.
+    sea_org_id: Option<String>,
     auth_provider: OnceLock<Arc<dyn AuthProvider>>,
     retry_configs: HashMap<RequestCategory, RetryConfig>,
     revocation: Option<bool>,
@@ -612,10 +614,20 @@ impl DatabricksHttpClient {
         Ok(Self {
             client,
             config,
+            sea_org_id: None,
             auth_provider: OnceLock::new(),
             retry_configs,
             revocation,
         })
+    }
+
+    /// Freeze APC header scope before auth, telemetry, or storage can clone the config.
+    /// Warehouse clients retain their existing org-header scope.
+    pub(crate) fn scope_org_id_to_target(mut self, target: &crate::config::ComputeTarget) -> Self {
+        if matches!(target, crate::config::ComputeTarget::AllPurposeCluster(_)) {
+            self.sea_org_id = self.config.org_id.take();
+        }
+        self
     }
 
     /// Build a `reqwest::Client` from `config` with the given redirect policy
@@ -889,6 +901,11 @@ impl DatabricksHttpClient {
         &self.config
     }
 
+    /// Workspace identity remains available even when its routing header is SEA-only.
+    pub(crate) fn org_id(&self) -> Option<&str> {
+        self.sea_org_id.as_deref().or(self.config.org_id.as_deref())
+    }
+
     /// The effective revocation mode: `None` when checking is off, including when
     /// `allow_self_signed` disables it, otherwise `Some(accept_undetermined)`.
     pub(crate) fn revocation(&self) -> Option<bool> {
@@ -1105,7 +1122,12 @@ impl DatabricksHttpClient {
             }
 
             // Add org ID header for multi-tenant workspace routing
-            if let Some(ref org_id) = self.config.org_id {
+            let org_id = if request_type.category() == RequestCategory::Sea {
+                self.sea_org_id.as_ref().or(self.config.org_id.as_ref())
+            } else {
+                self.config.org_id.as_ref()
+            };
+            if let Some(org_id) = org_id {
                 req_builder = req_builder.header("x-databricks-org-id", org_id);
             }
 

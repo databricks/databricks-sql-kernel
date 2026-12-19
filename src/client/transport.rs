@@ -192,6 +192,7 @@ pub(crate) struct ExecuteResultData {
     /// Inline Arrow IPC data (decoded from base64).
     /// Present when server returns inline results instead of CloudFetch.
     pub(crate) inline_arrow_data: Option<Vec<u8>>,
+    pub(crate) inline_arrow_batches: Option<Vec<crate::types::sea::NativeArrowBatch>>,
     /// Per-chunk metadata for the inline-Arrow streaming path. Only
     /// meaningful when `inline_arrow_data` is `Some(_)`. The
     /// `inline_next_chunk_index` field is the signal: `Some(N)` →
@@ -211,7 +212,13 @@ impl ExecuteResponse {
         self.result.as_ref().is_some_and(|result| {
             let links = result.external_links.as_deref().unwrap_or_default();
             let inline = result.inline_arrow_data.as_deref().unwrap_or_default();
-            links.is_empty() && !inline.is_empty() && result.inline_next_chunk_index.is_none()
+            links.is_empty()
+                && (!inline.is_empty()
+                    || result
+                        .inline_arrow_batches
+                        .as_ref()
+                        .is_some_and(|b| !b.is_empty()))
+                && result.inline_next_chunk_index.is_none()
         })
     }
 }
@@ -300,6 +307,10 @@ impl ChunkLinkFetchResult {
 /// the kernel constructs the appropriate concrete impl internally.
 #[async_trait]
 pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
+    fn is_all_purpose_cluster(&self) -> bool {
+        false
+    }
+
     // --- Session Management ---
 
     /// Create a new session with the given catalog/schema context.
@@ -365,7 +376,8 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
         params: &ExecutionParams,
     ) -> Result<ExecuteResponse>;
 
-    /// Materialise a reader from an observed terminal response.
+    /// Materialise a reader from an observed terminal response, borrowing the
+    /// snapshot so retained inline Arrow payloads do not need to be cloned.
     ///
     /// Returns:
     /// - `Ok(Some(ExecuteResult))` when the server reports
@@ -380,7 +392,7 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
     /// `await_result` poll loop.
     async fn completed_result(
         &self,
-        response: ExecuteResponse,
+        response: &ExecuteResponse,
         session_attribution: SessionAttribution,
     ) -> Result<Option<ExecuteResult>>;
 
