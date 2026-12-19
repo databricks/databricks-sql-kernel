@@ -59,6 +59,8 @@ const REALTIME_SESSION_HEADER: &str = "x-databricks-rt-session";
 const NO_SESSION_VERSION: i64 = 0;
 /// First negotiated protocol version (V8) that accepts scalar parameters on APC.
 const APC_SCALAR_PARAMETERS_PROTOCOL_VERSION: i64 = 42248;
+/// First negotiated protocol version (V10) that accepts native parameter sets on APC.
+const APC_NATIVE_PARAMETER_SETS_PROTOCOL_VERSION: i64 = 42250;
 
 /// Identifies the Thrift metadata operation represented by a SEA SQL
 /// statement. The server uses this together with
@@ -395,7 +397,7 @@ pub(crate) struct SeaRestTransport {
     session_route: OnceLock<SessionRoute>,
     session_version: AtomicI64,
     /// Captured only from CreateSession. Missing negotiation grants no
-    /// capability; APC bindings/native arrays remain disabled in this slice.
+    /// scalar or native parameter-set capability on APC.
     negotiated_protocol_version: OnceLock<Option<i64>>,
     reader_factory: OnceLock<ResultReaderFactory>,
     runtime_handle: OnceLock<RuntimeHandle>,
@@ -496,12 +498,6 @@ impl SeaRestTransport {
             .copied()
             .flatten()
             .is_some_and(|version| version >= APC_SCALAR_PARAMETERS_PROTOCOL_VERSION)
-    }
-
-    /// The existing warehouse path is unchanged. APC native batching is not
-    /// implemented, even when the session negotiates V10 or a caller opts in.
-    fn native_batching_eligible(&self) -> bool {
-        !self.is_all_purpose_cluster()
     }
 
     fn backend_compute(&self) -> Option<serde_json::Value> {
@@ -1084,9 +1080,11 @@ impl SeaRestTransport {
         request_type: RequestType,
         metadata_operation: Option<MetadataOperation>,
     ) -> Result<reqwest::Request> {
-        if !params.parameter_sets.is_empty() && !self.native_batching_eligible() {
+        if !params.parameter_sets.is_empty() && !self.supports_native_parameter_sets() {
             return Err(Error::not_implemented()
-                .message("APC native parameter arrays are not supported")
+                .message(
+                    "APC native parameter sets require negotiated protocol version V10 or later",
+                )
                 .with_sql_state("HYC00"));
         }
         if self.is_all_purpose_cluster() {
@@ -1100,26 +1098,31 @@ impl SeaRestTransport {
                     .message("APC bound parameters require negotiated protocol version V8 or later")
                     .with_sql_state("HYC00"));
             }
-            if scalar.parameters.iter().any(|parameter| {
-                let base = parameter
-                    .param_type
-                    .trim_start()
-                    .split(|c: char| c.is_whitespace() || matches!(c, '<' | '('))
-                    .next()
-                    .unwrap_or("");
-                [
-                    "BINARY",
-                    "VARBINARY",
-                    "ARRAY",
-                    "MAP",
-                    "STRUCT",
-                    "VARIANT",
-                    "GEOGRAPHY",
-                    "GEOMETRY",
-                ]
+            if scalar
+                .parameters
                 .iter()
-                .any(|unsupported| base.eq_ignore_ascii_case(unsupported))
-            }) {
+                .chain(params.parameter_sets.iter().flat_map(|set| &set.parameters))
+                .any(|parameter| {
+                    let base = parameter
+                        .param_type
+                        .trim_start()
+                        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '('))
+                        .next()
+                        .unwrap_or("");
+                    [
+                        "BINARY",
+                        "VARBINARY",
+                        "ARRAY",
+                        "MAP",
+                        "STRUCT",
+                        "VARIANT",
+                        "GEOGRAPHY",
+                        "GEOMETRY",
+                    ]
+                    .iter()
+                    .any(|unsupported| base.eq_ignore_ascii_case(unsupported))
+                })
+            {
                 return Err(Error::not_implemented()
                     .message("APC binary and complex parameters are not supported")
                     .with_sql_state("HYC00"));
@@ -1782,6 +1785,16 @@ fn derive_chunk_fetch_result(chunks_response: GetChunksResponse) -> Result<Chunk
 impl Transport for SeaRestTransport {
     fn is_all_purpose_cluster(&self) -> bool {
         matches!(self.target, ComputeTarget::AllPurposeCluster(_))
+    }
+
+    fn supports_native_parameter_sets(&self) -> bool {
+        !self.is_all_purpose_cluster()
+            || self
+                .negotiated_protocol_version
+                .get()
+                .copied()
+                .flatten()
+                .is_some_and(|version| version >= APC_NATIVE_PARAMETER_SETS_PROTOCOL_VERSION)
     }
 
     async fn create_session(
@@ -2721,11 +2734,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apc_negotiation_is_session_scoped_and_never_enables_native_batches() {
+    async fn apc_negotiation_is_session_scoped_for_scalar_and_native_bindings() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        for negotiated in [None, Some(42247), Some(42248), Some(42250)] {
+        for negotiated in [
+            Some(42251),
+            Some(42250),
+            Some(42249),
+            Some(42248),
+            Some(42247),
+            None,
+        ] {
             let server = MockServer::start().await;
             let mut body = json!({
                 "session_id":"raw-session",
@@ -2741,9 +2761,10 @@ mod tests {
                 .mount(&server)
                 .await;
             let mut transport = create_test_client();
-            assert!(transport.native_batching_eligible());
+            assert!(transport.supports_native_parameter_sets());
             transport.host = server.uri();
             transport.target = ComputeTarget::AllPurposeCluster("Cluster_1".into());
+            assert!(!transport.supports_native_parameter_sets());
             transport
                 .create_session(None, None, HashMap::new())
                 .await
@@ -2756,8 +2777,10 @@ mod tests {
                 transport.current_session_version().unwrap().version_id,
                 99999
             );
-            assert!(!transport.native_batching_eligible());
+            let native_allowed = negotiated.is_some_and(|version| version >= 42250);
+            assert_eq!(transport.supports_native_parameter_sets(), native_allowed);
             transport.observe_session_version(Some(SessionVersion { version_id: 100000 }));
+            assert_eq!(transport.supports_native_parameter_sets(), native_allowed);
             let allowed = negotiated.is_some_and(|version| version >= 42248);
             assert_eq!(transport.supports_scalar_parameters(), allowed);
             let mut params = ExecutionParams::default();
@@ -2796,17 +2819,26 @@ mod tests {
             params
                 .parameter_sets
                 .push(StatementParameterSet { parameters: vec![] });
-            let error = transport
-                .build_execute_request(
-                    "raw-session",
-                    "INSERT INTO t VALUES (?)",
-                    &params.scalar,
-                    &params,
-                    RequestType::ExecuteStatement,
-                    None,
-                )
-                .unwrap_err();
-            assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
+            let native_request = transport.build_execute_request(
+                "raw-session",
+                "INSERT INTO t VALUES (?)",
+                &params.scalar,
+                &params,
+                RequestType::ExecuteStatement,
+                None,
+            );
+            if native_allowed {
+                let request = native_request.unwrap();
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert!(body.get("parameters").is_none());
+                assert_eq!(body["parameter_sets"], json!([{"parameters":[]}]));
+            } else {
+                assert_eq!(
+                    native_request.unwrap_err().sql_state.as_deref(),
+                    Some("HYC00")
+                );
+            }
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
         }
     }

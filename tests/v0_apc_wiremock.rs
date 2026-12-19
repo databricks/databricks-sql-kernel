@@ -2988,10 +2988,9 @@ async fn named_typed_and_raw_scalars_preserve_names_types_and_nulls() {
 async fn unsupported_bindings_and_catalogs_reject_before_any_statement_dispatch() {
     let server = server().await;
     let session = open(&server, true).await;
-    // Even V10 does not enable native arrays in P4.
+    // Binary has no APC scalar or native-array representation, including at V10.
     for (native, value) in [
         (false, TypedValue::Binary(vec![1, 2])),
-        (true, TypedValue::Int64(1)),
         (true, TypedValue::Binary(vec![1, 2])),
     ] {
         for named in [false, true] {

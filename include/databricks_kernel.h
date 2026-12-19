@@ -794,6 +794,15 @@ KernelStatusCode kernel_session_is_open(const kernel_session_t* session, bool* o
 KernelStatusCode kernel_session_is_all_purpose_cluster(const kernel_session_t* session,
                                                        bool* out);
 
+/* Read current-session protocol support for native parameter sets. APC requires
+ * negotiated V10 (42250) or later; warehouse behavior is unchanged. Caller opt-in,
+ * SQL eligibility and active-batch validation remain separate policy. Local read
+ * with no I/O or ownership transfer. Call after successful open and before close;
+ * do not run concurrently with close. Both pointers must be non-NULL; invalid
+ * arguments return InvalidArgument. */
+KernelStatusCode kernel_session_supports_native_parameter_sets(const kernel_session_t* session,
+                                                               bool* out);
+
 /* Actively validate the session against the server by round-tripping a
  * lightweight `SELECT 1` test query (result discarded). This is the
  * I/O-performing complement of kernel_session_is_open: it reaches the

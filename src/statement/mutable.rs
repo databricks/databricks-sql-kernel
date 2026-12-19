@@ -913,19 +913,27 @@ impl Statement {
         wait_timeout_secs: Option<&str>,
     ) -> Result<(String, ExecutionParams)> {
         if self.session.transport().is_all_purpose_cluster() {
-            if !self.spec.parameter_sets.is_empty() {
+            if !self.spec.parameter_sets.is_empty()
+                && !self.session.transport().supports_native_parameter_sets()
+            {
                 return Err(Error::not_implemented()
-                    .message("APC native parameter arrays are not supported")
+                    .message("APC native parameter sets require negotiated protocol version V10 or later")
                     .with_sql_state("HYC00"));
             }
-            // Binary has no scalar SEA representation. Reject before the generic
-            // typed-value conversion so APC callers get the capability SQLSTATE.
-            // Wire types and V8 negotiation are checked by the transport.
+            // Check every set before conversion so typed binary gets HYC00 rather
+            // than the generic conversion error. The transport checks all wire
+            // types and negotiation before dispatching the complete request.
             if self
                 .spec
                 .positional_params
                 .iter()
                 .chain(self.spec.named_params.values())
+                .chain(
+                    self.spec
+                        .parameter_sets
+                        .iter()
+                        .flat_map(|set| set.positional.iter().chain(set.named.values())),
+                )
                 .any(|value| matches!(value, TypedValue::Binary(_)))
             {
                 return Err(Error::not_implemented()
