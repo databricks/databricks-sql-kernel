@@ -1076,6 +1076,63 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
 }
 
 #[tokio::test]
+async fn unsupported_apc_delivery_closes_the_opened_statement() {
+    for delivery in ["external_links", "incomplete_external_links", "data_array"] {
+        for entrypoint in ["execute", "submit", "execute_direct"] {
+            let server = server().await;
+            let session = open(&server, false).await;
+            let result = if delivery == "external_links" {
+                json!({"external_links":[{
+                    "external_link":"https://storage.invalid/signed?secret=private",
+                    "expiration":"2099-01-01T00:00:00Z",
+                    "chunk_index":0,"row_offset":0,"row_count":1,"byte_count":1
+                }]})
+            } else if delivery == "incomplete_external_links" {
+                json!({"external_links":[{}]})
+            } else {
+                json!({"data_array":[["x"]]})
+            };
+            execute_body(
+                &server,
+                json!({
+                    "statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
+                    "result":result
+                }),
+            )
+            .await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT value");
+            let error = match entrypoint {
+                "submit" => statement.submit().await.err(),
+                "execute_direct" => statement.execute_direct().await.err(),
+                _ => statement.execute().await.err(),
+            }
+            .expect("unsupported delivery must fail");
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
+            assert_eq!(error.query_id.as_deref(), Some("raw-statement"));
+            assert!(!error.message.contains("secret"));
+            statement.close().await.unwrap();
+            let requests = server.received_requests().await.unwrap();
+            let closes: Vec<_> = requests
+                .iter()
+                .filter(|request| {
+                    request.method.as_str() == "DELETE"
+                        && request.url.path() == "/api/2.0/sql/statements/raw-statement"
+                })
+                .collect();
+            assert_eq!(closes.len(), 1, "{delivery}, {entrypoint}");
+            assert!(closes[0]
+                .url
+                .query_pairs()
+                .any(|(key, value)| { key == TARGET_KEY && value == "cluster-1" }));
+            assert!(!requests.iter().any(|r| r.method.as_str() == "GET"));
+            session.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
     let server = server().await;
     let session = open(&server, true).await;
@@ -1480,8 +1537,10 @@ async fn overlapping_fetch_uses_the_first_terminal_snapshot() {
 
 #[tokio::test]
 async fn pending_owner_materialization_retains_closed_rows_for_derived_readers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     for initial in ["PENDING", "RUNNING"] {
-        for wait in [true, false] {
+        for completion in ["status", "reader_status", "await_result", "fetch_result"] {
             let server = server().await;
             let session = open(&server, true).await;
             execute_body(
@@ -1492,16 +1551,36 @@ async fn pending_owner_materialization_retains_closed_rows_for_derived_readers()
             let expected = vec![Some(7), None, Some(9)];
             let mut terminal = inline(expected.clone(), "ARROW_BATCH", false);
             terminal["status"]["state"] = json!("CLOSED");
+            let calls = AtomicUsize::new(0);
             Mock::given(method("GET"))
                 .and(path("/api/2.0/sql/statements/raw-statement"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(terminal))
+                .respond_with(move |_: &wiremock::Request| {
+                    let body = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        terminal.clone()
+                    } else {
+                        json!({"statement_id":"raw-statement", "status":{"state":"CLOSED"}})
+                    };
+                    ResponseTemplate::new(200).set_body_json(body)
+                })
                 .expect(1)
                 .mount(&server)
                 .await;
             let mut statement = session.statement();
             statement.spec().sql("SELECT value");
             let executed = statement.submit().await.unwrap();
-            let mut owner_stream = if wait {
+            let early = executed.reader().unwrap();
+            if completion == "status" {
+                assert!(matches!(
+                    executed.status().await.unwrap(),
+                    StatementStatus::Closed
+                ));
+            } else if completion == "reader_status" {
+                assert!(matches!(
+                    early.status().await.unwrap(),
+                    StatementStatus::Closed
+                ));
+            }
+            let mut owner_stream = if completion == "await_result" {
                 executed.await_result().await
             } else {
                 executed.fetch_result().await
@@ -1523,29 +1602,35 @@ async fn pending_owner_materialization_retains_closed_rows_for_derived_readers()
             );
             assert!(owner_stream.next_batch().await.unwrap().is_none());
             drop(owner_stream);
-            let reader = executed.reader().unwrap();
-            assert!(matches!(
-                reader.status().await.unwrap(),
-                StatementStatus::Closed
-            ));
-            let mut reader_stream = reader.await_result().await.unwrap();
-            let ResultBatch::Arrow(batch) = reader_stream.next_batch().await.unwrap().unwrap()
-            else {
-                panic!("expected Arrow batch")
-            };
-            assert_eq!(
-                batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .iter()
-                    .collect::<Vec<_>>(),
-                expected
-            );
-            assert!(reader_stream.next_batch().await.unwrap().is_none());
-            drop(reader_stream);
-            drop(reader);
+            let late = executed.reader().unwrap();
+            for reader in [&early, &late, &early] {
+                assert!(matches!(
+                    reader.status().await.unwrap(),
+                    StatementStatus::Closed
+                ));
+                for mut stream in [
+                    reader.fetch_result().await.unwrap(),
+                    reader.await_result().await.unwrap(),
+                ] {
+                    let ResultBatch::Arrow(batch) = stream.next_batch().await.unwrap().unwrap()
+                    else {
+                        panic!("expected retained Arrow batch")
+                    };
+                    assert_eq!(
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .iter()
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                    assert!(stream.next_batch().await.unwrap().is_none());
+                }
+            }
+            drop(early);
+            drop(late);
             executed.close().await.unwrap();
             statement.close().await.unwrap();
             session.close().await.unwrap();
@@ -1556,7 +1641,7 @@ async fn pending_owner_materialization_retains_closed_rows_for_derived_readers()
                     .filter(|r| r.method.as_str() == "GET")
                     .count(),
                 1,
-                "{initial}, wait={wait}"
+                "{initial}, completion={completion}"
             );
             assert_eq!(
                 requests

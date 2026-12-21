@@ -222,8 +222,10 @@ pub struct ExecutedAsyncStatement {
     /// every network round-trip.
     latest_status: Arc<std::sync::Mutex<crate::types::sea::StatementStatus>>,
     /// Take-once ownership avoids retaining raw payloads after reader construction for warehouses.
-    /// APC keeps one shared immutable terminal snapshot for independent reads after CLOSED.
-    pending_result: std::sync::Mutex<Option<PendingResult>>,
+    /// APC shares terminal publication with readers, including those created while RUNNING.
+    pending_result: Arc<std::sync::Mutex<Option<Arc<ExecuteResponse>>>>,
+    /// Consumption belongs to each handle, not to the shared APC snapshot.
+    result_consumed: AtomicBool,
     parameter_set_count: usize,
     statement_telemetry: StatementTelemetry,
     /// Set once result materialisation hands success finalization to
@@ -248,22 +250,8 @@ pub struct ExecutedAsyncStatement {
     /// deadline, instead of masking it with a `Timeout`/`HYT00` and
     /// firing a wasted cancel+close against an already-finished
     /// statement.
-    terminal_observed: AtomicBool,
+    terminal_observed: Arc<AtomicBool>,
     volume: Option<Arc<crate::volume::VolumeState>>,
-}
-
-struct PendingResult {
-    response: Arc<ExecuteResponse>,
-    consumed: bool,
-}
-
-impl PendingResult {
-    fn new(response: Arc<ExecuteResponse>) -> Self {
-        Self {
-            response,
-            consumed: false,
-        }
-    }
 }
 
 /// Map an [`ExecutionTimeout`] onto the async handle's two deadline
@@ -351,14 +339,15 @@ impl ExecutedAsyncStatement {
             owning: true,
             session_attribution: SessionAttribution::Current,
             latest_status: Arc::new(std::sync::Mutex::new(initial_status)),
-            pending_result: std::sync::Mutex::new(None),
+            pending_result: Arc::new(std::sync::Mutex::new(None)),
+            result_consumed: AtomicBool::new(false),
             parameter_set_count: 0,
             statement_telemetry,
             result_stream_owns_success_telemetry: AtomicBool::new(false),
             client_deadline,
             poll_timeout_disabled,
             client_timeout_expired: AtomicBool::new(false),
-            terminal_observed: AtomicBool::new(initial_terminal),
+            terminal_observed: Arc::new(AtomicBool::new(initial_terminal)),
             volume: None,
         }
     }
@@ -374,8 +363,7 @@ impl ExecutedAsyncStatement {
                 self.closed.store(true, Ordering::Release);
             }
             // The constructor already latched this status; seed its payload before sharing.
-            self.pending_result =
-                std::sync::Mutex::new(Some(PendingResult::new(Arc::new(response))));
+            self.pending_result = Arc::new(std::sync::Mutex::new(Some(Arc::new(response))));
         }
         self
     }
@@ -425,7 +413,6 @@ impl ExecutedAsyncStatement {
             Arc::new(AtomicBool::new(false)),
             SessionAttribution::Detached,
             initial_status,
-            None,
         )
     }
 
@@ -436,7 +423,6 @@ impl ExecutedAsyncStatement {
         owner_released: Arc<AtomicBool>,
         session_attribution: SessionAttribution,
         initial_status: crate::types::sea::StatementStatus,
-        pending_result: Option<Arc<ExecuteResponse>>,
     ) -> Self {
         let initial_terminal = initial_status.state.is_terminal();
         Self {
@@ -448,14 +434,15 @@ impl ExecutedAsyncStatement {
             owning: false,
             session_attribution,
             latest_status: Arc::new(std::sync::Mutex::new(initial_status)),
-            pending_result: std::sync::Mutex::new(pending_result.map(PendingResult::new)),
+            pending_result: Arc::new(std::sync::Mutex::new(None)),
+            result_consumed: AtomicBool::new(false),
             parameter_set_count: 0,
             statement_telemetry: StatementTelemetry::noop(),
             result_stream_owns_success_telemetry: AtomicBool::new(false),
             client_deadline: None,
             poll_timeout_disabled: false,
             client_timeout_expired: AtomicBool::new(false),
-            terminal_observed: AtomicBool::new(initial_terminal),
+            terminal_observed: Arc::new(AtomicBool::new(initial_terminal)),
             volume: None,
         }
     }
@@ -464,39 +451,29 @@ impl ExecutedAsyncStatement {
     pub fn reader(&self) -> Result<AsyncStatementReader> {
         self.valid.check()?;
         self.check_owner_available()?;
-        // Match record_latest_status's lock order so payload and status form one snapshot.
-        let pending = if self.session.transport().is_all_purpose_cluster() {
-            Some(
-                self.pending_result
-                    .lock()
-                    .map_err(|_| Error::internal().message("statement result lock poisoned"))?,
-            )
-        } else {
-            None
-        };
-        let pending_result = pending.as_ref().and_then(|pending| {
-            pending
-                .as_ref()
-                .map(|pending| Arc::clone(&pending.response))
-        });
         let status = self
             .latest_status
             .lock()
-            .map_err(|error| Error::internal().message(format!("Statement status lock: {error}")))?
+            .unwrap_or_else(|error| error.into_inner())
             .clone();
-        Ok(AsyncStatementReader {
-            inner: Self::new_read_only(
-                Arc::clone(&self.session),
-                self.statement_id.clone(),
-                self.valid.clone(),
-                Arc::clone(&self.owner_released),
-                self.session_attribution,
-                status,
-                pending_result,
-            )
-            .with_parameter_set_count(self.parameter_set_count)
-            .with_volume(self.volume.clone()),
-        })
+        let mut inner = Self::new_read_only(
+            Arc::clone(&self.session),
+            self.statement_id.clone(),
+            self.valid.clone(),
+            Arc::clone(&self.owner_released),
+            self.session_attribution,
+            status,
+        )
+        .with_parameter_set_count(self.parameter_set_count)
+        .with_volume(self.volume.clone());
+        if self.session.transport().is_all_purpose_cluster() {
+            // Share publication, not a point-in-time copy: a reader created
+            // before completion must also see rows delivered with CLOSED.
+            inner.pending_result = Arc::clone(&self.pending_result);
+            inner.latest_status = Arc::clone(&self.latest_status);
+            inner.terminal_observed = Arc::clone(&self.terminal_observed);
+        }
+        Ok(AsyncStatementReader { inner })
     }
 
     fn check_owner_available(&self) -> Result<()> {
@@ -594,23 +571,19 @@ impl ExecutedAsyncStatement {
     }
 
     /// Publish observed metadata together with an optional response for reuse.
-    /// Lock poisoning is intentionally swallowed: a poisoned lock here
-    /// would only happen if a panic
-    /// landed mid-write, and the recovery path is to keep the prior
-    /// status visible (worse: a fresh poll's status lost; better:
-    /// the handle's accessor surface keeps working).
+    /// Recover poisoned locks so a prior panic cannot freeze future status updates.
     fn record_latest_status(
         &self,
         mut fresh: crate::types::sea::StatementStatus,
         response: Option<Arc<ExecuteResponse>>,
     ) {
-        // Match reader()'s lock order. Publish status, payload and terminal latch
-        // together so an overlapping poll can never expose a partial snapshot.
-        let (Ok(mut pending), Ok(mut latest)) =
-            (self.pending_result.lock(), self.latest_status.lock())
-        else {
-            return;
-        };
+        // Publish status, payload and terminal latch together so an overlapping
+        // poll or derived APC reader can never expose a partial snapshot.
+        let mut pending = self
+            .pending_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut latest = self.latest_status.lock().unwrap_or_else(|e| e.into_inner());
         // The first terminal APC snapshot owns the result, even if a later poll reports CLOSED.
         if self.session.transport().is_all_purpose_cluster()
             && self.terminal_observed.load(Ordering::Acquire)
@@ -622,14 +595,13 @@ impl ExecutedAsyncStatement {
             fresh.num_modified_rows = latest.num_modified_rows;
         }
         *latest = fresh;
-        *pending = response
-            .filter(|response| {
-                matches!(
-                    response.status.state,
-                    StatementState::Succeeded | StatementState::Closed
-                ) && !self.owner_released.load(Ordering::Acquire)
-            })
-            .map(PendingResult::new);
+        *pending = response.filter(|response| {
+            matches!(
+                response.status.state,
+                StatementState::Succeeded | StatementState::Closed
+            ) && !self.owner_released.load(Ordering::Acquire)
+        });
+        self.result_consumed.store(false, Ordering::Release);
         if latest.state.is_terminal() {
             self.terminal_observed.store(true, Ordering::Release);
         }
@@ -650,9 +622,10 @@ impl ExecutedAsyncStatement {
     }
 
     fn clear_pending_result(&self) {
-        if let Ok(mut pending) = self.pending_result.lock() {
-            *pending = None;
-        }
+        *self
+            .pending_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Whether the last status poll reported success for a statement the server
@@ -662,29 +635,30 @@ impl ExecutedAsyncStatement {
     pub(crate) fn is_volume_operation(&self) -> Result<bool> {
         self.valid.check()?;
         Ok(!self.owner_released.load(Ordering::Acquire)
+            && !self.result_consumed.load(Ordering::Acquire)
             && self.pending_result.lock().is_ok_and(|pending| {
                 pending
                     .as_ref()
-                    .filter(|pending| !pending.consumed)
-                    .and_then(|pending| pending.response.manifest.as_ref())
+                    .and_then(|response| response.manifest.as_ref())
                     .is_some_and(|manifest| manifest.is_volume_operation)
             }))
     }
 
     fn take_pending_result(&self) -> Option<Arc<ExecuteResponse>> {
-        let mut pending = self.pending_result.lock().ok()?;
+        let mut pending = self
+            .pending_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.owner_released.load(Ordering::Acquire) {
             *pending = None;
             return None;
         }
         let response = if self.session.transport().is_all_purpose_cluster() {
-            let pending = pending.as_mut()?;
-            pending.consumed = true;
-            Arc::clone(&pending.response)
+            Arc::clone(pending.as_ref()?)
         } else {
-            pending.take()?.response
+            pending.take()?
         };
-        drop(pending);
+        self.result_consumed.store(true, Ordering::Release);
         Some(response)
     }
 
@@ -1161,12 +1135,10 @@ impl ExecutedAsyncStatement {
                     .lock()
                     .map_err(|_| Error::internal().message("statement status lock poisoned"))? =
                     response.status.clone();
-                *pending = Some(PendingResult {
-                    response: Arc::clone(&response),
-                    consumed: true,
-                });
+                *pending = Some(Arc::clone(&response));
             }
             self.terminal_observed.store(true, Ordering::Release);
+            self.result_consumed.store(true, Ordering::Release);
         }
         let observed = match response.status.state {
             StatementState::Pending => "Pending",
@@ -1264,8 +1236,9 @@ impl ExecutedAsyncStatement {
 ///
 /// Session attribution is inherited from the source handle, including unknown
 /// attribution for ID-only attachments. The reader shares parent-statement
-/// invalidation but has independent status and result state. It does not inherit
-/// the execution deadline or emit execution telemetry. Dropping a reader never
+/// invalidation and has independent result consumption. APC readers share the
+/// first terminal status and payload so server auto-close cannot discard rows.
+/// It does not inherit the execution deadline or emit execution telemetry. Dropping a reader never
 /// cancels or closes the statement; the owner controls its server lifetime.
 /// Derived readers become invalid when the owner closes, drops, or starts timeout cleanup.
 pub struct AsyncStatementReader {
@@ -1585,6 +1558,70 @@ impl Drop for ExecutedAsyncStatement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn poisoned_pending_result_does_not_freeze_status_updates() {
+        use crate::{AuthConfig, ConnectionConfig, Session};
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/warehouses/test_wh/sessions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"session_id":"session"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "statement_id":"statement", "status":{"state":"RUNNING"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/sql/statements/statement"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "statement_id":"statement",
+                "status":{"state":"SUCCEEDED", "num_modified_rows":7}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let session = Session::builder()
+            .connection(
+                ConnectionConfig::from_http_path(server.uri(), "/sql/1.0/warehouses/test_wh")
+                    .unwrap(),
+            )
+            .auth(AuthConfig::Pat {
+                token: "test-token".into(),
+                identity_federation_client_id: None,
+            })
+            .open()
+            .await
+            .unwrap();
+        let mut statement = session.statement();
+        statement.spec().sql("UPDATE t SET value = 1");
+        let executed = statement.submit().await.unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = executed.pending_result.lock().unwrap();
+            panic!("poison only the pending-result lock");
+        }))
+        .is_err());
+        assert!(matches!(
+            executed.status().await.unwrap(),
+            StatementStatus::Succeeded
+        ));
+        assert_eq!(executed.num_modified_rows(), Some(7));
+        assert!(executed.terminal_observed.load(Ordering::Acquire));
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn cached_apc_volume_marker_tracks_reader_consumption() {

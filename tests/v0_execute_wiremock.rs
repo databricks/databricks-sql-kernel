@@ -3516,7 +3516,42 @@ async fn warehouse_empty_arrow_schema_preserves_legacy_none_and_fallback() {
 
 #[test]
 fn scalar_execution_types_preserve_exhaustive_construction() {
+    use databricks_sql_kernel::types::sea::{
+        CreateSessionRequest, CreateSessionResponse, ResultData, SessionExecutionMode,
+    };
     use databricks_sql_kernel::types::{ExecuteParams, ExecuteStatementRequest};
+    let session_request = CreateSessionRequest {
+        warehouse_id: None,
+        catalog: None,
+        schema: None,
+        session_confs: HashMap::new(),
+        execution_mode: SessionExecutionMode::Fast,
+    };
+    assert_eq!(
+        serde_json::to_value(session_request).unwrap()["execution_mode"],
+        "FAST"
+    );
+    let CreateSessionResponse {
+        session_id,
+        session_version,
+    } = CreateSessionResponse {
+        session_id: "session".into(),
+        session_version: None,
+    };
+    assert_eq!(session_id, "session");
+    assert!(session_version.is_none());
+    let data = ResultData {
+        chunk_index: None,
+        row_offset: None,
+        row_count: None,
+        byte_count: None,
+        next_chunk_index: None,
+        next_chunk_internal_link: None,
+        external_links: None,
+        data_array: Some(vec![vec!["1".into()]]),
+        attachment: None,
+    };
+    let _: Option<Vec<Vec<String>>> = data.data_array;
     let params = ExecuteParams {
         catalog: None,
         schema: None,
@@ -3529,7 +3564,6 @@ fn scalar_execution_types_preserve_exhaustive_construction() {
     };
     let _request = ExecuteStatementRequest {
         warehouse_id: None,
-        backend_compute: None,
         statement: "SELECT 1".into(),
         session_id: None,
         session_version: None,
@@ -3544,6 +3578,43 @@ fn scalar_execution_types_preserve_exhaustive_construction() {
         parameters: params.parameters,
         query_tags: params.query_tags,
     };
+}
+
+#[tokio::test]
+async fn warehouse_metadata_deserialization_is_unchanged_by_apc_tolerance() {
+    let batch =
+        RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![42])) as ArrayRef)])
+            .unwrap();
+    for (pointer, value) in [
+        ("/manifest/schema", json!({"columns":[{"name":"value"}]})),
+        ("/manifest/arrow_schema", json!("not base64")),
+        ("/manifest/total_chunk_count", json!("unused")),
+        ("/manifest/total_row_count", json!("unused")),
+        ("/manifest/total_byte_count", json!("unused")),
+        ("/manifest/chunks", json!([{}])),
+        ("/result/chunk_index", json!("unused")),
+        ("/result/row_offset", json!("unused")),
+        ("/result/row_count", json!("unused")),
+        ("/result/byte_count", json!("unused")),
+    ] {
+        let server = MockServer::start().await;
+        mount_create_session(&server).await;
+        mount_close_any_statement(&server).await;
+        let mut body: serde_json::Value =
+            serde_json::from_str(&succeeded_inline_body("warehouse-metadata", &batch)).unwrap();
+        // Add optional fields before replacing them through their JSON pointer.
+        body["manifest"]["arrow_schema"] = serde_json::Value::Null;
+        body["manifest"]["chunks"] = serde_json::Value::Null;
+        *body.pointer_mut(pointer).unwrap() = value;
+        mount_execute(&server, body.to_string()).await;
+        let session = open_session(&server).await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT 42");
+        let error = statement.execute().await.err().expect(pointer);
+        assert_eq!(error.code, ErrorCode::DataLoss, "{pointer}: {error:?}");
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
