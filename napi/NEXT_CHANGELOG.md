@@ -14,6 +14,8 @@ layout, or npm publishing. Pure-kernel changes go in the root
 
 ### Added
 
+- `openSession` takes optional `tokenLoad` / `tokenSave` callbacks, a U2M token store in place of the kernel disk cache. `supportsU2MTokenStore()` reports support; older bindings ignore the extra arguments, so check it first.
+
 ### Changed
 
 - `ExecuteOptions.volumeAllowedPaths` replaces `ExecuteOptions.volume`, and a

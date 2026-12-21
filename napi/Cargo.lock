@@ -695,6 +695,7 @@ dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "databricks-sql-kernel",
