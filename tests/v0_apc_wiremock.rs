@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! P1 APC behavior through public Rust and C entry points. These fixtures prove
+//! P1 APC behavior through public Rust entry points. These fixtures prove
 //! client routing and fail-closed behavior, not deployed ODBC admission.
 
 use arrow_array::{Array, Int64Array, RecordBatch};
@@ -58,7 +58,7 @@ async fn open(server: &MockServer, download: bool) -> Session {
 async fn open_with_http(server: &MockServer, download: bool, http: HttpConfig) -> Session {
     let mut results = ResultConfig::default();
     results.cloudfetch_enabled = download;
-    Session::builder()
+    let session = Session::builder()
         .connection(
             ConnectionConfig::from_http_path(server.uri(), "/sql/protocolv1/o/123/cluster-1")
                 .unwrap(),
@@ -75,7 +75,9 @@ async fn open_with_http(server: &MockServer, download: bool, http: HttpConfig) -
         )]))
         .open()
         .await
-        .unwrap()
+        .unwrap();
+    assert!(session.is_all_purpose_cluster());
+    session
 }
 
 fn inline(values: Vec<Option<i64>>, format: &str, compressed: bool) -> Value {
@@ -1029,11 +1031,17 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
     let mut manifest_only = good.clone();
     manifest_only.as_object_mut().unwrap().remove("result");
     cases.push((manifest_only, "HYC00"));
-    cases.push((
-        json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
-        "manifest":{"schema":{"columns":[{"name":"value"}]}}}),
-        "HYC00",
-    ));
+    for schema in [
+        json!({"columns":[{"name":"value"}]}),
+        json!({"column_count":1,"columns":"unused"}),
+        json!({"columns":[{"name":"value","type_precision":"unused"}]}),
+    ] {
+        cases.push((
+            json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
+                "manifest":{"schema":schema}}),
+            "HYC00",
+        ));
+    }
     let mut multiple = good.clone();
     multiple["result"]["arrow_batches"]
         .as_array_mut()
@@ -1893,105 +1901,4 @@ async fn apc_query_timeout_keeps_primary_diagnostic_and_targeted_cleanup_without
     );
     statement.close().await.unwrap();
     session.close().await.unwrap();
-}
-
-#[test]
-fn c_abi_reports_frozen_target_locally_and_checks_nulls() {
-    use databricks_sql_kernel::c_abi::error::{kernel_get_last_error, KernelError};
-    use databricks_sql_kernel::c_abi::session::*;
-    use databricks_sql_kernel::c_abi::statement::*;
-    use databricks_sql_kernel::c_abi::KernelStatusCode;
-    use std::ffi::{CStr, CString};
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let server = runtime.block_on(server());
-    runtime.block_on(async {
-        Mock::given(method("POST"))
-            .and(path("/api/2.0/sql/warehouses/wh/sessions"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({"session_id":"warehouse-session"})),
-            )
-            .mount(&server)
-            .await;
-    });
-    for apc in [true, false] {
-        let before = runtime.block_on(server.received_requests()).unwrap().len();
-        unsafe {
-            let mut out = !apc;
-            assert_eq!(
-                kernel_session_is_all_purpose_cluster(std::ptr::null(), &mut out),
-                KernelStatusCode::InvalidArgument
-            );
-            let mut config = std::ptr::null_mut();
-            assert_eq!(
-                kernel_session_config_new(&mut config),
-                KernelStatusCode::Success
-            );
-            let host = CString::new(server.uri()).unwrap();
-            let path = CString::new("/o/123/cluster-1").unwrap();
-            let token = CString::new("test-token").unwrap();
-            let status = if apc {
-                kernel_session_config_set_http_path(config, host.as_ptr(), path.as_ptr())
-            } else {
-                let warehouse = CString::new("wh").unwrap();
-                kernel_session_config_set_warehouse(config, host.as_ptr(), warehouse.as_ptr())
-            };
-            assert_eq!(status, KernelStatusCode::Success);
-            assert_eq!(
-                kernel_session_config_set_auth_pat(config, token.as_ptr()),
-                KernelStatusCode::Success
-            );
-            let mut session = std::ptr::null_mut();
-            assert_eq!(
-                kernel_session_open(config, &mut session),
-                KernelStatusCode::Success
-            );
-            assert_eq!(
-                kernel_session_is_all_purpose_cluster(session, std::ptr::null_mut()),
-                KernelStatusCode::InvalidArgument
-            );
-            for _ in 0..2 {
-                assert_eq!(
-                    kernel_session_is_all_purpose_cluster(session, &mut out),
-                    KernelStatusCode::Success
-                );
-                assert_eq!(out, apc);
-            }
-            if apc {
-                let mut statement = std::ptr::null_mut();
-                assert_eq!(
-                    kernel_session_new_statement(session, &mut statement),
-                    KernelStatusCode::Success
-                );
-                let sql = CString::new("INSERT INTO t VALUES (?)").unwrap();
-                assert_eq!(
-                    kernel_statement_set_sql(statement, sql.as_ptr()),
-                    KernelStatusCode::Success
-                );
-                assert_eq!(
-                    kernel_statement_bind_int64(statement, 1, 7),
-                    KernelStatusCode::Success
-                );
-                let mut executed = std::ptr::null_mut();
-                assert_ne!(
-                    kernel_statement_execute(statement, &mut executed),
-                    KernelStatusCode::Success
-                );
-                assert!(executed.is_null());
-                let mut error = std::mem::MaybeUninit::<KernelError>::uninit();
-                assert!(kernel_get_last_error(error.as_mut_ptr()));
-                assert_eq!(
-                    CStr::from_ptr(error.assume_init().sql_state)
-                        .to_str()
-                        .unwrap(),
-                    "HYC00"
-                );
-                assert_eq!(kernel_statement_close(statement), KernelStatusCode::Success);
-            }
-            assert_eq!(
-                runtime.block_on(server.received_requests()).unwrap().len(),
-                before + 1
-            );
-            assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
-        }
-    }
 }

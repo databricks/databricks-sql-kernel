@@ -45,6 +45,7 @@ async fn open_session_against(server: &MockServer) -> databricks_sql_kernel::Res
         .http(http)
         .open()
         .await
+        .inspect(|session| assert!(!session.is_all_purpose_cluster()))
 }
 
 /// Mount a single-response mock for the create-session endpoint.

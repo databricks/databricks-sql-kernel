@@ -577,7 +577,9 @@ impl Session {
         Statement::new(Arc::clone(&self.inner))
     }
 
-    pub(crate) fn is_all_purpose_cluster(&self) -> bool {
+    /// Whether this session's frozen target is an all-purpose cluster rather
+    /// than a SQL warehouse. This is a local read with no server request.
+    pub fn is_all_purpose_cluster(&self) -> bool {
         self.inner.config.connection.cluster_id.is_some()
     }
 

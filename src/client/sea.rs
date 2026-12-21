@@ -35,9 +35,10 @@ use crate::statement::timeout::{
 use crate::telemetry::{ExecutionResultFormat, StatementTelemetry};
 use crate::types::cloudfetch::CloudFetchLink;
 use crate::types::sea::{
-    CompressionCodec, CreateSessionRequest, CreateSessionResponse, ExecuteParams,
-    ExecuteStatementRequest, GetChunksResponse, SessionExecutionMode, SessionVersion,
-    StatementExecutionResponse, StatementParameterSet, StatementState,
+    AllPurposeClusterCompute, BackendCompute, CompressionCodec, CreateSessionRequest,
+    CreateSessionResponse, ExecuteParams, ExecuteStatementRequest, GetChunksResponse,
+    SessionExecutionMode, SessionVersion, StatementExecutionResponse, StatementParameterSet,
+    StatementState,
 };
 use async_trait::async_trait;
 use reqwest::Method;
@@ -182,78 +183,6 @@ struct BatchRequest<'a> {
     statement: ExecuteStatementRequest,
     #[serde(skip_serializing_if = "slice_is_empty")]
     parameter_sets: &'a [StatementParameterSet],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    backend_compute: Option<serde_json::Value>,
-}
-
-#[derive(serde::Serialize)]
-struct ApcSessionRequest<'a> {
-    backend_compute: serde_json::Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    catalog: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    schema: Option<&'a str>,
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    session_confs: &'a HashMap<String, String>,
-}
-
-/// Keep APC negotiation separate from FAST's session-version tracking and
-/// preserve exhaustive construction of the public warehouse response type.
-#[derive(serde::Deserialize)]
-struct ApcCreateSessionResponse {
-    #[serde(flatten)]
-    common: CreateSessionResponse,
-    #[serde(default)]
-    negotiated_protocol_version: Option<i64>,
-}
-
-#[derive(serde::Deserialize)]
-struct ApcExecuteResponse {
-    // Synchronous rejections can omit the ID; parse_response validates it by state.
-    #[serde(default)]
-    statement_id: String,
-    status: crate::types::sea::StatementStatus,
-    #[serde(default)]
-    manifest: Option<ApcResultManifest>,
-    #[serde(default)]
-    result: Option<ApcResultData>,
-}
-
-/// APC decoding needs the physical payload, not a complete logical manifest.
-#[derive(serde::Deserialize)]
-struct ApcResultManifest {
-    #[serde(default)]
-    format: String,
-    #[serde(default)]
-    schema: Option<serde_json::Value>,
-    #[serde(
-        default,
-        deserialize_with = "crate::types::sea::deserialize_base64_schema"
-    )]
-    arrow_schema: Option<Vec<u8>>,
-    #[serde(default)]
-    result_compression: Option<String>,
-    #[serde(default)]
-    is_volume_operation: bool,
-}
-
-#[derive(serde::Deserialize)]
-struct ApcResultData {
-    #[serde(
-        default,
-        deserialize_with = "crate::types::sea::deserialize_base64_attachment"
-    )]
-    attachment: Option<Vec<u8>>,
-    #[serde(default)]
-    arrow_batches: Option<Vec<crate::types::sea::NativeArrowBatch>>,
-    #[serde(default)]
-    next_chunk_index: Option<i64>,
-    #[serde(default)]
-    next_chunk_internal_link: Option<String>,
-    #[serde(default)]
-    external_links: Option<Vec<serde_json::Value>>,
-    #[serde(default)]
-    data_array: Option<serde_json::Value>,
 }
 
 fn slice_is_empty<T>(values: &&[T]) -> bool {
@@ -448,11 +377,13 @@ impl SeaRestTransport {
         !self.is_all_purpose_cluster()
     }
 
-    fn backend_compute(&self) -> Option<serde_json::Value> {
+    fn backend_compute(&self) -> Option<BackendCompute> {
         match &self.target {
-            ComputeTarget::AllPurposeCluster(id) => Some(serde_json::json!({
-                "all_purpose_cluster_compute": { "cluster_id": id }
-            })),
+            ComputeTarget::AllPurposeCluster(id) => Some(BackendCompute {
+                all_purpose_cluster_compute: AllPurposeClusterCompute {
+                    cluster_id: id.clone(),
+                },
+            }),
             ComputeTarget::Warehouse(_) => None,
         }
     }
@@ -586,7 +517,7 @@ impl SeaRestTransport {
             next_chunk_internal_link: result.next_chunk_internal_link,
             external_links,
             inline_arrow_data: result.attachment,
-            inline_arrow_batches: None,
+            inline_arrow_batches: result.arrow_batches,
             inline_chunk_index: result.chunk_index,
             inline_row_offset: result.row_offset,
             inline_row_count: result.row_count,
@@ -596,11 +527,12 @@ impl SeaRestTransport {
 
     fn parse_response(body: &[u8], apc: bool, phase: &str) -> Result<ExecuteResponse> {
         if apc {
-            let response: ApcExecuteResponse = serde_json::from_slice(body).map_err(|_| {
-                Error::data_loss()
-                    .message(format!("malformed APC {phase} response"))
-                    .with_sql_state("HY000")
-            })?;
+            let response: StatementExecutionResponse =
+                serde_json::from_slice(body).map_err(|_| {
+                    Error::data_loss()
+                        .message(format!("malformed APC {phase} response"))
+                        .with_sql_state("HY000")
+                })?;
             if phase == "execute"
                 && response.statement_id.is_empty()
                 && !matches!(
@@ -653,43 +585,7 @@ impl SeaRestTransport {
             Ok(ExecuteResponse {
                 statement_id: response.statement_id,
                 status: response.status,
-                manifest: response
-                    .manifest
-                    .map(|manifest| crate::types::sea::ResultManifest {
-                        format: manifest.format,
-                        // Logical metadata is a hint, not a prerequisite for decoding Arrow.
-                        schema: manifest
-                            .schema
-                            .map(|schema| {
-                                let has_columns = schema["column_count"]
-                                    .as_i64()
-                                    .is_some_and(|count| count > 0)
-                                    || schema["columns"]
-                                        .as_array()
-                                        .is_some_and(|columns| !columns.is_empty());
-                                // Preserve the missing-payload signal even if ancillary column
-                                // metadata is incomplete. Usable Arrow never consults this hint.
-                                serde_json::from_value(schema).unwrap_or(
-                                    crate::types::sea::ResultSchema {
-                                        column_count: i32::from(has_columns),
-                                        columns: Vec::new(),
-                                    },
-                                )
-                            })
-                            .unwrap_or(crate::types::sea::ResultSchema {
-                                column_count: 0,
-                                columns: Vec::new(),
-                            }),
-                        arrow_schema: manifest.arrow_schema,
-                        result_compression: manifest.result_compression,
-                        is_volume_operation: manifest.is_volume_operation,
-                        total_chunk_count: None,
-                        total_row_count: None,
-                        total_byte_count: None,
-                        truncated: false,
-                        chunks: None,
-                        is_native_metadata_result: None,
-                    }),
+                manifest: response.manifest,
                 result,
             })
         } else {
@@ -1055,6 +951,7 @@ impl SeaRestTransport {
         };
         let request_body = ExecuteStatementRequest {
             warehouse_id,
+            backend_compute: self.backend_compute(),
             statement: sql.to_string(),
             session_id,
             session_version: self.current_session_version(),
@@ -1112,7 +1009,6 @@ impl SeaRestTransport {
         let request_body = BatchRequest {
             statement: request_body,
             parameter_sets: &params.parameter_sets,
-            backend_compute: self.backend_compute(),
         };
         builder
             .json(&request_body)
@@ -1712,21 +1608,14 @@ impl Transport for SeaRestTransport {
             .inner()
             .request(Method::POST, &url)
             .header("Content-Type", "application/json");
-        let builder = match self.backend_compute() {
-            Some(backend_compute) => builder.json(&ApcSessionRequest {
-                backend_compute,
-                catalog,
-                schema,
-                session_confs: &session_config,
-            }),
-            None => builder.json(&CreateSessionRequest {
-                warehouse_id: None,
-                catalog: catalog.map(str::to_owned),
-                schema: schema.map(str::to_owned),
-                session_confs: session_config,
-                execution_mode: SessionExecutionMode::Fast,
-            }),
-        };
+        let builder = builder.json(&CreateSessionRequest {
+            warehouse_id: None,
+            backend_compute: self.backend_compute(),
+            catalog: catalog.map(str::to_owned),
+            schema: schema.map(str::to_owned),
+            session_confs: session_config,
+            execution_mode: (!self.is_all_purpose_cluster()).then_some(SessionExecutionMode::Fast),
+        });
         let request = builder.build().map_err(|e| {
             Error::invalid_argument().message(format!("Failed to build request: {e}"))
         })?;
@@ -1746,12 +1635,12 @@ impl Transport for SeaRestTransport {
             .map_err(|e| Error::network_error().message(format!("Failed to read response: {e}")))?;
 
         let session_response: CreateSessionResponse = if self.is_all_purpose_cluster() {
-            let response: ApcCreateSessionResponse = serde_json::from_str(&body).map_err(|_| {
+            let response: CreateSessionResponse = serde_json::from_str(&body).map_err(|_| {
                 Error::data_loss()
                     .message("malformed APC session response")
                     .with_sql_state("HY000")
             })?;
-            if response.common.session_id.is_empty() {
+            if response.session_id.is_empty() {
                 return Err(Error::data_loss()
                     .message("APC session response is missing session_id")
                     .with_sql_state("HY000"));
@@ -1759,7 +1648,7 @@ impl Transport for SeaRestTransport {
             let _ = self
                 .negotiated_protocol_version
                 .set(response.negotiated_protocol_version);
-            response.common
+            response
         } else {
             serde_json::from_str(&body).map_err(|e| {
                 Error::data_loss().message(format!(
@@ -3021,6 +2910,7 @@ mod tests {
             external_links: None,
             data_array: None,
             attachment: None,
+            arrow_batches: None,
         };
 
         let converted = SeaRestTransport::convert_result_data(result).unwrap();
@@ -3041,6 +2931,7 @@ mod tests {
             external_links: None,
             data_array: None,
             attachment: Some(test_data.clone()),
+            arrow_batches: None,
         };
 
         let converted = SeaRestTransport::convert_result_data(result).unwrap();

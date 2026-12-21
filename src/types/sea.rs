@@ -184,7 +184,9 @@ pub struct ServiceError {
 /// Manifest describing the result set structure.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResultManifest {
+    #[serde(default)]
     pub format: String,
+    #[serde(default, deserialize_with = "deserialize_result_schema")]
     pub schema: ResultSchema,
     /// Physical Arrow schema carried by SEA as a schema-only IPC stream.
     ///
@@ -192,17 +194,17 @@ pub struct ResultManifest {
     /// It can therefore differ from the logical [`ResultSchema`]: native
     /// geospatial attachments use an untagged `struct<srid,wkb>`, while the
     /// structured schema still declares `GEOMETRY` / `GEOGRAPHY`.
-    #[serde(default, deserialize_with = "deserialize_base64_attachment")]
+    #[serde(default, deserialize_with = "deserialize_base64_schema")]
     pub arrow_schema: Option<Vec<u8>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_metadata")]
     pub total_chunk_count: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_metadata")]
     pub total_row_count: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_metadata")]
     pub total_byte_count: Option<i64>,
     #[serde(default)]
     pub truncated: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_metadata")]
     pub chunks: Option<Vec<ChunkInfo>>,
     /// Compression codec used for result data ("LZ4_FRAME" or absent for none)
     #[serde(default)]
@@ -216,7 +218,7 @@ pub struct ResultManifest {
 }
 
 /// Schema of the result set.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResultSchema {
     pub column_count: i32,
     #[serde(default)]
@@ -266,13 +268,13 @@ pub struct ChunkInfo {
 /// Result data from a chunk fetch or initial execution response.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResultData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_metadata")]
     pub chunk_index: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_metadata")]
     pub row_offset: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_metadata")]
     pub row_count: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_metadata")]
     pub byte_count: Option<i64>,
     #[serde(default)]
     pub next_chunk_index: Option<i64>,
@@ -282,23 +284,54 @@ pub struct ResultData {
     pub external_links: Option<Vec<ExternalLink>>,
     /// Inline data for small results in JSON format (not used with Arrow)
     #[serde(default)]
-    pub data_array: Option<Vec<Vec<String>>>,
+    pub data_array: Option<serde_json::Value>,
     /// Inline Arrow IPC data (base64-encoded in JSON, decoded by serde).
     /// Present when server returns inline results instead of CloudFetch.
     #[serde(default, deserialize_with = "deserialize_base64_attachment")]
     pub attachment: Option<Vec<u8>>,
+    /// Bare Arrow IPC record batches; the physical schema lives in the manifest.
+    #[serde(default)]
+    pub arrow_batches: Option<Vec<NativeArrowBatch>>,
 }
 
 /// One bare Arrow IPC record-batch message; the schema lives in the manifest.
 #[derive(Debug, Clone, Deserialize)]
-pub(crate) struct NativeArrowBatch {
+pub struct NativeArrowBatch {
     #[serde(default, deserialize_with = "deserialize_base64_attachment")]
     pub batch: Option<Vec<u8>>,
 }
 
-pub(crate) fn deserialize_base64_schema<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<u8>>, D::Error>
+fn deserialize_result_schema<'de, D>(deserializer: D) -> Result<ResultSchema, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    // Incomplete logical metadata is not needed for Arrow decoding, but must
+    // still distinguish a manifest-only result from a resultless command.
+    let has_columns = value["column_count"]
+        .as_i64()
+        .is_some_and(|count| count > 0)
+        || value["columns"]
+            .as_array()
+            .is_some_and(|columns| !columns.is_empty());
+    Ok(serde_json::from_value(value).unwrap_or(ResultSchema {
+        column_count: i32::from(has_columns),
+        columns: Vec::new(),
+    }))
+}
+
+// Ancillary metadata must not prevent decoding a usable Arrow payload. Readers
+// still require the fields they actually consume (e.g. continuation offsets).
+fn deserialize_metadata<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+fn deserialize_base64_schema<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -315,9 +348,7 @@ where
 ///
 /// Decodes from the JSON string in place (borrowed when it has no escapes)
 /// rather than first copying a multi-MB attachment into an owned `String`.
-pub(crate) fn deserialize_base64_attachment<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<u8>>, D::Error>
+fn deserialize_base64_attachment<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -411,11 +442,24 @@ pub(crate) struct StatementParameterSet {
     pub parameters: Vec<StatementParameter>,
 }
 
+/// Backend compute selected for an all-purpose cluster SEA request.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackendCompute {
+    pub all_purpose_cluster_compute: AllPurposeClusterCompute,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AllPurposeClusterCompute {
+    pub cluster_id: String,
+}
+
 /// Request body for statement execution.
 #[derive(Debug, Clone, Serialize)]
 pub struct ExecuteStatementRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warehouse_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_compute: Option<BackendCompute>,
     pub statement: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -506,12 +550,15 @@ pub struct CreateSessionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warehouse_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_compute: Option<BackendCompute>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub session_confs: HashMap<String, String>,
-    pub execution_mode: SessionExecutionMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<SessionExecutionMode>,
 }
 
 /// Response from session creation.
@@ -520,6 +567,9 @@ pub struct CreateSessionResponse {
     pub session_id: String,
     #[serde(default)]
     pub session_version: Option<SessionVersion>,
+    /// APC protocol negotiation, independent of FAST session-version tracking.
+    #[serde(default)]
+    pub negotiated_protocol_version: Option<i64>,
 }
 
 /// Response from fetching result chunks.
@@ -586,10 +636,11 @@ mod tests {
         confs.insert("USE_CACHED_RESULT".to_string(), "false".to_string());
         let req = CreateSessionRequest {
             warehouse_id: None,
+            backend_compute: None,
             catalog: None,
             schema: None,
             session_confs: confs,
-            execution_mode: SessionExecutionMode::Fast,
+            execution_mode: Some(SessionExecutionMode::Fast),
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -615,6 +666,7 @@ mod tests {
     fn test_execute_statement_request_serialization() {
         let req = ExecuteStatementRequest {
             warehouse_id: Some("abc123".to_string()),
+            backend_compute: None,
             statement: "SELECT 1".to_string(),
             session_id: Some("session-1".to_string()),
             session_version: None,
@@ -642,6 +694,7 @@ mod tests {
     fn test_execute_statement_request_serializes_query_tags_as_array() {
         let req = ExecuteStatementRequest {
             warehouse_id: Some("abc123".to_string()),
+            backend_compute: None,
             statement: "SELECT 1".to_string(),
             session_id: Some("session-1".to_string()),
             session_version: None,

@@ -504,9 +504,8 @@ pub unsafe extern "C" fn kernel_session_config_set_warehouse(
     })
 }
 
-/// Set the workspace host and an HTTP path: a warehouse/endpoint path
-/// (with optional `?o={org_id}`), or a concrete APC path
-/// `/o/{org}/{cluster}` or `/sql/protocolv1/o/{org}/{cluster}`.
+/// Set the workspace host and a JDBC-style HTTP path
+/// (`/sql/1.0/warehouses/{id}` with an optional `?o={org_id}`).
 /// Mutually exclusive with [`kernel_session_config_set_warehouse`] — the
 /// last one called wins. The path is parsed at [`kernel_session_open`]
 /// so a malformed path surfaces there as `InvalidArgument`. A port set with
@@ -2261,32 +2260,6 @@ pub unsafe extern "C" fn kernel_session_is_open(
         return KernelStatusCode::InvalidArgument;
     }
     std::ptr::write(out, session.is_open());
-    KernelStatusCode::Success
-}
-
-/// Read the frozen URL-selected target kind without I/O or ownership transfer.
-/// `true` means APC; `false` means a SQL warehouse.
-///
-/// # Safety
-/// `session` must be a live handle returned by `kernel_session_open`, not yet
-/// consumed by `kernel_session_close`. `out` must be writable and non-null.
-#[no_mangle]
-pub unsafe extern "C" fn kernel_session_is_all_purpose_cluster(
-    session: *const kernel_session_t,
-    out: *mut bool,
-) -> KernelStatusCode {
-    crate::c_abi::error::clear_error();
-    if session.is_null() || out.is_null() {
-        crate::c_abi::error::store_error(
-            Error::invalid_argument()
-                .message("kernel_session_is_all_purpose_cluster: session and out must be non-null"),
-        );
-        return KernelStatusCode::InvalidArgument;
-    }
-    std::ptr::write(
-        out,
-        (&*(session as *const Session)).is_all_purpose_cluster(),
-    );
     KernelStatusCode::Success
 }
 

@@ -3529,6 +3529,7 @@ fn scalar_execution_types_preserve_exhaustive_construction() {
     };
     let _request = ExecuteStatementRequest {
         warehouse_id: None,
+        backend_compute: None,
         statement: "SELECT 1".into(),
         session_id: None,
         session_version: None,

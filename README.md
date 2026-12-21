@@ -60,8 +60,7 @@ See [CONNECTION_PARAMETERS.md](CONNECTION_PARAMETERS.md) for every connection, a
 
 ### All-purpose cluster SEA connections
 
-`ConnectionConfig::from_http_path` and the C ABI's
-`kernel_session_config_set_http_path` select the target from the HTTP path.
+`ConnectionConfig::from_http_path` selects the target from the HTTP path.
 `/o/<org>/<cluster>` and `/sql/protocolv1/o/<org>/<cluster>` select an all-purpose
 cluster, with or without a leading slash. Route keywords are case-insensitive;
 org and cluster identities preserve their case.
@@ -86,24 +85,14 @@ in this increment. Local metadata remains available.
 Client-visible ODBC behavior also requires a matching driver consumer and
 server admission for its real identity; local tests do not establish admission.
 
-After a successful `kernel_session_open`, native consumers can call
-`kernel_session_is_all_purpose_cluster(session, &is_apc)` to cache the frozen
-target kind. This local query performs no I/O and transfers no ownership. It
-requires a live session and must not run concurrently with session close.
-The existing Arrow C Data result interface and teardown ordering are unchanged.
+After opening a session, Rust consumers can call
+`Session::is_all_purpose_cluster` to read the frozen target kind without I/O.
 
 Open APC async handles retain one shared immutable terminal response so derived
 readers can read initially delivered rows even when the server reports `CLOSED`.
 Each reader has independent cursor/consumption state and never owns server
 cleanup. Closing the owner or reusing its statement invalidates derived readers.
 Warehouse response buffering remains take-once; this adds no APC paging support.
-
-The PyO3 `Session(..., http_path=...)` and Node.js
-`openSession({ hostName, httpPath })` entry points use the same parser and
-inherit these bounded APC behaviors and rejection boundaries. Their existing
-parameter conversion, error mapping, client identity, authentication, TLS, and
-retry settings remain in place. APC acceptance by the parser does not establish
-server admission for either binding's real client identity.
 
 The APC-derived org header is added only to SEA requests, not authentication,
 storage, telemetry, or connector-service requests. Required signed-storage
