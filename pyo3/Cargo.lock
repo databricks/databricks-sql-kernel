@@ -691,6 +691,7 @@ dependencies = [
  "arrow-array",
  "arrow-pyarrow",
  "arrow-schema",
+ "async-trait",
  "chrono",
  "databricks-sql-kernel",
  "log",

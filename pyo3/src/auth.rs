@@ -46,6 +46,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use databricks_sql_kernel::auth::oauth::persistence::{
+    token_from_store_json, token_to_store_json, TokenPersistence,
+};
+use databricks_sql_kernel::auth::oauth::OAuthToken;
 use databricks_sql_kernel::config::HeaderProviderFn;
 use databricks_sql_kernel::{AuthConfig, Error as KError, TokenCacheConfig};
 use pyo3::exceptions::PyValueError;
@@ -97,6 +101,9 @@ pub(crate) struct OAuthParams {
     /// Optional passphrase for the U2M on-disk token cache (AES-256 key).
     /// `None`/blank ⇒ a machine-local derived key.
     pub token_cache_passphrase: Option<String>,
+    /// Caller token store for U2M (see [`build_token_store`]). It replaces the
+    /// on-disk cache, so the `token_cache_*` fields have no effect with it.
+    pub token_store: Option<Arc<dyn TokenPersistence>>,
 }
 
 /// Default U2M OAuth client id for the **Python** binding.
@@ -183,6 +190,9 @@ fn build_auth_config_inner(
     access_token: Option<String>,
     oauth: OAuthParams,
 ) -> Result<AuthConfig, String> {
+    if oauth.token_store.is_some() && auth_type != "oauth-u2m" {
+        return Err("token_store requires auth_type='oauth-u2m'".to_owned());
+    }
     match auth_type {
         "pat" => {
             let token =
@@ -329,7 +339,7 @@ fn build_auth_config_inner(
                 None if !caller_set_client_id => Some(vec![PYSQL_OAUTH_REDIRECT_PORT]),
                 None => None,
             };
-            Ok(AuthConfig::oauth_u2m(
+            let auth = AuthConfig::oauth_u2m(
                 client_id,
                 redirect_ports,
                 scopes,
@@ -348,7 +358,13 @@ fn build_auth_config_inner(
                     }),
                 },
                 oauth.identity_federation_client_id,
-            ))
+            );
+            match oauth.token_store {
+                Some(store) => auth
+                    .with_u2m_token_store(store)
+                    .map_err(|err| err.to_string()),
+                None => Ok(auth),
+            }
         }
         "azure-sp-m2m" => {
             // Azure Entra service-principal M2M. The kernel owns Azure
@@ -397,27 +413,156 @@ pub(crate) fn build_external_auth_config(
         // The GIL wait and the Python call are synchronous: run them on the
         // blocking pool so they never hold a runtime worker that other
         // in-flight requests need.
-        async move {
-            let call = move || Python::attach(|py| call_header_provider(py, &slot));
-            match tokio::task::spawn_blocking(call).await {
-                Ok(headers) => headers,
-                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                Err(e) => {
-                    Err(KError::io().message(format!("header_provider call did not finish: {e}")))
-                }
-            }
-        }
+        async move { call_blocking(move || Python::attach(|py| call_header_provider(py, &slot))).await }
     })));
     Ok((auth, link))
 }
 
-/// A Python callable the kernel calls from Rust: the slot the Rust side reads,
+/// Build the U2M token store for a Python object with
+/// `load(host, client_id, scopes) -> Optional[str]` and
+/// `save(host, client_id, scopes, token_json) -> None`. The object is kept
+/// alive through the returned link, like a `header_provider`.
+pub(crate) fn build_token_store(
+    store: Py<PyAny>,
+) -> PyResult<(Arc<dyn TokenPersistence>, ProviderLink)> {
+    Python::attach(|py| -> PyResult<()> {
+        for method in ["load", "save"] {
+            if !store.bind(py).hasattr(method)? {
+                return Err(PyValueError::new_err(format!(
+                    "token_store must have a {method}() method"
+                )));
+            }
+        }
+        Ok(())
+    })?;
+    let (slot, link) = owned_callable(store)?;
+    Ok((Arc::new(PyTokenStore { slot }), link))
+}
+
+/// A caller's Python token store as the kernel's U2M persistence.
+///
+/// The kernel calls `load` during session open, on each token refresh, and on
+/// background refresh, so each call takes the GIL on a blocking-pool thread.
+/// Every Python entry point that drives the kernel releases the GIL first, so
+/// that wait always ends.
+struct PyTokenStore {
+    slot: HeaderProviderSlot,
+}
+
+#[async_trait::async_trait]
+impl TokenPersistence for PyTokenStore {
+    async fn load(
+        &self,
+        host: &str,
+        client_id: &str,
+        scopes: &[String],
+    ) -> databricks_sql_kernel::Result<Option<OAuthToken>> {
+        let slot = Arc::clone(&self.slot);
+        let (host, client_id, scopes) = (host.to_owned(), client_id.to_owned(), scopes.to_vec());
+        let json = call_blocking(move || {
+            Python::attach(|py| call_store_load(py, &slot, &host, &client_id, &scopes))
+        })
+        .await?;
+        json.as_deref().map(token_from_store_json).transpose()
+    }
+
+    async fn save(
+        &self,
+        host: &str,
+        client_id: &str,
+        scopes: &[String],
+        token: &OAuthToken,
+    ) -> databricks_sql_kernel::Result<()> {
+        let json = token_to_store_json(token)?;
+        let slot = Arc::clone(&self.slot);
+        let (host, client_id, scopes) = (host.to_owned(), client_id.to_owned(), scopes.to_vec());
+        call_blocking(move || {
+            Python::attach(|py| call_store_save(py, &slot, &host, &client_id, &scopes, &json))
+        })
+        .await
+    }
+}
+
+impl std::fmt::Debug for PyTokenStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PyTokenStore")
+    }
+}
+
+/// Runs a Python callback on the blocking pool. The GIL wait and the call are
+/// synchronous, so they must not hold a runtime worker that other in-flight
+/// requests need.
+async fn call_blocking<T: Send + 'static>(
+    call: impl FnOnce() -> databricks_sql_kernel::Result<T> + Send + 'static,
+) -> databricks_sql_kernel::Result<T> {
+    match tokio::task::spawn_blocking(call).await {
+        Ok(result) => result,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(KError::io().message(format!("Python callback did not finish: {e}"))),
+    }
+}
+
+/// A Python object the kernel calls from Rust: the slot the Rust side reads,
 /// `None` once the cycle collector cleared it.
 pub(crate) type HeaderProviderSlot = Arc<Mutex<Option<Py<PyAny>>>>;
 
-/// Parks `callable` where the kernel's Rust code can reach it and where the
-/// cycle collector can see it. Returns the slot the Rust side reads and the
-/// link the holder keeps.
+/// A new reference to the slot's object, or `None` once it was released.
+fn slot_object(py: Python<'_>, slot: &Mutex<Option<Py<PyAny>>>) -> Option<Py<PyAny>> {
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|object| object.clone_ref(py))
+}
+
+/// Maps a Python exception raised by a token store into the kernel error.
+/// The kernel treats a `load` error as a cache miss and logs a `save` error, so
+/// the message only needs to name the failed call.
+fn store_error(call: &str, err: PyErr) -> KError {
+    KError::io().message(format!("OAuth token store {call} failed: {err}"))
+}
+
+fn call_store_load(
+    py: Python<'_>,
+    slot: &HeaderProviderSlot,
+    host: &str,
+    client_id: &str,
+    scopes: &[String],
+) -> databricks_sql_kernel::Result<Option<String>> {
+    let store = slot_object(py, slot)
+        .ok_or_else(|| KError::io().message("token store was released with its Session"))?;
+    let result = store
+        .bind(py)
+        .call_method1("load", (host, client_id, scopes.to_vec()))
+        .map_err(|e| store_error("load", e))?;
+    if result.is_none() {
+        return Ok(None);
+    }
+    result
+        .extract::<String>()
+        .map(Some)
+        .map_err(|e| store_error("load", e))
+}
+
+fn call_store_save(
+    py: Python<'_>,
+    slot: &HeaderProviderSlot,
+    host: &str,
+    client_id: &str,
+    scopes: &[String],
+    token_json: &str,
+) -> databricks_sql_kernel::Result<()> {
+    let store = slot_object(py, slot)
+        .ok_or_else(|| KError::io().message("token store was released with its Session"))?;
+    store
+        .bind(py)
+        .call_method1("save", (host, client_id, scopes.to_vec(), token_json))
+        .map(drop)
+        .map_err(|e| store_error("save", e))
+}
+
+/// Parks a Python callable or store object where the kernel's Rust code can
+/// reach it and where the cycle collector can see it. Returns the slot the Rust
+/// side reads and the link the holder keeps.
 pub(crate) fn owned_callable(callable: Py<PyAny>) -> PyResult<(HeaderProviderSlot, ProviderLink)> {
     let slot: HeaderProviderSlot = Arc::new(Mutex::new(Some(callable)));
     let owner = Python::attach(|py| {
@@ -428,9 +573,9 @@ pub(crate) fn owned_callable(callable: Py<PyAny>) -> PyResult<(HeaderProviderSlo
 }
 
 /// The one Python object that reports the kernel's Python callables (the
-/// `header_provider` and the Negotiate token callable) to the cycle collector.
-/// The kernel reads the same slots from Rust, which Python cannot see, so each
-/// callable's reference is attributed here.
+/// `header_provider`, the Negotiate token callable, and the token store) to the
+/// cycle collector. The kernel reads the same slots from Rust, which Python
+/// cannot see, so each object's reference is attributed here.
 ///
 /// Every handle sharing the kernel session (`Session`, `Statement`,
 /// `ResultStream`, ...) holds a [`ProviderLink`] to this owner. A reachable
@@ -495,15 +640,9 @@ fn call_header_provider(
     py: Python<'_>,
     slot: &Mutex<Option<Py<PyAny>>>,
 ) -> databricks_sql_kernel::Result<Vec<(String, String)>> {
-    // Clone it out so the call runs without the lock held.
-    let callable = slot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|callable| callable.clone_ref(py))
-        .ok_or_else(|| {
-            KError::unauthenticated().message("header_provider was released with its Session")
-        })?;
+    let callable = slot_object(py, slot).ok_or_else(|| {
+        KError::unauthenticated().message("header_provider was released with its Session")
+    })?;
     let to_kernel = |e: PyErr| KError::unauthenticated().message(e.to_string());
     let result = callable.bind(py).call0().map_err(to_kernel)?;
     if let Ok(dict) = result.cast::<PyDict>() {
@@ -738,7 +877,9 @@ mod tests {
                 callback_timeout,
                 token_cache,
                 identity_federation_client_id,
+                token_store,
             } => {
+                assert!(token_store.is_none());
                 assert_eq!(client_id.as_deref(), Some("databricks-sql-python"));
                 // Python bundle pins its own app's registered port (8020),
                 // NOT the kernel default 8030 (databricks-sql-connector). With
@@ -1050,6 +1191,226 @@ def provider():
             headers,
             vec![("Authorization".to_string(), "Bearer slow".to_string())]
         );
+        Python::attach(|_py| drop((link, entered, release)));
+    }
+    /// Python token store: `save` keeps the JSON so `load` returns it, and
+    /// `save` records its arguments in `saved`. Both raise when `fail` is set.
+    const STORE_CLASS: &std::ffi::CStr = c"
+class Store:
+    def __init__(self, stored=None, fail=False):
+        self.stored = stored
+        self.fail = fail
+        self.saved = []
+    def load(self, host, client_id, scopes):
+        if self.fail:
+            raise RuntimeError('load boom')
+        return self.stored
+    def save(self, host, client_id, scopes, token_json):
+        if self.fail:
+            raise RuntimeError('save boom')
+        self.saved.append((host, client_id, list(scopes), token_json))
+        self.stored = token_json
+";
+
+    fn py_store(stored: Option<String>, fail: bool) -> Py<PyAny> {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            py.run(STORE_CLASS, Some(&globals), None).unwrap();
+            let class = globals.get_item("Store").unwrap().expect("defined above");
+            class.call1((stored, fail)).unwrap().unbind()
+        })
+    }
+
+    fn sample_token() -> OAuthToken {
+        OAuthToken::new(
+            "access".to_string(),
+            "Bearer".to_string(),
+            3600,
+            Some("refresh".to_string()),
+            vec!["sql".to_string()],
+        )
+    }
+
+    #[test]
+    fn token_store_round_trips_through_the_python_object() {
+        let object = py_store(None, false);
+        let (store, _link) = build_token_store(Python::attach(|py| object.clone_ref(py))).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let scopes = vec!["sql".to_string()];
+        let token = sample_token();
+        rt.block_on(store.save("https://h", "cid", &scopes, &token))
+            .unwrap();
+        let loaded = rt
+            .block_on(store.load("https://h", "cid", &scopes))
+            .unwrap()
+            .expect("the saved token");
+        assert_eq!(loaded.access_token, "access");
+        assert_eq!(loaded.refresh_token.as_deref(), Some("refresh"));
+        assert_eq!(loaded.expires_at, token.expires_at);
+
+        let saved = Python::attach(|py| {
+            object
+                .bind(py)
+                .getattr("saved")?
+                .extract::<Vec<(String, String, Vec<String>, String)>>()
+        })
+        .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].0, "https://h");
+        assert_eq!(saved[0].1, "cid");
+        assert_eq!(saved[0].2, vec!["sql".to_string()]);
+        assert_eq!(saved[0].3, token_to_store_json(&token).unwrap());
+    }
+
+    #[test]
+    fn token_store_python_exceptions_become_kernel_errors() {
+        let (store, _link) = build_token_store(py_store(None, true)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let scopes = vec!["sql".to_string()];
+        let load_err = rt
+            .block_on(store.load("https://h", "cid", &scopes))
+            .unwrap_err();
+        assert!(load_err.to_string().contains("load failed"), "{load_err}");
+        assert!(load_err.to_string().contains("load boom"), "{load_err}");
+        let save_err = rt
+            .block_on(store.save("https://h", "cid", &scopes, &sample_token()))
+            .unwrap_err();
+        assert!(save_err.to_string().contains("save failed"), "{save_err}");
+    }
+
+    #[test]
+    fn token_store_rejects_an_object_without_load_and_save() {
+        Python::initialize();
+        let object = Python::attach(|py| {
+            let globals = PyDict::new(py);
+            py.run(
+                c"class OnlyLoad:\n    def load(self, host, client_id, scopes):\n        return None\n",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            globals
+                .get_item("OnlyLoad")
+                .unwrap()
+                .expect("defined above")
+                .call0()
+                .unwrap()
+                .unbind()
+        });
+        let err = build_token_store(object).err().expect("rejected");
+        Python::attach(|py| {
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(err.to_string().contains("save()"), "{err}");
+        });
+    }
+
+    #[test]
+    fn token_store_is_u2m_only() {
+        let store: Arc<dyn TokenPersistence> = Arc::new(
+            databricks_sql_kernel::auth::oauth::DiskTokenCache::new("pass".to_string()),
+        );
+        let err = build_auth_config_inner(
+            "pat",
+            Some("dapi".into()),
+            OAuthParams {
+                token_store: Some(Arc::clone(&store)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("oauth-u2m"), "{err}");
+
+        let auth = build_auth_config_inner(
+            "oauth-u2m",
+            None,
+            OAuthParams {
+                token_store: Some(store),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            auth,
+            AuthConfig::OAuthU2M {
+                token_store: Some(_),
+                ..
+            }
+        ));
+    }
+
+    /// A slow Python token store runs on the blocking pool, so another task
+    /// keeps making progress while `load` waits for the GIL and the callback.
+    #[test]
+    fn slow_token_store_does_not_hold_a_runtime_worker() {
+        Python::initialize();
+        let (object, entered, release) = Python::attach(|py| -> PyResult<_> {
+            let globals = PyDict::new(py);
+            py.run(
+                c"import threading
+entered = threading.Event()
+release = threading.Event()
+class SlowStore:
+    def load(self, host, client_id, scopes):
+        entered.set()
+        release.wait(10)
+        return None
+    def save(self, host, client_id, scopes, token_json):
+        pass
+",
+                Some(&globals),
+                None,
+            )?;
+            let get = |name: &str| -> PyResult<Py<PyAny>> {
+                Ok(globals.get_item(name)?.expect("defined above").unbind())
+            };
+            let store = get("SlowStore")?.bind(py).call0()?.unbind();
+            Ok((store, get("entered")?, get("release")?))
+        })
+        .unwrap();
+        let (store, link) = build_token_store(object).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let slow_load = {
+            let store = Arc::clone(&store);
+            rt.spawn(async move {
+                store
+                    .load("https://h", "cid", &[])
+                    .await
+                    .map(|token| token.is_none())
+            })
+        };
+        // `Event.wait` releases the GIL, so the store call can take it.
+        let started = Python::attach(|py| {
+            entered
+                .bind(py)
+                .call_method1("wait", (10,))?
+                .extract::<bool>()
+        })
+        .unwrap();
+        assert!(started, "store load started");
+        let (progress_tx, progress) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            let _ = progress_tx.send(());
+        });
+        let progressed = progress.recv_timeout(Duration::from_secs(5)).is_ok();
+        Python::attach(|py| release.bind(py).call_method0("set").map(drop)).unwrap();
+        let missing = rt.block_on(slow_load).unwrap().expect("load returned");
+        assert!(
+            progressed,
+            "a slow token store held the only runtime worker"
+        );
+        assert!(missing);
+        drop(store);
         Python::attach(|_py| drop((link, entered, release)));
     }
 }
