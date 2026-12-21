@@ -33,6 +33,40 @@ use serde::Deserialize;
 /// one; matches the cap [`OAuthToken::new`] applies.
 const MAX_STALE_THRESHOLD_SECONDS: i64 = 20 * 60;
 
+/// Reads a stored expiry: an RFC 3339 string, or seconds, milliseconds or
+/// microseconds since the Unix epoch (fractions allowed). Anything else is
+/// `None`, so the caller falls back to the JWT `exp` claim.
+fn parse_stored_expiry(value: &serde_json::Value) -> Option<DateTime<Utc>> {
+    if let Some(text) = value.as_str() {
+        return DateTime::parse_from_rfc3339(text)
+            .ok()
+            .map(|at| at.with_timezone(&Utc));
+    }
+    let epoch = value.as_f64()?;
+    // Seconds until year 2286, then milliseconds, then microseconds.
+    let seconds = match epoch.abs() {
+        e if e < 1e10 => epoch,
+        e if e < 1e13 => epoch / 1e3,
+        e if e < 1e16 => epoch / 1e6,
+        _ => return None,
+    };
+    DateTime::<Utc>::from_timestamp(seconds as i64, 0)
+}
+
+/// Reads stored scopes: a list of strings or one space-separated string.
+fn parse_stored_scopes(value: Option<serde_json::Value>) -> Vec<String> {
+    match value {
+        Some(serde_json::Value::String(scopes)) => {
+            scopes.split_whitespace().map(str::to_string).collect()
+        }
+        Some(serde_json::Value::Array(scopes)) => scopes
+            .into_iter()
+            .filter_map(|scope| scope.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Serializes `token` as the JSON a binding hands to a caller-supplied store.
 ///
 /// This is the kernel's full [`OAuthToken`], so a store that keeps the string
@@ -48,10 +82,11 @@ pub fn token_to_store_json(token: &OAuthToken) -> Result<String> {
 /// Only `access_token` is required, so stores that keep less than the
 /// kernel's token still work: the Python and Node connectors' persistence
 /// APIs hold just the access and refresh tokens (and scopes, for Node).
-/// - `expires_at`: an RFC 3339 string, or seconds (or milliseconds) since the
-///   Unix epoch. When missing it is taken from the access token's JWT `exp`
-///   claim, as those connectors do; an opaque token is treated as expired, so
-///   the kernel refreshes it before use.
+/// - `expires_at`: an RFC 3339 string, or seconds, milliseconds or
+///   microseconds since the Unix epoch. When missing or unreadable it is taken
+///   from the access token's JWT `exp` claim, as those connectors do; an
+///   opaque token is then treated as expired, so the kernel refreshes it.
+/// - `scopes`: a list or one space-separated string; ignored if unreadable.
 /// - `stale_threshold_seconds`: when missing, half the token's full lifetime
 ///   (JWT `iat` to expiry), as [`OAuthToken::new`] computes at acquisition,
 ///   or the 20-minute cap when the lifetime is unknown. It is never derived
@@ -60,39 +95,25 @@ pub fn token_to_store_json(token: &OAuthToken) -> Result<String> {
 /// - `token_type` missing: `Bearer`.
 pub fn token_from_store_json(json: &str) -> Result<OAuthToken> {
     #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum StoredExpiry {
-        Timestamp(DateTime<Utc>),
-        Epoch(i64),
-    }
-
-    #[derive(Deserialize)]
     struct StoredToken {
         access_token: String,
         token_type: Option<String>,
         refresh_token: Option<String>,
-        expires_at: Option<StoredExpiry>,
-        #[serde(default)]
-        scopes: Vec<String>,
+        expires_at: Option<serde_json::Value>,
+        scopes: Option<serde_json::Value>,
         stale_threshold_seconds: Option<i64>,
     }
-
-    /// Epoch values above this are milliseconds (year 2286 in seconds).
-    const MAX_EPOCH_SECONDS: i64 = 9_999_999_999;
 
     let stored: StoredToken = serde_json::from_str(json).map_err(|e| {
         Error::invalid_argument().message(format!("token store returned malformed token JSON: {e}"))
     })?;
     let (jwt_expiry, jwt_issued_at) = super::jwt::lifetime(&stored.access_token);
-    let expires_at = match stored.expires_at {
-        Some(StoredExpiry::Timestamp(at)) => Some(at),
-        Some(StoredExpiry::Epoch(epoch)) if epoch > MAX_EPOCH_SECONDS => {
-            DateTime::<Utc>::from_timestamp_millis(epoch)
-        }
-        Some(StoredExpiry::Epoch(epoch)) => DateTime::<Utc>::from_timestamp(epoch, 0),
-        None => jwt_expiry.and_then(|exp| DateTime::<Utc>::from_timestamp(exp, 0)),
-    }
-    .unwrap_or_else(Utc::now);
+    let expires_at = stored
+        .expires_at
+        .as_ref()
+        .and_then(parse_stored_expiry)
+        .or_else(|| jwt_expiry.and_then(|exp| DateTime::<Utc>::from_timestamp(exp, 0)))
+        .unwrap_or_else(Utc::now);
     let stale_threshold_seconds = stored
         .stale_threshold_seconds
         .or_else(|| {
@@ -106,7 +127,7 @@ pub fn token_from_store_json(json: &str) -> Result<OAuthToken> {
         token_type: stored.token_type.unwrap_or_else(|| "Bearer".to_string()),
         refresh_token: stored.refresh_token,
         expires_at,
-        scopes: stored.scopes,
+        scopes: parse_stored_scopes(stored.scopes),
         stale_threshold_seconds,
     })
 }
@@ -126,8 +147,8 @@ pub fn token_from_store_json(json: &str) -> Result<OAuthToken> {
 /// implementations may surface store/transport errors freely.
 ///
 /// Each call is bounded by a timeout (30 seconds), after which it counts as
-/// that failure. Calls run on kernel worker threads while the thread that
-/// issued the query waits, so an implementation must not need that thread
+/// that failure. Calls run on a kernel blocking-pool thread while the thread
+/// that issued the query waits, so an implementation must not need that thread
 /// (for example the Python GIL or the Node.js event loop held by the caller).
 ///
 /// Sessions sharing a store reuse a fresh token one of them saved. Two whose
@@ -362,6 +383,54 @@ mod tests {
                 token_from_store_json(&json).unwrap().expires_at.timestamp(),
                 exp
             );
+        }
+    }
+
+    #[test]
+    fn store_json_reads_other_expiry_and_scope_shapes() {
+        let exp = (Utc::now() + chrono::Duration::hours(1)).timestamp();
+        let iso = DateTime::<Utc>::from_timestamp(exp, 0)
+            .unwrap()
+            .to_rfc3339();
+        for expires_at in [
+            serde_json::json!(exp as f64 + 0.5),
+            serde_json::json!(exp * 1_000_000),
+            serde_json::json!(iso),
+        ] {
+            let json =
+                serde_json::json!({ "access_token": "a", "expires_at": expires_at }).to_string();
+            assert_eq!(
+                token_from_store_json(&json).unwrap().expires_at.timestamp(),
+                exp
+            );
+        }
+        let json =
+            serde_json::json!({ "access_token": "a", "scopes": "sql offline_access" }).to_string();
+        assert_eq!(
+            token_from_store_json(&json).unwrap().scopes,
+            ["sql", "offline_access"]
+        );
+    }
+
+    /// An unreadable optional field never rejects the token: the expiry falls
+    /// back to the JWT `exp` claim.
+    #[test]
+    fn unreadable_expiry_falls_back_to_the_jwt() {
+        let exp = (Utc::now() + chrono::Duration::hours(1)).timestamp();
+        for expires_at in [
+            serde_json::json!("tomorrow"),
+            serde_json::json!(1e20),
+            serde_json::json!({}),
+        ] {
+            let json = serde_json::json!({
+                "access_token": jwt(serde_json::json!({ "exp": exp })),
+                "expires_at": expires_at,
+                "scopes": 7,
+            })
+            .to_string();
+            let token = token_from_store_json(&json).unwrap();
+            assert_eq!(token.expires_at.timestamp(), exp);
+            assert!(token.scopes.is_empty());
         }
     }
 

@@ -47,6 +47,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Fixed
 
+- OAuth U2M: when a token expires mid-session and no cached token can be loaded (the disk cache is disabled, misses, or fails), the kernel refreshes with the refresh token it already holds instead of starting a new browser login. A fresh token another process already saved to the shared cache is reused instead of refreshing again.
 - Metadata calls close their server statements when they fail after the
   statement starts or when they are abandoned, including wildcard fan-out
   siblings, primary-keys namespace lookups, and requests still in flight. This

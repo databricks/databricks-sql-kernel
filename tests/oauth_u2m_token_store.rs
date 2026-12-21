@@ -44,6 +44,7 @@ struct SharedStore {
     saves: AtomicUsize,
     fail_loads: AtomicBool,
     hang_loads: AtomicBool,
+    block_loads: AtomicBool,
     fail_saves: bool,
 }
 
@@ -60,6 +61,11 @@ impl TokenPersistence for SharedStore {
         scopes: &[String],
     ) -> Result<Option<OAuthToken>> {
         self.loads.fetch_add(1, Ordering::SeqCst);
+        if self.block_loads.load(Ordering::SeqCst) {
+            // Blocks the thread, as a store taking the Python GIL or calling
+            // through cgo would.
+            std::thread::sleep(Duration::from_secs(3));
+        }
         if self.hang_loads.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
@@ -292,4 +298,50 @@ async fn hung_store_load_times_out() {
     let started = std::time::Instant::now();
     assert_eq!(provider.get_auth_header().unwrap(), "Bearer new-access");
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// A store that blocks its thread (rather than awaiting) is bounded by the
+/// timeout too.
+#[tokio::test(flavor = "multi_thread")]
+async fn blocking_store_load_times_out() {
+    let server = MockServer::start().await;
+    mock_oidc(&server).await;
+    mock_refresh(&server, 1).await;
+    let http_client = http_client();
+    let store = Arc::new(SharedStore::default().seed_expired(&server.uri()));
+
+    let mut provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
+    provider.set_token_store_timeout(Duration::from_millis(200));
+    store.block_loads.store(true, Ordering::SeqCst);
+
+    let started = std::time::Instant::now();
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer new-access");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// After a failed save the store still holds the older token, whose refresh
+/// token the provider has already spent; the session refreshes with the newer
+/// token it holds instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_stored_token_does_not_override_the_held_one() {
+    let server = MockServer::start().await;
+    mock_oidc(&server).await;
+    mock_short_refresh(&server, "old-refresh", "first").await;
+    mock_short_refresh(&server, "first-refresh", "second").await;
+    let http_client = http_client();
+    let store = Arc::new(
+        SharedStore {
+            fail_saves: true,
+            ..Default::default()
+        }
+        .seed_expired(&server.uri()),
+    );
+
+    let provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer first");
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer second");
 }

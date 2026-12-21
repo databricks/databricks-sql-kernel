@@ -45,6 +45,7 @@ use crate::auth::AuthProvider;
 use crate::client::http::DatabricksHttpClient;
 use crate::kernel_error::{Error, Result};
 use crate::util::runtime::block_on_in_runtime;
+use futures::future::BoxFuture;
 use oauth2::basic::BasicClient;
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, CsrfToken, PkceCodeChallenge, RedirectUrl, RefreshToken,
@@ -75,19 +76,46 @@ struct PersistenceHandle {
 }
 
 impl PersistenceHandle {
+    /// Runs one store call on a blocking-pool thread, bounded by the timeout.
+    /// Binding stores may block inline (taking the Python GIL, a cgo call),
+    /// which a timeout on the future alone could not interrupt. A call that
+    /// times out keeps its thread until it returns. `None` means it timed out.
+    async fn call<T, F>(&self, call: F) -> Option<Result<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<dyn TokenPersistence>) -> BoxFuture<'static, Result<T>> + Send + 'static,
+    {
+        let runtime = RuntimeHandle::current();
+        let store = Arc::clone(&self.store);
+        let task = tokio::task::spawn_blocking(move || runtime.block_on(call(store)));
+        match tokio::time::timeout(self.timeout, task).await {
+            Ok(Ok(result)) => Some(result),
+            Ok(Err(join_error)) => Some(Err(
+                Error::internal().message(format!("OAuth token store call failed: {join_error}"))
+            )),
+            Err(_) => None,
+        }
+    }
+
     /// Loads the stored token. An error or timeout is a cache miss, per the
     /// [`TokenPersistence`] contract.
     async fn load(&self, host: &str, client_id: &str, scopes: &[String]) -> Option<OAuthToken> {
-        match tokio::time::timeout(self.timeout, self.store.load(host, client_id, scopes)).await {
-            Ok(Ok(token)) => token,
-            Ok(Err(e)) => {
+        let (host, client_id, scopes) = (host.to_string(), client_id.to_string(), scopes.to_vec());
+        let result = self
+            .call(move |store| {
+                Box::pin(async move { store.load(&host, &client_id, &scopes).await })
+            })
+            .await;
+        match result {
+            Some(Ok(token)) => token,
+            Some(Err(e)) => {
                 crate::klog::warn!(
                     "Failed to load OAuth token from store (treating as miss): {}",
                     e
                 );
                 None
             }
-            Err(_) => {
+            None => {
                 crate::klog::warn!("OAuth token store load timed out (treating as miss)");
                 None
             }
@@ -97,15 +125,17 @@ impl PersistenceHandle {
     /// Saves `token`. An error or timeout is logged and swallowed: a failed
     /// write must not fail an otherwise successful authentication.
     async fn save(&self, host: &str, client_id: &str, scopes: &[String], token: &OAuthToken) {
-        match tokio::time::timeout(
-            self.timeout,
-            self.store.save(host, client_id, scopes, token),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => crate::klog::warn!("Failed to save OAuth token to store: {}", e),
-            Err(_) => crate::klog::warn!("OAuth token store save timed out"),
+        let (host, client_id, scopes) = (host.to_string(), client_id.to_string(), scopes.to_vec());
+        let token = token.clone();
+        let result = self
+            .call(move |store| {
+                Box::pin(async move { store.save(&host, &client_id, &scopes, &token).await })
+            })
+            .await;
+        match result {
+            Some(Ok(())) => {}
+            Some(Err(e)) => crate::klog::warn!("Failed to save OAuth token to store: {}", e),
+            None => crate::klog::warn!("OAuth token store save timed out"),
         }
     }
 }
@@ -458,9 +488,12 @@ impl AuthProvider for AuthorizationCodeProvider {
         let open_browser = self.open_browser;
         let http_client = self.http_client.clone();
         let token_persistence = self.token_persistence.clone();
-        // The refresh token this session already holds, so a store that
-        // misses or fails mid-session does not send it back to the browser.
-        let held_refresh_token = self.token_store.current().and_then(|t| t.refresh_token);
+        // The token this session already holds, so a store that misses or
+        // fails mid-session does not send it back to the browser.
+        let held_token = self
+            .token_store
+            .current()
+            .filter(|t| t.refresh_token.is_some());
 
         // Get or refresh token via TokenStore
         let runtime_handle = self.runtime_handle.clone();
@@ -490,9 +523,19 @@ impl AuthProvider for AuthorizationCodeProvider {
                         crate::klog::debug!("Using a fresh token from the token store");
                         return Ok(cached_token.clone());
                     }
-                    let refresh_token = cached_token
-                        .and_then(|t| t.refresh_token)
-                        .or(held_refresh_token);
+                    // Refresh with the newer of the stored and held tokens: after a
+                    // failed save the store may still hold an older, already
+                    // rotated refresh token.
+                    let refresh_token = match (
+                        cached_token.filter(|t| t.refresh_token.is_some()),
+                        held_token,
+                    ) {
+                        (Some(stored), Some(held)) if held.expires_at >= stored.expires_at => {
+                            held.refresh_token
+                        }
+                        (Some(stored), _) => stored.refresh_token,
+                        (None, held) => held.and_then(|t| t.refresh_token),
+                    };
                     {
                         if let Some(ref refresh_token_str) = refresh_token {
                             // Try refreshing the token
