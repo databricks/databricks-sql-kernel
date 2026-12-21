@@ -162,8 +162,12 @@ jobs:
         # TLS feature choice cannot share a workspace with the kernel
         # default.
         working-directory: pyo3
-        # Activate the same matrix interpreter used by maturin and pytest.
-        run: uv run --no-sync cargo test
+        # Rust tests embed libpython, which uv-managed interpreters keep
+        # outside the system loader path. Use the selected interpreter's libdir.
+        run: |
+          python_lib_dir="$(uv run --no-sync python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          LD_LIBRARY_PATH="${python_lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+            uv run --no-sync cargo test
 
       - name: "Build + install pyo3 wheel (maturin develop)"
         working-directory: pyo3
@@ -252,8 +256,12 @@ jobs:
 
       - name: Cargo unit tests
         working-directory: pyo3
-        # Activate the same matrix interpreter used by maturin and pytest.
-        run: uv run --no-sync cargo test
+        # Rust tests embed libpython, which uv-managed interpreters keep
+        # outside the system loader path. Use the selected interpreter's libdir.
+        run: |
+          python_lib_dir="$(uv run --no-sync python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          LD_LIBRARY_PATH="${python_lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+            uv run --no-sync cargo test
 
       - name: Build and install wheel
         working-directory: pyo3
