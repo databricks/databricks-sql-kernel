@@ -504,8 +504,9 @@ pub unsafe extern "C" fn kernel_session_config_set_warehouse(
     })
 }
 
-/// Set the workspace host and a JDBC-style HTTP path
-/// (`/sql/1.0/warehouses/{id}` with an optional `?o={org_id}`).
+/// Set the workspace host and an HTTP path: a warehouse/endpoint path
+/// (with optional `?o={org_id}`), or a concrete APC path
+/// `/o/{org}/{cluster}` or `/sql/protocolv1/o/{org}/{cluster}`.
 /// Mutually exclusive with [`kernel_session_config_set_warehouse`] — the
 /// last one called wins. The path is parsed at [`kernel_session_open`]
 /// so a malformed path surfaces there as `InvalidArgument`. A port set with
@@ -2260,6 +2261,32 @@ pub unsafe extern "C" fn kernel_session_is_open(
         return KernelStatusCode::InvalidArgument;
     }
     std::ptr::write(out, session.is_open());
+    KernelStatusCode::Success
+}
+
+/// Read the frozen URL-selected target kind without I/O or ownership transfer.
+/// `true` means APC; `false` means a SQL warehouse.
+///
+/// # Safety
+/// `session` must be a live handle returned by `kernel_session_open`, not yet
+/// consumed by `kernel_session_close`. `out` must be writable and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_is_all_purpose_cluster(
+    session: *const kernel_session_t,
+    out: *mut bool,
+) -> KernelStatusCode {
+    crate::c_abi::error::clear_error();
+    if session.is_null() || out.is_null() {
+        crate::c_abi::error::store_error(
+            Error::invalid_argument()
+                .message("kernel_session_is_all_purpose_cluster: session and out must be non-null"),
+        );
+        return KernelStatusCode::InvalidArgument;
+    }
+    std::ptr::write(
+        out,
+        (&*(session as *const Session)).is_all_purpose_cluster(),
+    );
     KernelStatusCode::Success
 }
 
@@ -4200,6 +4227,136 @@ mod revocation_open_windows_tests {
             let error = out.assume_init();
             let message = CStr::from_ptr(error.message).to_str().unwrap();
             assert!(message.contains("HTTPS"), "{message}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod apc_target_tests {
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn server() -> MockServer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = MockServer::builder().listener(listener).start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/sessions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-databricks-rt-session", "true")
+                    .set_body_json(
+                        json!({"session_id":"raw-session", "negotiated_protocol_version":42250}),
+                    ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[test]
+    fn c_abi_reports_frozen_target_locally_and_checks_nulls() {
+        use crate::c_abi::error::{kernel_get_last_error, KernelError};
+        use crate::c_abi::session::*;
+        use crate::c_abi::statement::*;
+        use crate::c_abi::KernelStatusCode;
+        use std::ffi::{CStr, CString};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(server());
+        runtime.block_on(async {
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/warehouses/wh/sessions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"session_id":"warehouse-session"})),
+                )
+                .mount(&server)
+                .await;
+        });
+        for apc in [true, false] {
+            let before = runtime.block_on(server.received_requests()).unwrap().len();
+            unsafe {
+                let mut out = !apc;
+                assert_eq!(
+                    kernel_session_is_all_purpose_cluster(std::ptr::null(), &mut out),
+                    KernelStatusCode::InvalidArgument
+                );
+                let mut config = std::ptr::null_mut();
+                assert_eq!(
+                    kernel_session_config_new(&mut config),
+                    KernelStatusCode::Success
+                );
+                let host = CString::new(server.uri()).unwrap();
+                let path = CString::new("/o/123/cluster-1").unwrap();
+                let token = CString::new("test-token").unwrap();
+                let status = if apc {
+                    kernel_session_config_set_http_path(config, host.as_ptr(), path.as_ptr())
+                } else {
+                    let warehouse = CString::new("wh").unwrap();
+                    kernel_session_config_set_warehouse(config, host.as_ptr(), warehouse.as_ptr())
+                };
+                assert_eq!(status, KernelStatusCode::Success);
+                assert_eq!(
+                    kernel_session_config_set_auth_pat(config, token.as_ptr()),
+                    KernelStatusCode::Success
+                );
+                let mut session = std::ptr::null_mut();
+                assert_eq!(
+                    kernel_session_open(config, &mut session),
+                    KernelStatusCode::Success
+                );
+                assert_eq!(
+                    kernel_session_is_all_purpose_cluster(session, std::ptr::null_mut()),
+                    KernelStatusCode::InvalidArgument
+                );
+                for _ in 0..2 {
+                    assert_eq!(
+                        kernel_session_is_all_purpose_cluster(session, &mut out),
+                        KernelStatusCode::Success
+                    );
+                    assert_eq!(out, apc);
+                }
+                if apc {
+                    let mut statement = std::ptr::null_mut();
+                    assert_eq!(
+                        kernel_session_new_statement(session, &mut statement),
+                        KernelStatusCode::Success
+                    );
+                    let sql = CString::new("INSERT INTO t VALUES (?)").unwrap();
+                    assert_eq!(
+                        kernel_statement_set_sql(statement, sql.as_ptr()),
+                        KernelStatusCode::Success
+                    );
+                    assert_eq!(
+                        kernel_statement_bind_int64(statement, 1, 7),
+                        KernelStatusCode::Success
+                    );
+                    let mut executed = std::ptr::null_mut();
+                    assert_ne!(
+                        kernel_statement_execute(statement, &mut executed),
+                        KernelStatusCode::Success
+                    );
+                    assert!(executed.is_null());
+                    let mut error = std::mem::MaybeUninit::<KernelError>::uninit();
+                    assert!(kernel_get_last_error(error.as_mut_ptr()));
+                    assert_eq!(
+                        CStr::from_ptr(error.assume_init().sql_state)
+                            .to_str()
+                            .unwrap(),
+                        "HYC00"
+                    );
+                    assert_eq!(kernel_statement_close(statement), KernelStatusCode::Success);
+                }
+                assert_eq!(
+                    runtime.block_on(server.received_requests()).unwrap().len(),
+                    before + 1
+                );
+                assert_eq!(kernel_session_close(session), KernelStatusCode::Success);
+            }
         }
     }
 }
