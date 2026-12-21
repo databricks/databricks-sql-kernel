@@ -11,6 +11,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- Pluggable OAuth U2M token store: implement `TokenPersistence` and attach it with `AuthConfig::with_u2m_token_store` to load and save U2M tokens in your own store (keychain, database) instead of the built-in encrypted disk cache. `token_to_store_json` / `token_from_store_json` define the token JSON bindings exchange with such stores.
 - Kerberos (`Proxy-Authorization: Negotiate`) authentication to HTTP proxies via `ProxyConfig::auth` and the C ABI setter `kernel_session_config_set_proxy_negotiate`, behind the non-default cargo feature `proxy-negotiate`. Each new proxy connection gets a fresh token.
 - **C ABI:** Added `kernel_set_call_context` and the context-aware
   `KernelAuthHeadersContextCallback` and `kernel_session_config_set_auth_external_with_context`

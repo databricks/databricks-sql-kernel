@@ -593,6 +593,7 @@ mod tests {
             token_url_override: None,
             callback_timeout: None,
             token_cache: None,
+            token_store: None,
             identity_federation_client_id: None,
         };
 

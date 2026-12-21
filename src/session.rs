@@ -45,6 +45,7 @@
 //! enabled, they drive real transactions (a Private Preview feature that
 //! requires catalog-managed tables server-side).
 
+use crate::auth::oauth::persistence::{DiskTokenCache, TokenPersistence};
 use crate::auth::{
     AuthProvider, AuthorizationCodeProvider, ClientCredentialsProvider, FederationProvider,
     JwtClientCredentialsProvider, PersonalAccessToken,
@@ -1624,6 +1625,7 @@ async fn build_base_auth_provider(
             token_url_override,
             callback_timeout,
             token_cache,
+            token_store,
             ..
         } => {
             // Fill the coupled kernel default bundle for any unset field
@@ -1637,15 +1639,18 @@ async fn build_base_auth_provider(
                 scopes.as_deref(),
             );
             let timeout = callback_timeout.unwrap_or_else(|| Duration::from_secs(120));
-            // `Some(passphrase)` enables the on-disk cache, `None` disables
-            // it. When the cache is on but the caller supplied no passphrase,
-            // `resolve` substitutes a machine-local derived one rather than
-            // failing or writing plaintext — see `TokenCacheConfig`.
-            let cache_policy = token_cache
-                .clone()
-                .unwrap_or_default()
-                .resolve()
-                .map(|p| p.into_owned());
+            // A caller-supplied `token_store` wins outright; otherwise derive
+            // the built-in encrypted disk cache from the `token_cache` policy.
+            // `resolve()` returns `Some(passphrase)` when caching is enabled
+            // (substituting a machine-local derived key when the caller gave
+            // none, rather than failing or writing plaintext — see
+            // `TokenCacheConfig`) and `None` to disable persistence entirely.
+            let token_persistence: Option<Arc<dyn TokenPersistence>> =
+                token_store.clone().or_else(|| {
+                    token_cache.clone().unwrap_or_default().resolve().map(|p| {
+                        Arc::new(DiskTokenCache::new(p.into_owned())) as Arc<dyn TokenPersistence>
+                    })
+                });
             let provider = AuthorizationCodeProvider::new_with_full_config(
                 host,
                 &client_id,
@@ -1654,7 +1659,7 @@ async fn build_base_auth_provider(
                 callback_ports,
                 timeout,
                 token_url_override.clone(),
-                cache_policy,
+                token_persistence,
             )
             .await?;
             Ok(Arc::new(provider))
@@ -4325,5 +4330,71 @@ mod revocation_open_tests {
             "{}",
             error.message
         );
+    }
+}
+
+#[cfg(test)]
+mod token_store_tests {
+    use super::*;
+    use crate::auth::oauth::persistence::TokenPersistence;
+    use crate::auth::oauth::OAuthToken;
+    use crate::client::http::HttpClientConfig;
+    use crate::config::TokenCacheConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[derive(Debug, Default)]
+    struct CountingStore {
+        loads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl TokenPersistence for CountingStore {
+        async fn load(&self, _: &str, _: &str, _: &[String]) -> Result<Option<OAuthToken>> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        async fn save(&self, _: &str, _: &str, _: &[String], _: &OAuthToken) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An attached store is consulted even when the disk cache is enabled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn u2m_token_store_replaces_the_disk_cache() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/oidc/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_endpoint": format!("{}/oidc/v1/authorize", server.uri()),
+                "token_endpoint": format!("{}/oidc/v1/token", server.uri()),
+            })))
+            .mount(&server)
+            .await;
+        let store = Arc::new(CountingStore::default());
+        let auth = AuthConfig::oauth_u2m(
+            Some("client".to_string()),
+            None,
+            None,
+            None,
+            None,
+            Some(TokenCacheConfig {
+                enabled: true,
+                passphrase: Some("passphrase".to_string()),
+            }),
+            None,
+        )
+        .with_u2m_token_store(store.clone())
+        .unwrap();
+        let http_client = Arc::new(
+            DatabricksHttpClient::with_default_retry(HttpClientConfig::default()).unwrap(),
+        );
+
+        build_base_auth_provider(&auth, &server.uri(), &http_client)
+            .await
+            .unwrap();
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
     }
 }

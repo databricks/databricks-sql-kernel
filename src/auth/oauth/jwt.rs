@@ -34,6 +34,15 @@ struct Claims {
     /// Issuer — the party that minted the token, e.g.
     /// `https://<workspace-host>/oidc` for an in-house Databricks token.
     iss: Option<String>,
+    /// Expiry, in seconds since the Unix epoch.
+    exp: Option<i64>,
+}
+
+fn claims(token: &str) -> Option<Claims> {
+    // A JWT is `header.payload.signature`; the payload is the middle segment.
+    let payload_b64 = token.split('.').nth(1)?;
+    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    serde_json::from_slice(&payload_bytes).ok()
 }
 
 /// Decodes the payload of a JWT without verifying its signature and returns
@@ -44,11 +53,13 @@ struct Claims {
 /// or when the `iss` claim is absent or empty. Callers treat `None` as "not a
 /// federatable token — use it as-is".
 pub(crate) fn issuer(token: &str) -> Option<String> {
-    // A JWT is `header.payload.signature`; the payload is the middle segment.
-    let payload_b64 = token.split('.').nth(1)?;
-    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
-    let claims: Claims = serde_json::from_slice(&payload_bytes).ok()?;
-    claims.iss.filter(|iss| !iss.is_empty())
+    claims(token)?.iss.filter(|iss| !iss.is_empty())
+}
+
+/// Decodes the payload of a JWT without verifying its signature and returns
+/// the `exp` claim, or `None` when the input is not a JWT or has no `exp`.
+pub(crate) fn expiry(token: &str) -> Option<i64> {
+    claims(token)?.exp
 }
 
 #[cfg(test)]
@@ -73,6 +84,13 @@ mod tests {
             issuer(&token).as_deref(),
             Some("https://adb-123.4.azuredatabricks.net/oidc")
         );
+    }
+
+    #[test]
+    fn extracts_expiry() {
+        let token = jwt_with_payload(serde_json::json!({ "exp": 1_736_274_838i64 }));
+        assert_eq!(expiry(&token), Some(1_736_274_838));
+        assert_eq!(expiry("dapi-not-a-jwt"), None);
     }
 
     #[test]
