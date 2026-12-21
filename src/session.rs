@@ -1651,7 +1651,7 @@ async fn build_base_auth_provider(
                         Arc::new(DiskTokenCache::new(p.into_owned())) as Arc<dyn TokenPersistence>
                     })
                 });
-            let provider = AuthorizationCodeProvider::new_with_full_config(
+            let provider = AuthorizationCodeProvider::new_with_token_store(
                 host,
                 &client_id,
                 http_client,

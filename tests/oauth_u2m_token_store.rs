@@ -23,7 +23,7 @@ use databricks_sql_kernel::auth::AuthProvider;
 use databricks_sql_kernel::client::http::{DatabricksHttpClient, HttpClientConfig};
 use databricks_sql_kernel::{Error, Result};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wiremock::matchers::{body_string_contains, method, path};
@@ -42,7 +42,8 @@ struct SharedStore {
     tokens: Mutex<HashMap<String, OAuthToken>>,
     loads: AtomicUsize,
     saves: AtomicUsize,
-    fail_loads: bool,
+    fail_loads: AtomicBool,
+    hang_loads: AtomicBool,
     fail_saves: bool,
 }
 
@@ -59,7 +60,10 @@ impl TokenPersistence for SharedStore {
         scopes: &[String],
     ) -> Result<Option<OAuthToken>> {
         self.loads.fetch_add(1, Ordering::SeqCst);
-        if self.fail_loads {
+        if self.hang_loads.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        if self.fail_loads.load(Ordering::SeqCst) {
             return Err(Error::io().message("store unavailable"));
         }
         Ok(self
@@ -153,7 +157,7 @@ async fn provider(
     store: Arc<SharedStore>,
     callback_timeout: Duration,
 ) -> AuthorizationCodeProvider {
-    let mut provider = AuthorizationCodeProvider::new_with_full_config(
+    let mut provider = AuthorizationCodeProvider::new_with_token_store(
         &server.uri(),
         CLIENT_ID,
         http_client,
@@ -183,7 +187,6 @@ async fn token_saved_by_one_session_is_reused_by_another() {
 
     let first = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
     let second = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
 
     assert_eq!(first.get_auth_header().unwrap(), "Bearer new-access");
     let saved = store.stored(&server.uri()).expect("refreshed token saved");
@@ -201,7 +204,7 @@ async fn load_error_is_a_cache_miss() {
     let server = MockServer::start().await;
     mock_oidc(&server).await;
     let store = Arc::new(SharedStore {
-        fail_loads: true,
+        fail_loads: AtomicBool::new(true),
         ..Default::default()
     });
 
@@ -229,7 +232,64 @@ async fn save_error_does_not_fail_authentication() {
 
     let http_client = http_client();
     let provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(provider.get_auth_header().unwrap(), "Bearer new-access");
     assert_eq!(store.saves.load(Ordering::SeqCst), 1);
+}
+
+/// Mounts a refresh grant: `refresh_token` in, `access_token` out, expiring
+/// immediately so the next request needs another refresh.
+async fn mock_short_refresh(server: &MockServer, refresh_token: &str, access_token: &str) {
+    Mock::given(method("POST"))
+        .and(path("/oidc/v1/token"))
+        .and(body_string_contains(format!(
+            "refresh_token={refresh_token}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": 1,
+            "refresh_token": format!("{access_token}-refresh"),
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+/// When the store fails in the middle of a session, the session refreshes
+/// with the refresh token it already holds instead of opening a browser
+/// (the browser flow here would time out and fail the request).
+#[tokio::test(flavor = "multi_thread")]
+async fn mid_session_store_failure_refreshes_with_the_held_token() {
+    let server = MockServer::start().await;
+    mock_oidc(&server).await;
+    mock_short_refresh(&server, "old-refresh", "first").await;
+    mock_short_refresh(&server, "first-refresh", "second").await;
+    let http_client = http_client();
+    let store = Arc::new(SharedStore::default().seed_expired(&server.uri()));
+
+    let provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer first");
+
+    store.tokens.lock().unwrap().clear();
+    store.fail_loads.store(true, Ordering::SeqCst);
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer second");
+}
+
+/// A store call that hangs times out as a miss rather than hanging the
+/// request; the held refresh token still refreshes.
+#[tokio::test(flavor = "multi_thread")]
+async fn hung_store_load_times_out() {
+    let server = MockServer::start().await;
+    mock_oidc(&server).await;
+    mock_refresh(&server, 1).await;
+    let http_client = http_client();
+    let store = Arc::new(SharedStore::default().seed_expired(&server.uri()));
+
+    let mut provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
+    provider.set_token_store_timeout(Duration::from_millis(200));
+    store.hang_loads.store(true, Ordering::SeqCst);
+
+    let started = std::time::Instant::now();
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer new-access");
+    assert!(started.elapsed() < Duration::from_secs(10));
 }

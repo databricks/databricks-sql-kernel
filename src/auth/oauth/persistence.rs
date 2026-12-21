@@ -48,38 +48,59 @@ pub fn token_to_store_json(token: &OAuthToken) -> Result<String> {
 /// Only `access_token` is required, so stores that keep less than the
 /// kernel's token still work: the Python and Node connectors' persistence
 /// APIs hold just the access and refresh tokens (and scopes, for Node).
-/// - `expires_at` missing: taken from the access token's JWT `exp` claim, as
-///   those connectors do; an opaque token is treated as expired, so the
-///   kernel refreshes it before use.
-/// - `stale_threshold_seconds` missing: recomputed from the remaining
-///   lifetime, as [`OAuthToken::new`] does at acquisition.
+/// - `expires_at`: an RFC 3339 string, or seconds (or milliseconds) since the
+///   Unix epoch. When missing it is taken from the access token's JWT `exp`
+///   claim, as those connectors do; an opaque token is treated as expired, so
+///   the kernel refreshes it before use.
+/// - `stale_threshold_seconds`: when missing, half the token's full lifetime
+///   (JWT `iat` to expiry), as [`OAuthToken::new`] computes at acquisition,
+///   or the 20-minute cap when the lifetime is unknown. It is never derived
+///   from the remaining lifetime: that would make a loaded token always look
+///   fresh, so it would never be refreshed early. Clamped to that cap.
 /// - `token_type` missing: `Bearer`.
 pub fn token_from_store_json(json: &str) -> Result<OAuthToken> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredExpiry {
+        Timestamp(DateTime<Utc>),
+        Epoch(i64),
+    }
+
     #[derive(Deserialize)]
     struct StoredToken {
         access_token: String,
         token_type: Option<String>,
         refresh_token: Option<String>,
-        expires_at: Option<DateTime<Utc>>,
+        expires_at: Option<StoredExpiry>,
         #[serde(default)]
         scopes: Vec<String>,
         stale_threshold_seconds: Option<i64>,
     }
 
+    /// Epoch values above this are milliseconds (year 2286 in seconds).
+    const MAX_EPOCH_SECONDS: i64 = 9_999_999_999;
+
     let stored: StoredToken = serde_json::from_str(json).map_err(|e| {
         Error::invalid_argument().message(format!("token store returned malformed token JSON: {e}"))
     })?;
-    let now = Utc::now();
-    let expires_at = stored
-        .expires_at
+    let (jwt_expiry, jwt_issued_at) = super::jwt::lifetime(&stored.access_token);
+    let expires_at = match stored.expires_at {
+        Some(StoredExpiry::Timestamp(at)) => Some(at),
+        Some(StoredExpiry::Epoch(epoch)) if epoch > MAX_EPOCH_SECONDS => {
+            DateTime::<Utc>::from_timestamp_millis(epoch)
+        }
+        Some(StoredExpiry::Epoch(epoch)) => DateTime::<Utc>::from_timestamp(epoch, 0),
+        None => jwt_expiry.and_then(|exp| DateTime::<Utc>::from_timestamp(exp, 0)),
+    }
+    .unwrap_or_else(Utc::now);
+    let stale_threshold_seconds = stored
+        .stale_threshold_seconds
         .or_else(|| {
-            super::jwt::expiry(&stored.access_token)
-                .and_then(|exp| DateTime::<Utc>::from_timestamp(exp, 0))
+            let issued_at = jwt_issued_at?;
+            Some((expires_at.timestamp() - issued_at) / 2)
         })
-        .unwrap_or(now);
-    let stale_threshold_seconds = stored.stale_threshold_seconds.unwrap_or_else(|| {
-        ((expires_at - now).num_seconds() / 2).clamp(0, MAX_STALE_THRESHOLD_SECONDS)
-    });
+        .unwrap_or(MAX_STALE_THRESHOLD_SECONDS)
+        .clamp(0, MAX_STALE_THRESHOLD_SECONDS);
     Ok(OAuthToken {
         access_token: stored.access_token,
         token_type: stored.token_type.unwrap_or_else(|| "Bearer".to_string()),
@@ -103,6 +124,16 @@ pub fn token_from_store_json(json: &str) -> Result<OAuthToken> {
 /// the connection on it), and a `save` error is logged and swallowed (a failed
 /// cache write must not fail an otherwise-successful authentication). So
 /// implementations may surface store/transport errors freely.
+///
+/// Each call is bounded by a timeout (30 seconds), after which it counts as
+/// that failure. Calls run on kernel worker threads while the thread that
+/// issued the query waits, so an implementation must not need that thread
+/// (for example the Python GIL or the Node.js event loop held by the caller).
+///
+/// Sessions sharing a store reuse a fresh token one of them saved. Two whose
+/// tokens go stale together may still both refresh with the same refresh
+/// token; if the identity provider rejects reused refresh tokens, the second
+/// fails with an authentication error. Lock in the store to rule that out.
 #[async_trait::async_trait]
 pub trait TokenPersistence: Send + Sync + std::fmt::Debug {
     /// Load the cached token for this `{host, client_id, scopes}` key, or
@@ -130,9 +161,17 @@ pub trait TokenPersistence: Send + Sync + std::fmt::Debug {
 /// historical caching behavior exactly. [`Session::open`](crate::Session::open)
 /// installs this when the caller supplies no custom `token_store` and on-disk
 /// caching is enabled.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DiskTokenCache {
     passphrase: String,
+}
+
+impl std::fmt::Debug for DiskTokenCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskTokenCache")
+            .field("passphrase", &"<redacted>")
+            .finish()
+    }
 }
 
 impl DiskTokenCache {
@@ -243,11 +282,10 @@ mod tests {
         assert_eq!(store.saves.lock().unwrap().len(), 1);
     }
 
-    fn jwt_expiring_at(exp: i64) -> String {
+    fn jwt(claims: serde_json::Value) -> String {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
-        let payload = URL_SAFE_NO_PAD.encode(serde_json::json!({ "exp": exp }).to_string());
-        format!("e30.{payload}.sig")
+        format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()))
     }
 
     #[test]
@@ -268,10 +306,10 @@ mod tests {
     }
 
     #[test]
-    fn store_json_without_expiry_uses_the_jwt_exp_claim() {
+    fn store_json_without_expiry_uses_the_jwt_claims() {
         let exp = (Utc::now() + chrono::Duration::hours(1)).timestamp();
         let json = serde_json::json!({
-            "access_token": jwt_expiring_at(exp),
+            "access_token": jwt(serde_json::json!({ "exp": exp })),
             "refresh_token": "refresh",
         })
         .to_string();
@@ -280,21 +318,66 @@ mod tests {
         assert_eq!(token.token_type, "Bearer");
         assert_eq!(token.refresh_token.as_deref(), Some("refresh"));
         assert!(!token.is_expired());
+        // Lifetime unknown without `iat`: the cap.
         assert_eq!(token.stale_threshold_seconds, MAX_STALE_THRESHOLD_SECONDS);
 
-        // A short-lived token gets half its remaining lifetime.
+        // A 10-minute token gets half its full lifetime.
+        let iat = exp - 600;
+        let json = serde_json::json!({ "access_token": jwt(serde_json::json!({ "exp": exp, "iat": iat })) })
+            .to_string();
+        assert_eq!(
+            token_from_store_json(&json)
+                .unwrap()
+                .stale_threshold_seconds,
+            300
+        );
+    }
+
+    /// A token from a store that keeps no threshold must go stale on
+    /// schedule, not look fresh again every time it is reloaded.
+    #[test]
+    fn reloaded_lossy_token_still_goes_stale() {
         let exp = (Utc::now() + chrono::Duration::minutes(10)).timestamp();
-        let json = serde_json::json!({ "access_token": jwt_expiring_at(exp) }).to_string();
+        let iat = exp - 3600;
+        let json = serde_json::json!({ "access_token": jwt(serde_json::json!({ "exp": exp, "iat": iat })) })
+            .to_string();
         let token = token_from_store_json(&json).unwrap();
-        assert!((295..=300).contains(&token.stale_threshold_seconds));
+        assert!(token.is_stale());
+        assert!(!token.is_expired());
     }
 
     #[test]
     fn store_json_without_any_expiry_is_expired_so_it_refreshes() {
         let json = r#"{"access_token":"opaque","refresh_token":"refresh"}"#;
-        let token = token_from_store_json(json).unwrap();
-        assert!(token.is_expired());
-        assert_eq!(token.stale_threshold_seconds, 0);
+        assert!(token_from_store_json(json).unwrap().is_expired());
+    }
+
+    #[test]
+    fn store_json_accepts_epoch_expiry() {
+        let exp = (Utc::now() + chrono::Duration::hours(1)).timestamp();
+        for expires_at in [exp, exp * 1000] {
+            let json =
+                serde_json::json!({ "access_token": "a", "expires_at": expires_at }).to_string();
+            assert_eq!(
+                token_from_store_json(&json).unwrap().expires_at.timestamp(),
+                exp
+            );
+        }
+    }
+
+    #[test]
+    fn stored_stale_threshold_is_clamped() {
+        for (stored, expected) in [(-5, 0), (i64::MAX, MAX_STALE_THRESHOLD_SECONDS), (60, 60)] {
+            let json =
+                serde_json::json!({ "access_token": "a", "stale_threshold_seconds": stored })
+                    .to_string();
+            assert_eq!(
+                token_from_store_json(&json)
+                    .unwrap()
+                    .stale_threshold_seconds,
+                expected
+            );
+        }
     }
 
     #[test]
@@ -304,12 +387,9 @@ mod tests {
     }
 
     #[test]
-    fn disk_token_cache_is_debug_and_clone() {
-        // Guards the `Debug` bound that `AuthorizationCodeProvider`'s derived
-        // `Debug` and `AuthConfig`'s manual `Debug` rely on.
-        let c = DiskTokenCache::new("pass".to_string());
-        let _ = format!("{c:?}");
-        let _ = c.clone();
+    fn disk_token_cache_debug_redacts_the_passphrase() {
+        let debug = format!("{:?}", DiskTokenCache::new("secret-passphrase".to_string()));
+        assert!(!debug.contains("secret-passphrase"), "{debug}");
     }
 
     /// The trait must stay object-safe (`Arc<dyn TokenPersistence>` is how it

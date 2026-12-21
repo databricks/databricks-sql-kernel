@@ -29,6 +29,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
+- `AuthConfig::OAuthU2M` has a new `token_store` field. Code that builds the variant as a struct literal or matches it without `..` must add it (`None` keeps today's behaviour). `AuthConfig::oauth_u2m(...)` is unchanged.
 - Federation exchange now occurs on the first authenticated request rather than
   during preflight. Synchronous federation returns an error rather than skipping
   exchange when a current-thread runtime cannot drive it; use async headers there.

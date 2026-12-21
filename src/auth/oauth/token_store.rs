@@ -95,6 +95,11 @@ pub(crate) struct TokenStore {
 }
 
 impl TokenStore {
+    /// The token currently held, if any.
+    pub fn current(&self) -> Option<OAuthToken> {
+        self.token.read().ok().and_then(|token| token.clone())
+    }
+
     /// Creates a new empty token store.
     pub fn new() -> Self {
         Self {
