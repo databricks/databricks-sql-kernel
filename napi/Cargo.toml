@@ -84,6 +84,10 @@ napi-derive = "3"
 # kernel's default feature.
 databricks-sql-kernel = { path = "..", default-features = false, features = ["tls-rustls"] }
 
+# The U2M token store implements the kernel's `TokenPersistence` trait, which is
+# an `async_trait`; the impl must use the same macro.
+async-trait = "0.1"
+
 # Tracing — transitive via the kernel; declared explicitly so the napi layer
 # can emit its own `tracing::debug!` breadcrumbs (metadata blocking-pool
 # entry/exit, metadata-cancel no-op) through the same subscriber the kernel uses.

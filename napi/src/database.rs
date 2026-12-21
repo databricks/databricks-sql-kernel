@@ -62,6 +62,7 @@ pub const NAPI_DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 100;
 use crate::connection::Connection;
 use crate::error::napi_err_from_kernel;
 use crate::runtime;
+use crate::token_store::{attach_token_store, TokenLoadFn, TokenSaveFn, TokenStore};
 use crate::util::guarded;
 
 /// Authentication mode selector crossing the napi boundary. The string
@@ -927,6 +928,9 @@ fn geospatial_result_representation(enabled: Option<bool>) -> GeospatialResultRe
 /// exchange does not run for it. A rejection fails that request. Conflicting
 /// token, OAuth, JWT, Azure, federation or token-cache options are rejected.
 ///
+/// `tokenLoad` / `tokenSave` (U2M only) replace the built-in disk token cache
+/// with a JS store; see [`TokenStore`]. They must be supplied together.
+///
 /// The JS-visible name is `openSession` (napi-rs converts snake_case
 /// to camelCase for free functions).
 #[allow(
@@ -938,6 +942,12 @@ pub async fn open_session(
     mut options: ConnectionOptions,
     #[napi(ts_arg_type = "(() => Promise<Array<HeaderEntry>>) | undefined | null")]
     header_provider: Option<HeaderProvider>,
+    #[napi(
+        ts_arg_type = "((key: TokenStoreKey) => Promise<string | null | undefined>) | undefined | null"
+    )]
+    token_load: Option<TokenLoadFn>,
+    #[napi(ts_arg_type = "((entry: TokenStoreSave) => Promise<void>) | undefined | null")]
+    token_save: Option<TokenSaveFn>,
 ) -> napi::Result<Connection> {
     guarded(async move {
         // Cache the napi-rs tokio Handle on the very first async call
@@ -948,7 +958,11 @@ pub async fn open_session(
 
         // Resolve auth before the builder moves `host_name` / `http_path`
         // out of `options` (validation can fail fast, before any network).
-        let auth_config = resolve_auth_config(&options, header_provider)?;
+        let token_store = TokenStore::from_callbacks(token_load, token_save)?;
+        let mut auth_config = resolve_auth_config(&options, header_provider)?;
+        if let Some(store) = token_store {
+            auth_config = attach_token_store(auth_config, store)?;
+        }
         // Resolve host + port + http path before the builder moves them out
         // of `options`, so a bad port fails fast, before any network I/O.
         let connection = build_connection(&options)?;

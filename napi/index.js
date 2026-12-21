@@ -310,7 +310,7 @@ if (!nativeBinding) {
   throw new Error(`Failed to load native binding`)
 }
 
-const { AsyncStatement, AsyncResultHandle, CancellableExecution, Connection, AuthMode, openSession, initKernelLogging, kernelLoggingStats, setKernelLogLevel, Statement, version } = nativeBinding
+const { AsyncStatement, AsyncResultHandle, CancellableExecution, Connection, AuthMode, openSession, initKernelLogging, kernelLoggingStats, setKernelLogLevel, supportsU2MTokenStore, Statement, version } = nativeBinding
 
 module.exports.AsyncStatement = AsyncStatement
 module.exports.AsyncResultHandle = AsyncResultHandle
@@ -321,5 +321,6 @@ module.exports.openSession = openSession
 module.exports.initKernelLogging = initKernelLogging
 module.exports.kernelLoggingStats = kernelLoggingStats
 module.exports.setKernelLogLevel = setKernelLogLevel
+module.exports.supportsU2MTokenStore = supportsU2MTokenStore
 module.exports.Statement = Statement
 module.exports.version = version

@@ -125,6 +125,11 @@ jobs:
           cargo build --locked
           node --test tests/auth-external.test.cjs
 
+      - name: Test U2M token store from Node
+        run: |
+          cargo build --locked
+          node --test tests/auth-token-store.test.cjs
+
       # Drift guard for the committed loader (napi/index.js +
       # napi/index.d.ts). PR #146 review feedback: nothing in CI
       # detects when a contributor adds a top-level `#[napi]` symbol
