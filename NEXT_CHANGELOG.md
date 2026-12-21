@@ -27,6 +27,10 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - **C ABI:** External authentication can opt into native token federation with
   `kernel_session_config_set_auth_external_federation`.
 
+- **C ABI:** `kernel_session_config_set_u2m_token_store` keeps U2M tokens in host
+  load and save callbacks instead of the on-disk cache. The callbacks report results
+  through `kernel_token_store_set_token` and `kernel_token_store_set_error`.
+
 ### Changed
 
 - `AuthConfig::OAuthU2M` has a new `token_store` field. Code that builds the variant as a struct literal or matches it without `..` must add it (`None` keeps today's behaviour). `AuthConfig::oauth_u2m(...)` is unchanged.
