@@ -98,3 +98,5 @@ chrono = "0.4"
 pyo3-log = "0.13"
 log = "0.4"
 tracing = "0.1"
+# Implements the kernel's `TokenPersistence` (async trait) for a Python token store.
+async-trait = "0.1"
