@@ -27,6 +27,10 @@
 //! (default = ignore). Backed by the shared `Session` transaction methods.
 
 use super::{block_on_ffi, KernelStatusCode};
+use crate::auth::oauth::persistence::{
+    token_from_store_json, token_to_store_json, TokenPersistence,
+};
+use crate::auth::oauth::token::OAuthToken;
 use crate::config::{
     AuthConfig, ConnectionConfig, GeospatialResultRepresentation, HttpConfig, ProxyAuth,
     ProxyConfig, ResultConfig, TelemetryConfig, TlsConfig, TokenCacheConfig,
@@ -36,7 +40,8 @@ use crate::logging::{LoggingOutcome, LoggingSink};
 use crate::session::Session;
 use crate::telemetry::DriverSystemConfiguration;
 use std::collections::HashMap;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Opaque session handle. Boxed [`Session`] on the Rust side.
@@ -263,16 +268,258 @@ unsafe fn on_auth_headers(
     headers: *mut KernelAuthHeaders,
     f: impl FnOnce(&mut KernelAuthHeaders) -> Result<(), Error>,
 ) -> KernelStatusCode {
+    on_callback_out(headers, "headers", f)
+}
+
+/// Shared body of the setters that fill a host callback's out-handle.
+///
+/// # Safety
+/// `out` must be null or the pointer passed to the running callback.
+unsafe fn on_callback_out<T>(
+    out: *mut T,
+    what: &str,
+    f: impl FnOnce(&mut T) -> Result<(), Error>,
+) -> KernelStatusCode {
     super::catch_ffi(|| {
-        let result = match headers.as_mut() {
-            Some(h) => f(h),
-            None => Err(Error::invalid_argument().message("headers must not be null")),
+        let result = match out.as_mut() {
+            Some(o) => f(o),
+            None => Err(Error::invalid_argument().message(format!("{what} must not be null"))),
         };
         match result {
             Ok(()) => KernelStatusCode::Success,
             Err(e) => crate::c_abi::error::store_and_code(e),
         }
     })
+}
+
+/// Result slot a U2M token-store callback fills. A load returns a stored token
+/// through [`kernel_token_store_set_token`]; either callback describes a failure
+/// through [`kernel_token_store_set_error`]. Valid only during the callback.
+pub struct KernelTokenStoreResult {
+    token_json: Option<String>,
+    error: Option<String>,
+}
+
+/// Host callback that loads the token stored under `host`, `client_id` and the
+/// `scopes_len` NUL-terminated `scopes`. Return `0` after
+/// [`kernel_token_store_set_token`] on a hit, or `0` without setting a token on
+/// a miss. A non-zero return is a load error, which the kernel treats as a miss.
+pub type KernelTokenStoreLoadCallback = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    host: *const c_char,
+    client_id: *const c_char,
+    scopes: *const *const c_char,
+    scopes_len: usize,
+    result: *mut KernelTokenStoreResult,
+) -> i32;
+
+/// Host callback that saves `token_json` under the same key as
+/// [`KernelTokenStoreLoadCallback`]. Return `0` on success. A non-zero return is
+/// logged and ignored by the kernel, and authentication still succeeds.
+pub type KernelTokenStoreSaveCallback = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    host: *const c_char,
+    client_id: *const c_char,
+    scopes: *const *const c_char,
+    scopes_len: usize,
+    token_json: *const c_char,
+    result: *mut KernelTokenStoreResult,
+) -> i32;
+
+/// Store the token JSON a load callback found. The kernel copies the string.
+///
+/// # Safety
+/// `result` must be the pointer passed to the running callback, and
+/// `token_json` must be a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_token_store_set_token(
+    result: *mut KernelTokenStoreResult,
+    token_json: *const c_char,
+) -> KernelStatusCode {
+    on_callback_out(result, "result", |r| {
+        r.token_json = Some(required_str(token_json, "token_json")?);
+        Ok(())
+    })
+}
+
+/// Describe why a token-store callback is about to return non-zero. The
+/// message is copied into the kernel's error, which the kernel logs by error
+/// code only; do not include credentials.
+///
+/// # Safety
+/// `result` must be the pointer passed to the running callback, and `message`
+/// must be a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_token_store_set_error(
+    result: *mut KernelTokenStoreResult,
+    message: *const c_char,
+) -> KernelStatusCode {
+    on_callback_out(result, "result", |r| {
+        r.error = Some(required_str(message, "message")?);
+        Ok(())
+    })
+}
+
+/// The host callbacks registered by
+/// [`kernel_session_config_set_u2m_token_store`]. Shared by every session built
+/// from the config; `release` runs once, when the last reference is dropped.
+struct U2mTokenStoreCallbacks {
+    load: KernelTokenStoreLoadCallback,
+    save: KernelTokenStoreSaveCallback,
+    release: Option<KernelAuthReleaseCallback>,
+    user_data: *mut c_void,
+}
+
+// SAFETY: the setter's contract requires the callbacks and `user_data` to be
+// usable from any thread; the kernel never dereferences `user_data` itself.
+unsafe impl Send for U2mTokenStoreCallbacks {}
+unsafe impl Sync for U2mTokenStoreCallbacks {}
+
+impl Drop for U2mTokenStoreCallbacks {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            // SAFETY: called once, after the last use of `user_data`.
+            unsafe { release(self.user_data) };
+        }
+    }
+}
+
+impl std::fmt::Debug for U2mTokenStoreCallbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("U2mTokenStoreCallbacks")
+            .finish_non_exhaustive()
+    }
+}
+
+/// NUL-terminated copies of a `{host, client_id, scopes}` key, so the
+/// callbacks can borrow the strings for the duration of one call.
+struct StoreKey {
+    host: CString,
+    client_id: CString,
+    scopes: Vec<CString>,
+}
+
+impl StoreKey {
+    fn new(host: &str, client_id: &str, scopes: &[String]) -> Result<Self, Error> {
+        let to_c = |s: &str| {
+            CString::new(s).map_err(|_| {
+                Error::invalid_argument().message("token store key must not contain NUL bytes")
+            })
+        };
+        Ok(Self {
+            host: to_c(host)?,
+            client_id: to_c(client_id)?,
+            scopes: scopes.iter().map(|s| to_c(s)).collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+/// The `scopes` pointer for a callback: NULL when there are none, so a host
+/// never receives a dangling pointer for an empty list.
+fn scope_ptr(scopes: &[*const c_char]) -> *const *const c_char {
+    if scopes.is_empty() {
+        std::ptr::null()
+    } else {
+        scopes.as_ptr()
+    }
+}
+
+impl U2mTokenStoreCallbacks {
+    /// Returns the stored token JSON, or `None` on a miss.
+    fn load(&self, key: &StoreKey) -> Result<Option<String>, Error> {
+        let scopes: Vec<*const c_char> = key.scopes.iter().map(|s| s.as_ptr()).collect();
+        let mut result = KernelTokenStoreResult {
+            token_json: None,
+            error: None,
+        };
+        // SAFETY: the key strings and `result` outlive the call.
+        let status = unsafe {
+            (self.load)(
+                self.user_data,
+                key.host.as_ptr(),
+                key.client_id.as_ptr(),
+                scope_ptr(&scopes),
+                scopes.len(),
+                &mut result,
+            )
+        };
+        callback_outcome("load", status, result).map(|r| r.token_json)
+    }
+
+    fn save(&self, key: &StoreKey, token_json: &str) -> Result<(), Error> {
+        // serde_json escapes NUL, so this only fails for a caller-supplied token.
+        let token_json = CString::new(token_json).map_err(|_| {
+            Error::invalid_argument().message("token JSON must not contain NUL bytes")
+        })?;
+        let scopes: Vec<*const c_char> = key.scopes.iter().map(|s| s.as_ptr()).collect();
+        let mut result = KernelTokenStoreResult {
+            token_json: None,
+            error: None,
+        };
+        // SAFETY: the key strings, `token_json` and `result` outlive the call.
+        let status = unsafe {
+            (self.save)(
+                self.user_data,
+                key.host.as_ptr(),
+                key.client_id.as_ptr(),
+                scope_ptr(&scopes),
+                scopes.len(),
+                token_json.as_ptr(),
+                &mut result,
+            )
+        };
+        callback_outcome("save", status, result).map(|_| ())
+    }
+}
+
+/// Maps a token-store callback's status and out-handle to its outcome.
+fn callback_outcome(
+    op: &str,
+    status: i32,
+    result: KernelTokenStoreResult,
+) -> Result<KernelTokenStoreResult, Error> {
+    if status != 0 {
+        let detail = result
+            .error
+            .unwrap_or_else(|| format!("token store {op} returned status {status}"));
+        return Err(Error::io().message(detail));
+    }
+    Ok(result)
+}
+
+/// The [`TokenPersistence`] the U2M flow sees for a registered callback set.
+///
+/// The callbacks are synchronous C calls, so they run inline. The kernel runs
+/// every store call on a thread of its own under its timeout, and that thread
+/// owns this store, so a callback that outlives the timeout keeps its state alive.
+#[derive(Debug)]
+struct CallbackTokenStore(Arc<U2mTokenStoreCallbacks>);
+
+#[async_trait::async_trait]
+impl TokenPersistence for CallbackTokenStore {
+    async fn load(
+        &self,
+        host: &str,
+        client_id: &str,
+        scopes: &[String],
+    ) -> crate::kernel_error::Result<Option<OAuthToken>> {
+        let key = StoreKey::new(host, client_id, scopes)?;
+        self.0
+            .load(&key)?
+            .map(|json| token_from_store_json(&json))
+            .transpose()
+    }
+
+    async fn save(
+        &self,
+        host: &str,
+        client_id: &str,
+        scopes: &[String],
+        token: &OAuthToken,
+    ) -> crate::kernel_error::Result<()> {
+        let key = StoreKey::new(host, client_id, scopes)?;
+        self.0.save(&key, &token_to_store_json(token)?)
+    }
 }
 
 /// C-side session config builder state.
@@ -352,6 +599,9 @@ pub struct KernelSessionConfig {
     /// machine-local derived key. Only U2M auth reads it — PAT and M2M never
     /// touch the cache. See [`TokenCacheConfig`].
     token_cache: TokenCacheConfig,
+    /// Host token store for U2M, set by `kernel_session_config_set_u2m_token_store`.
+    /// When set, it replaces the on-disk cache policy above.
+    u2m_token_store: Option<Arc<U2mTokenStoreCallbacks>>,
     /// Client-side result settings populated by
     /// `kernel_session_config_set_client_conf`. See [`ResultConfig`].
     result: ResultConfig,
@@ -458,6 +708,7 @@ pub unsafe extern "C" fn kernel_session_config_new(
         oauth_scopes: None,
         // Match the reference driver's / JDBC's EnableTokenCache=1.
         token_cache: TokenCacheConfig::default(),
+        u2m_token_store: None,
         // Kernel result defaults (CloudFetch enabled, Arrow-native types).
         result: ResultConfig::default(),
         telemetry: TelemetryConfig::default(),
@@ -1748,6 +1999,61 @@ pub unsafe extern "C" fn kernel_session_config_set_u2m_token_cache_config(
     })
 }
 
+/// Store U2M OAuth tokens in host callbacks instead of the built-in encrypted
+/// disk cache. The kernel loads a token before any browser login and before
+/// each refresh, and saves it after every login and refresh. Both callbacks
+/// are required. A store is keyed by `{host, client_id, scopes}`, and two
+/// sessions that share a store reuse each other's refreshes.
+///
+/// Errors never fail a connection. A load error is a cache miss, and a save
+/// error is logged and ignored. Load and save run on kernel-owned threads,
+/// possibly concurrently, and must not call kernel entry points other than
+/// [`kernel_token_store_set_token`] and [`kernel_token_store_set_error`]. A load returns
+/// a hit with `kernel_token_store_set_token`, or a miss by returning `0`
+/// without a token. Either callback reports a failure with
+/// `kernel_token_store_set_error`. If the kernel stops waiting for a callback
+/// (for example, after a timeout), the callback still runs until it returns.
+/// `user_data` stays valid and `release` is not called until then, and the
+/// kernel discards the callback's result.
+///
+/// `release`, if non-null, is called exactly once with `user_data` when the
+/// kernel no longer needs it: after the session is closed and dropped, when
+/// the config is freed without opening, or when a later call replaces this
+/// store. It is not called when this setter fails. It may run on a kernel-owned
+/// thread (for example, when a timed-out callback returns after the session
+/// closed), so it must not rely on running on the thread that closed the session.
+///
+/// Only U2M uses the store. Opening with another auth mode fails with
+/// `InvalidArgument`.
+///
+/// # Safety
+/// `config` must be a live config handle. `load`, `save` and `release` must be
+/// safe to call from any thread with `user_data` until `release` runs.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_u2m_token_store(
+    config: *mut KernelSessionConfig,
+    user_data: *mut c_void,
+    load: Option<KernelTokenStoreLoadCallback>,
+    save: Option<KernelTokenStoreSaveCallback>,
+    release: Option<KernelAuthReleaseCallback>,
+) -> KernelStatusCode {
+    // Built only after the checks pass, so a rejected call never runs `release`
+    // and the caller keeps `user_data`.
+    set_on_config(config, |c| {
+        let load =
+            load.ok_or_else(|| Error::invalid_argument().message("load must not be null"))?;
+        let save =
+            save.ok_or_else(|| Error::invalid_argument().message("save must not be null"))?;
+        c.u2m_token_store = Some(Arc::new(U2mTokenStoreCallbacks {
+            load,
+            save,
+            release,
+            user_data,
+        }));
+        Ok(())
+    })
+}
+
 /// Set one **client-side** result knob by name (`key` = `value`).
 ///
 /// This is the client-side counterpart to
@@ -2084,6 +2390,7 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
         oauth_token_endpoint,
         oauth_scopes,
         token_cache,
+        u2m_token_store,
         result,
         telemetry,
         driver_system_configuration,
@@ -2113,7 +2420,6 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                 identity_federation_client_id,
                 token_cache,
             )?;
-
             let mut builder = Session::builder()
                 .connection(connection)
                 .auth(auth)
@@ -2124,6 +2430,11 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                     ignore_transactions,
                     ..Default::default()
                 });
+            // Only U2M uses the store: the kernel refuses it for any other auth
+            // mode when the session opens, before any request.
+            if let Some(callbacks) = u2m_token_store {
+                builder = builder.u2m_token_store(Arc::new(CallbackTokenStore(callbacks)));
+            }
             if let Some(system_configuration) = driver_system_configuration {
                 builder = builder.driver_system_configuration(system_configuration);
             }
@@ -4201,5 +4512,248 @@ mod revocation_open_windows_tests {
             let message = CStr::from_ptr(error.message).to_str().unwrap();
             assert!(message.contains("HTTPS"), "{message}");
         }
+    }
+}
+
+#[cfg(test)]
+mod token_store_bridge_tests {
+    use super::*;
+    use crate::auth::oauth::persistence::token_from_store_json;
+    use std::sync::Mutex;
+
+    /// Token JSON the save callback last received.
+    static SAVED: Mutex<Option<String>> = Mutex::new(None);
+
+    unsafe extern "C" fn miss(
+        _: *mut c_void,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const *const c_char,
+        _: usize,
+        _: *mut KernelTokenStoreResult,
+    ) -> i32 {
+        0
+    }
+
+    unsafe extern "C" fn fail_load(
+        _: *mut c_void,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const *const c_char,
+        _: usize,
+        result: *mut KernelTokenStoreResult,
+    ) -> i32 {
+        kernel_token_store_set_error(result, c"store unavailable".as_ptr());
+        1
+    }
+
+    unsafe extern "C" fn malformed_hit(
+        _: *mut c_void,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const *const c_char,
+        _: usize,
+        result: *mut KernelTokenStoreResult,
+    ) -> i32 {
+        kernel_token_store_set_token(result, c"not a token".as_ptr());
+        0
+    }
+
+    unsafe extern "C" fn record_save(
+        _: *mut c_void,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const *const c_char,
+        _: usize,
+        token_json: *const c_char,
+        _: *mut KernelTokenStoreResult,
+    ) -> i32 {
+        let json = CStr::from_ptr(token_json).to_string_lossy().into_owned();
+        *SAVED.lock().unwrap() = Some(json);
+        0
+    }
+
+    unsafe extern "C" fn fail_save(
+        _: *mut c_void,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const *const c_char,
+        _: usize,
+        _: *const c_char,
+        _: *mut KernelTokenStoreResult,
+    ) -> i32 {
+        1
+    }
+
+    fn store(
+        load: KernelTokenStoreLoadCallback,
+        save: KernelTokenStoreSaveCallback,
+    ) -> CallbackTokenStore {
+        CallbackTokenStore(Arc::new(U2mTokenStoreCallbacks {
+            load,
+            save,
+            release: None,
+            user_data: std::ptr::null_mut(),
+        }))
+    }
+
+    fn scopes() -> Vec<String> {
+        vec!["sql".to_string(), "offline_access".to_string()]
+    }
+
+    #[tokio::test]
+    async fn a_load_without_a_token_is_a_miss() {
+        let store = store(miss, record_save);
+        let got = store.load("https://h", "cid", &scopes()).await.unwrap();
+        assert!(got.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_load_error_reports_the_callback_message() {
+        let store = store(fail_load, record_save);
+        let err = store
+            .load("https://h", "cid", &scopes())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("store unavailable"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_token_that_does_not_parse_is_a_load_error() {
+        let store = store(malformed_hit, record_save);
+        assert!(store.load("https://h", "cid", &scopes()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_save_failure_without_a_message_is_reported_by_status() {
+        let store = store(miss, fail_save);
+        let token = OAuthToken::new(
+            "access".to_string(),
+            "Bearer".to_string(),
+            3600,
+            Some("refresh".to_string()),
+            scopes(),
+        );
+        let err = store
+            .save("https://h", "cid", &scopes(), &token)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("status 1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_saved_token_is_the_kernel_store_json() {
+        let store = store(miss, record_save);
+        let token = OAuthToken::new(
+            "access".to_string(),
+            "Bearer".to_string(),
+            3600,
+            Some("refresh".to_string()),
+            scopes(),
+        );
+        store
+            .save("https://h", "cid", &scopes(), &token)
+            .await
+            .unwrap();
+        let json = SAVED.lock().unwrap().clone().expect("save callback ran");
+        let back = token_from_store_json(&json).unwrap();
+        assert_eq!(back.access_token, "access");
+        assert_eq!(back.refresh_token.as_deref(), Some("refresh"));
+    }
+    static EMPTY_SCOPES_WERE_NULL: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    unsafe extern "C" fn null_scopes_miss(
+        _: *mut c_void,
+        _: *const c_char,
+        _: *const c_char,
+        scopes: *const *const c_char,
+        scopes_len: usize,
+        _: *mut KernelTokenStoreResult,
+    ) -> i32 {
+        EMPTY_SCOPES_WERE_NULL.store(
+            scopes.is_null() && scopes_len == 0,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        0
+    }
+
+    #[tokio::test]
+    async fn an_empty_scope_list_is_passed_as_null() {
+        let store = store(null_scopes_miss, record_save);
+        let got = store.load("https://h", "cid", &[]).await.unwrap();
+        assert!(got.is_none());
+        assert!(EMPTY_SCOPES_WERE_NULL.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    static SLOW_RELEASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// Holds `slow_load` until the test lets it return.
+    static SLOW_LOAD_MAY_RETURN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    unsafe extern "C" fn slow_load(
+        _: *mut c_void,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const *const c_char,
+        _: usize,
+        result: *mut KernelTokenStoreResult,
+    ) -> i32 {
+        while !SLOW_LOAD_MAY_RETURN.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        kernel_token_store_set_token(result, c"not a token".as_ptr());
+        0
+    }
+
+    unsafe extern "C" fn count_release(_: *mut c_void) {
+        SLOW_RELEASES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The kernel runs each store call on a thread that owns the store and stops
+    /// waiting after a timeout. The callback's state must stay alive until
+    /// the callback returns, so `release` waits for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn release_waits_for_a_callback_the_caller_stopped_waiting_for() {
+        let callbacks = Arc::new(U2mTokenStoreCallbacks {
+            load: slow_load,
+            save: record_save,
+            release: Some(count_release),
+            user_data: std::ptr::null_mut(),
+        });
+        // Lets `slow_load` return even if an assertion below fails first, so
+        // a failure does not leave the callback spinning.
+        struct OpenGate;
+        impl Drop for OpenGate {
+            fn drop(&mut self) {
+                SLOW_LOAD_MAY_RETURN.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let gate = OpenGate;
+        let store: Arc<dyn TokenPersistence> = Arc::new(CallbackTokenStore(Arc::clone(&callbacks)));
+        let handle = tokio::runtime::Handle::current();
+        let task_store = Arc::clone(&store);
+        let mut task = tokio::task::spawn_blocking(move || {
+            handle.block_on(async move {
+                task_store
+                    .load("https://h", "cid", &scopes())
+                    .await
+                    .map(|_| ())
+            })
+        });
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(20), &mut task).await;
+        assert!(
+            timed_out.is_err(),
+            "the caller gave up before the callback returned"
+        );
+        drop(store);
+        drop(callbacks);
+        assert_eq!(SLOW_RELEASES.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        drop(gate);
+        let _ = task.await.unwrap();
+        assert_eq!(SLOW_RELEASES.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

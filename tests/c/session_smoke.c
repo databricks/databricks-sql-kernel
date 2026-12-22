@@ -657,6 +657,42 @@ static void test_proxy_negotiate_setter(void) {
   }
 }
 
+/* Token-store callbacks: the C compiler checks the declared signatures, and the
+ * setter's release callback runs when the unopened config is freed. */
+static int32_t token_store_load(void* user_data, const char* host, const char* client_id,
+                                const char* const* scopes, size_t scopes_len,
+                                KernelTokenStoreResult* result) {
+  (void)user_data; (void)host; (void)client_id; (void)scopes; (void)scopes_len; (void)result;
+  return 0;
+}
+
+static int32_t token_store_save(void* user_data, const char* host, const char* client_id,
+                                const char* const* scopes, size_t scopes_len,
+                                const char* token_json, KernelTokenStoreResult* result) {
+  (void)user_data; (void)host; (void)client_id; (void)scopes; (void)scopes_len;
+  (void)token_json; (void)result;
+  return 0;
+}
+
+static int token_store_released = 0;
+
+static void token_store_release(void* user_data) {
+  (void)user_data;
+  token_store_released++;
+}
+
+static void test_u2m_token_store_setter(void) {
+  KernelSessionConfig* config = NULL;
+  CHECK(kernel_session_config_new(&config) == KernelStatusCode_Success, "token store: config_new succeeds");
+  KernelStatusCode rc = kernel_session_config_set_u2m_token_store(
+      config, NULL, token_store_load, token_store_save, token_store_release);
+  CHECK(rc == KernelStatusCode_Success, "set_u2m_token_store succeeds");
+  rc = kernel_session_config_set_u2m_token_store(config, NULL, NULL, token_store_save, NULL);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_u2m_token_store(NULL load) → InvalidArgument");
+  kernel_session_config_free(config);
+  CHECK(token_store_released == 1, "freeing the config releases the store once");
+}
+
 int main(void) {
   test_config_lifecycle();
   test_null_guards();
@@ -679,6 +715,7 @@ int main(void) {
   test_submit_stub_rejects();
   test_bind_null_handle_rejected();
   test_executed_null_handle_rejected();
+  test_u2m_token_store_setter();
 
   if (failures == 0) {
     fprintf(stderr, "\nAll C ABI smoke checks passed.\n");
