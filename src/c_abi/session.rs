@@ -343,7 +343,8 @@ pub unsafe extern "C" fn kernel_token_store_set_token(
 }
 
 /// Describe why a token-store callback is about to return non-zero. The
-/// message is copied and logged; do not include credentials.
+/// message is copied into the kernel's error, which the kernel logs by error
+/// code only; do not include credentials.
 ///
 /// # Safety
 /// `result` must be the pointer passed to the running callback, and `message`
@@ -4722,6 +4723,15 @@ mod token_store_bridge_tests {
             release: Some(count_release),
             user_data: std::ptr::null_mut(),
         });
+        // Lets `slow_load` return even if an assertion below fails first, so
+        // a failure does not leave the callback spinning.
+        struct OpenGate;
+        impl Drop for OpenGate {
+            fn drop(&mut self) {
+                SLOW_LOAD_MAY_RETURN.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let gate = OpenGate;
         let store: Arc<dyn TokenPersistence> = Arc::new(CallbackTokenStore(Arc::clone(&callbacks)));
         let handle = tokio::runtime::Handle::current();
         let task_store = Arc::clone(&store);
@@ -4742,7 +4752,7 @@ mod token_store_bridge_tests {
         drop(callbacks);
         assert_eq!(SLOW_RELEASES.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        SLOW_LOAD_MAY_RETURN.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(gate);
         let _ = task.await.unwrap();
         assert_eq!(SLOW_RELEASES.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
