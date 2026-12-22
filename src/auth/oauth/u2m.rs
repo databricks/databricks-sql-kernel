@@ -150,14 +150,16 @@ impl PersistenceHandle {
         }
     }
 
-    fn remember_refresh_token(&self, token: &OAuthToken) {
+    fn remember_refresh_token(&self, refresh_token: Option<&str>) {
         if let Ok(mut seen) = self.last_seen_refresh_token.lock() {
-            seen.clone_from(&token.refresh_token);
+            *seen = refresh_token.map(str::to_owned);
         }
     }
 
-    /// Whether `stored` still carries the refresh token this provider last
-    /// read or wrote, so no other session has replaced it since.
+    /// Whether `stored` carries the refresh token this provider last took up:
+    /// loaded at open, spent on a successful refresh, or saved. A stored token
+    /// another session wrote stays unseen until a refresh with it succeeds, so
+    /// a failed attempt is retried with it.
     fn has_seen(&self, stored: &OAuthToken) -> bool {
         self.last_seen_refresh_token
             .lock()
@@ -166,7 +168,7 @@ impl PersistenceHandle {
     }
 
     /// Loads the stored token, and whether this provider had already seen its
-    /// refresh token before this load. An error or timeout is a cache miss, per
+    /// refresh token. An error or timeout is a cache miss, per
     /// the [`TokenPersistence`] contract.
     async fn load(
         &self,
@@ -183,7 +185,6 @@ impl PersistenceHandle {
         match result {
             Some(Ok(token)) => token.map(|token| {
                 let seen = self.has_seen(&token);
-                self.remember_refresh_token(&token);
                 (token, seen)
             }),
             Some(Err(e)) => {
@@ -493,6 +494,7 @@ impl AuthorizationCodeProvider {
             {
                 Some(cached_token) if cached_token.refresh_token.is_some() => {
                     crate::klog::debug!("Loaded cached token with refresh_token for U2M flow");
+                    persistence.remember_refresh_token(cached_token.refresh_token.as_deref());
                     // Seed the in-memory TokenStore; it will refresh if needed.
                     let _ = token_store.get_or_refresh(move || Ok(cached_token.clone()));
                 }
@@ -611,10 +613,13 @@ impl AuthProvider for AuthorizationCodeProvider {
                     // missing, stale or expired, so a fresh stored token was
                     // saved by another session sharing the store. Use it
                     // rather than spend the refresh token again.
-                    if let Some((cached_token, _)) = cached_token.as_ref().filter(|(t, _)| {
-                        t.refresh_token.is_some() && !t.is_stale() && !t.is_expired()
+                    if let Some((cached_token, _)) = cached_token.as_ref().filter(|(t, seen)| {
+                        !seen && t.refresh_token.is_some() && !t.is_stale() && !t.is_expired()
                     }) {
                         crate::klog::debug!("Using a fresh token from the token store");
+                        if let Some(persistence) = &token_persistence {
+                            persistence.remember_refresh_token(cached_token.refresh_token.as_deref());
+                        }
                         return Ok(cached_token.clone());
                     }
                     // Refresh with the held token unless another session has
@@ -657,6 +662,12 @@ impl AuthProvider for AuthorizationCodeProvider {
                             {
                                 Ok(token_response) => {
                                     crate::klog::debug!("Token refresh successful");
+                                    // That refresh token is spent now, so a store
+                                    // still holding it (if the save below fails)
+                                    // holds nothing newer.
+                                    if let Some(persistence) = &token_persistence {
+                                        persistence.remember_refresh_token(Some(refresh_token_str));
+                                    }
                                     // Convert to OAuthToken
                                     let access_token =
                                         token_response.access_token().secret().to_string();

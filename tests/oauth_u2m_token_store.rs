@@ -428,3 +428,43 @@ async fn panicking_store_load_does_not_block_later_calls() {
     // The save after the panicked load still reached the store.
     assert_eq!(store.saves.load(Ordering::SeqCst), 1);
 }
+
+/// A newer token another session stored is retried after a refresh with it
+/// fails, rather than given up for this session's older refresh token.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_refresh_with_another_sessions_token_is_retried_with_it() {
+    let server = MockServer::start().await;
+    mock_oidc(&server).await;
+    mock_short_refresh(&server, "old-refresh", "first").await;
+    Mock::given(method("POST"))
+        .and(path("/oidc/v1/token"))
+        .and(body_string_contains("refresh_token=other-refresh"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": "temporarily_unavailable",
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mock_short_refresh(&server, "other-refresh", "third").await;
+    let http_client = http_client();
+    let store = Arc::new(SharedStore::default().seed_expired(&server.uri()));
+
+    let provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer first");
+
+    let other = OAuthToken::new(
+        "other-access".to_string(),
+        "Bearer".to_string(),
+        1,
+        Some("other-refresh".to_string()),
+        scopes(),
+    );
+    store
+        .tokens
+        .lock()
+        .unwrap()
+        .insert(key(&server.uri(), CLIENT_ID, &scopes()), other);
+    assert!(provider.get_auth_header().is_err());
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer third");
+}

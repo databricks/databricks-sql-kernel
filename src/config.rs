@@ -527,6 +527,10 @@ pub enum AuthConfig {
     /// free `redirect_ports` candidate, opens the user's browser to
     /// the workspace's authorize endpoint, and exchanges the returned
     /// code for a token.
+    ///
+    /// `#[non_exhaustive]`: build it with [`AuthConfig::oauth_u2m`], and match
+    /// it with `..`, so new options are not breaking changes.
+    #[non_exhaustive]
     OAuthU2M {
         /// OAuth client ID. `None` → `"databricks-sql-connector"` (the
         /// default OAuth app, shared by the Node and Go drivers).

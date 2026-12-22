@@ -121,22 +121,21 @@ async fn open_with_oauth_u2m_against_live_warehouse() {
 
     let session = Session::builder()
         .http_path(host, http_path)
-        .auth(AuthConfig::OAuthU2M {
-            client_id: None,
-            redirect_ports: None,
-            scopes: None,
-            token_url_override: None,
-            callback_timeout: None,
+        .auth(AuthConfig::oauth_u2m(
+            None,
+            None,
+            None,
+            None,
+            None,
             // Disable the on-disk cache to keep runs independent: it defaults
             // to enabled, so a token cached by an earlier run would skip the
             // browser flow this test exists to exercise.
-            token_cache: Some(databricks_sql_kernel::TokenCacheConfig {
+            Some(databricks_sql_kernel::TokenCacheConfig {
                 enabled: false,
                 passphrase: None,
             }),
-            token_store: None,
-            identity_federation_client_id: None,
-        })
+            None,
+        ))
         .open()
         .await
         .expect("Session::open with OAuthU2M should succeed");
@@ -178,21 +177,20 @@ async fn open_with_oauth_u2m_falls_back_past_busy_port() {
 
     let session = Session::builder()
         .http_path(host, http_path)
-        .auth(AuthConfig::OAuthU2M {
+        .auth(AuthConfig::oauth_u2m(
             // databricks-sql-python; any loopback port is accepted (RFC 8252).
-            client_id: Some("databricks-sql-python".to_string()),
-            redirect_ports: Some(vec![8020, 8025]),
-            scopes: Some(vec!["sql".to_string(), "offline_access".to_string()]),
-            token_url_override: None,
-            callback_timeout: None,
+            Some("databricks-sql-python".to_string()),
+            Some(vec![8020, 8025]),
+            Some(vec!["sql".to_string(), "offline_access".to_string()]),
+            None,
+            None,
             // Disable the on-disk cache so the browser flow actually runs.
-            token_cache: Some(databricks_sql_kernel::TokenCacheConfig {
+            Some(databricks_sql_kernel::TokenCacheConfig {
                 enabled: false,
                 passphrase: None,
             }),
-            token_store: None,
-            identity_federation_client_id: None,
-        })
+            None,
+        ))
         .open()
         .await
         .expect("Session::open should succeed via the 8025 fallback");
