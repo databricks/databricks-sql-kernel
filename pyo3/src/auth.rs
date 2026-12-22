@@ -895,6 +895,7 @@ mod tests {
                 token_cache,
                 identity_federation_client_id,
                 token_store,
+                ..
             } => {
                 assert!(token_store.is_none());
                 assert_eq!(client_id.as_deref(), Some("databricks-sql-python"));
