@@ -101,7 +101,8 @@ pub(crate) struct OAuthParams {
     /// Optional passphrase for the U2M on-disk token cache (AES-256 key).
     /// `None`/blank ⇒ a machine-local derived key.
     pub token_cache_passphrase: Option<String>,
-    /// Caller token store for U2M (see [`build_token_store`]). It replaces the
+    /// Caller token store for U2M (see [`build_token_store`]). Only checked
+    /// here (U2M only); the session builder attaches it, and it replaces the
     /// on-disk cache, so the `token_cache_*` fields have no effect with it.
     pub token_store: Option<Arc<dyn TokenPersistence>>,
 }
@@ -359,12 +360,7 @@ fn build_auth_config_inner(
                 },
                 oauth.identity_federation_client_id,
             );
-            match oauth.token_store {
-                Some(store) => auth
-                    .with_u2m_token_store(store)
-                    .map_err(|err| err.to_string()),
-                None => Ok(auth),
-            }
+            Ok(auth)
         }
         "azure-sp-m2m" => {
             // Azure Entra service-principal M2M. The kernel owns Azure
@@ -554,10 +550,9 @@ fn call_store_load(
     if result.is_none() {
         return Ok(None);
     }
-    result
-        .extract::<String>()
-        .map(Some)
-        .map_err(|e| store_error(py, "load", e))
+    result.extract::<String>().map(Some).map_err(|_| {
+        KError::io().message("OAuth token store load returned a value that is not a str or None")
+    })
 }
 
 fn call_store_save(
@@ -894,10 +889,7 @@ mod tests {
                 callback_timeout,
                 token_cache,
                 identity_federation_client_id,
-                token_store,
-                ..
             } => {
-                assert!(token_store.is_none());
                 assert_eq!(client_id.as_deref(), Some("databricks-sql-python"));
                 // Python bundle pins its own app's registered port (8020),
                 // NOT the kernel default 8030 (databricks-sql-connector). With
@@ -1346,7 +1338,7 @@ class Store:
         .unwrap_err();
         assert!(err.contains("oauth-u2m"), "{err}");
 
-        let auth = build_auth_config_inner(
+        build_auth_config_inner(
             "oauth-u2m",
             None,
             OAuthParams {
@@ -1355,13 +1347,6 @@ class Store:
             },
         )
         .unwrap();
-        assert!(matches!(
-            auth,
-            AuthConfig::OAuthU2M {
-                token_store: Some(_),
-                ..
-            }
-        ));
     }
 
     /// A slow Python token store runs on the blocking pool, so another task

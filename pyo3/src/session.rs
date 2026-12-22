@@ -735,7 +735,7 @@ impl Session {
             azure_workspace_resource_id,
             token_cache_enabled,
             token_cache_passphrase,
-            token_store,
+            token_store: token_store.clone(),
         };
         let (auth_config, mut header_provider) =
             match (resolved_auth_type.as_str(), header_provider) {
@@ -852,6 +852,9 @@ impl Session {
             let mut builder = KSession::builder()
                 .connection(connection_config(host, &http_path, port)?)
                 .auth(auth_config);
+            if let Some(store) = token_store {
+                builder = builder.u2m_token_store(store);
+            }
             if let Some(tls) = tls_config {
                 builder = builder.tls(tls);
             }
