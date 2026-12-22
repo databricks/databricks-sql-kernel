@@ -464,7 +464,8 @@ impl TokenPersistence for PyTokenStore {
         let slot = Arc::clone(&self.slot);
         let (host, client_id, scopes) = (host.to_owned(), client_id.to_owned(), scopes.to_vec());
         let json = call_blocking(move || {
-            Python::attach(|py| call_store_load(py, &slot, &host, &client_id, &scopes))
+            Python::try_attach(|py| call_store_load(py, &slot, &host, &client_id, &scopes))
+                .unwrap_or_else(|| Err(interpreter_unavailable()))
         })
         .await?;
         json.as_deref().map(token_from_store_json).transpose()
@@ -481,7 +482,8 @@ impl TokenPersistence for PyTokenStore {
         let slot = Arc::clone(&self.slot);
         let (host, client_id, scopes) = (host.to_owned(), client_id.to_owned(), scopes.to_vec());
         call_blocking(move || {
-            Python::attach(|py| call_store_save(py, &slot, &host, &client_id, &scopes, &json))
+            Python::try_attach(|py| call_store_save(py, &slot, &host, &client_id, &scopes, &json))
+                .unwrap_or_else(|| Err(interpreter_unavailable()))
         })
         .await
     }
@@ -516,6 +518,12 @@ fn slot_object(py: Python<'_>, slot: &Mutex<Option<Py<PyAny>>>) -> Option<Py<PyA
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|object| object.clone_ref(py))
+}
+
+/// A store call that arrives while the interpreter is finalizing (a background
+/// refresh at exit) fails rather than attaching, as the Negotiate callback does.
+fn interpreter_unavailable() -> KError {
+    KError::io().message("Python interpreter is not available for the OAuth token store")
 }
 
 /// Maps a Python exception raised by a token store into the kernel error.
