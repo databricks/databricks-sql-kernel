@@ -521,18 +521,6 @@ impl TokenPersistence for CallbackTokenStore {
     }
 }
 
-/// Attaches the registered callbacks as the U2M token store. Only U2M has a
-/// refresh token to persist, so other modes fail with `InvalidArgument` at open.
-fn attach_u2m_token_store(
-    auth: AuthConfig,
-    callbacks: Option<Arc<U2mTokenStoreCallbacks>>,
-) -> crate::kernel_error::Result<AuthConfig> {
-    match callbacks {
-        Some(callbacks) => auth.with_u2m_token_store(Arc::new(CallbackTokenStore(callbacks))),
-        None => Ok(auth),
-    }
-}
-
 /// C-side session config builder state.
 ///
 /// Constructed by [`kernel_session_config_new`], populated by the
@@ -2017,8 +2005,9 @@ pub unsafe extern "C" fn kernel_session_config_set_u2m_token_cache_config(
 /// sessions that share a store reuse each other's refreshes.
 ///
 /// Errors never fail a connection. A load error is a cache miss, and a save
-/// error is logged and ignored. Load and save run on kernel blocking threads,
-/// possibly concurrently, and must not call kernel entry points. A load returns
+/// error is logged and ignored. Load and save run on kernel-owned threads,
+/// possibly concurrently, and must not call kernel entry points other than
+/// [`kernel_token_store_set_token`] and [`kernel_token_store_set_error`]. A load returns
 /// a hit with `kernel_token_store_set_token`, or a miss by returning `0`
 /// without a token. Either callback reports a failure with
 /// `kernel_token_store_set_error`. If the kernel stops waiting for a callback
@@ -2430,8 +2419,6 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                 identity_federation_client_id,
                 token_cache,
             )?;
-            let auth = attach_u2m_token_store(auth, u2m_token_store)?;
-
             let mut builder = Session::builder()
                 .connection(connection)
                 .auth(auth)
@@ -2442,6 +2429,11 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                     ignore_transactions,
                     ..Default::default()
                 });
+            // Only U2M uses the store: the kernel refuses it for any other auth
+            // mode when the session opens, before any request.
+            if let Some(callbacks) = u2m_token_store {
+                builder = builder.u2m_token_store(Arc::new(CallbackTokenStore(callbacks)));
+            }
             if let Some(system_configuration) = driver_system_configuration {
                 builder = builder.driver_system_configuration(system_configuration);
             }
