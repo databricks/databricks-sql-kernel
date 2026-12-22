@@ -71,10 +71,15 @@ unsafe fn read_key(
     scopes_len: usize,
 ) -> StoreKey {
     let text = |p: *const c_char| CStr::from_ptr(p).to_string_lossy().into_owned();
-    let scopes = std::slice::from_raw_parts(scopes, scopes_len)
-        .iter()
-        .map(|&s| text(s))
-        .collect();
+    // The kernel passes NULL when there are no scopes.
+    let scopes = if scopes.is_null() {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(scopes, scopes_len)
+            .iter()
+            .map(|&s| text(s))
+            .collect()
+    };
     (text(host), text(client_id), scopes)
 }
 

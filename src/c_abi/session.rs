@@ -4694,6 +4694,9 @@ mod token_store_bridge_tests {
     }
 
     static SLOW_RELEASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// Holds `slow_load` until the test lets it return.
+    static SLOW_LOAD_MAY_RETURN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     unsafe extern "C" fn slow_load(
         _: *mut c_void,
@@ -4703,7 +4706,9 @@ mod token_store_bridge_tests {
         _: usize,
         result: *mut KernelTokenStoreResult,
     ) -> i32 {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        while !SLOW_LOAD_MAY_RETURN.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         kernel_token_store_set_token(result, c"not a token".as_ptr());
         0
     }
@@ -4712,8 +4717,8 @@ mod token_store_bridge_tests {
         SLOW_RELEASES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The kernel runs each store call on a blocking task that owns the store and
-    /// stops waiting after a timeout. The callback's state must stay alive until
+    /// The kernel runs each store call on a thread that owns the store and stops
+    /// waiting after a timeout. The callback's state must stay alive until
     /// the callback returns, so `release` waits for it.
     #[tokio::test(flavor = "multi_thread")]
     async fn release_waits_for_a_callback_the_caller_stopped_waiting_for() {
@@ -4726,7 +4731,7 @@ mod token_store_bridge_tests {
         let store: Arc<dyn TokenPersistence> = Arc::new(CallbackTokenStore(Arc::clone(&callbacks)));
         let handle = tokio::runtime::Handle::current();
         let task_store = Arc::clone(&store);
-        let task = tokio::task::spawn_blocking(move || {
+        let mut task = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
                 task_store
                     .load("https://h", "cid", &scopes())
@@ -4734,7 +4739,7 @@ mod token_store_bridge_tests {
                     .map(|_| ())
             })
         });
-        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(20), task).await;
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(20), &mut task).await;
         assert!(
             timed_out.is_err(),
             "the caller gave up before the callback returned"
@@ -4743,7 +4748,8 @@ mod token_store_bridge_tests {
         drop(callbacks);
         assert_eq!(SLOW_RELEASES.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        SLOW_LOAD_MAY_RETURN.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = task.await.unwrap();
         assert_eq!(SLOW_RELEASES.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

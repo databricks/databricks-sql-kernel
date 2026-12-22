@@ -659,16 +659,16 @@ static void test_proxy_negotiate_setter(void) {
 
 /* Token-store callbacks: the C compiler checks the declared signatures, and the
  * setter's release callback runs when the unopened config is freed. */
-static int token_store_load(void* user_data, const char* host, const char* client_id,
-                            const char* const* scopes, size_t scopes_len,
-                            KernelTokenStoreResult* result) {
+static int32_t token_store_load(void* user_data, const char* host, const char* client_id,
+                                const char* const* scopes, size_t scopes_len,
+                                KernelTokenStoreResult* result) {
   (void)user_data; (void)host; (void)client_id; (void)scopes; (void)scopes_len; (void)result;
   return 0;
 }
 
-static int token_store_save(void* user_data, const char* host, const char* client_id,
-                            const char* const* scopes, size_t scopes_len,
-                            const char* token_json, KernelTokenStoreResult* result) {
+static int32_t token_store_save(void* user_data, const char* host, const char* client_id,
+                                const char* const* scopes, size_t scopes_len,
+                                const char* token_json, KernelTokenStoreResult* result) {
   (void)user_data; (void)host; (void)client_id; (void)scopes; (void)scopes_len;
   (void)token_json; (void)result;
   return 0;
