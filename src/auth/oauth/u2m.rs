@@ -73,10 +73,10 @@ const DEFAULT_TOKEN_STORE_TIMEOUT: Duration = Duration::from_secs(30);
 struct PersistenceHandle {
     store: Arc<dyn TokenPersistence>,
     timeout: Duration,
-    /// The refresh token this provider last read from or wrote to the store.
-    /// A stored token still carrying it is one this provider has already
-    /// seen, so the token it holds is at least as new.
-    last_seen_refresh_token: Arc<std::sync::Mutex<Option<String>>>,
+    /// Refresh tokens this provider has taken up (loaded at open, spent or
+    /// received on a refresh, or saved), newest last. A stored token carrying
+    /// one of them is no newer than the token this provider holds.
+    known_refresh_tokens: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     /// Set while a store call's thread is running, including after the caller
     /// stopped waiting for it.
     call_in_flight: Arc<std::sync::atomic::AtomicBool>,
@@ -151,19 +151,19 @@ impl PersistenceHandle {
     }
 
     fn remember_refresh_token(&self, refresh_token: Option<&str>) {
-        if let Ok(mut seen) = self.last_seen_refresh_token.lock() {
-            *seen = refresh_token.map(str::to_owned);
-        }
+        remember_refresh_token(&self.known_refresh_tokens, refresh_token);
     }
 
-    /// Whether `stored` carries the refresh token this provider last took up:
-    /// loaded at open, spent on a successful refresh, or saved. A stored token
-    /// another session wrote stays unseen until a refresh with it succeeds, so
-    /// a failed attempt is retried with it.
+    /// Whether `stored` carries a refresh token this provider has taken up. A
+    /// token another session stored stays unseen until a refresh with it
+    /// succeeds, so a failed attempt is retried with it.
     fn has_seen(&self, stored: &OAuthToken) -> bool {
-        self.last_seen_refresh_token
+        let Some(refresh_token) = &stored.refresh_token else {
+            return false;
+        };
+        self.known_refresh_tokens
             .lock()
-            .map(|seen| stored.refresh_token.is_some() && *seen == stored.refresh_token)
+            .map(|known| known.contains(refresh_token))
             .unwrap_or(false)
     }
 
@@ -206,16 +206,14 @@ impl PersistenceHandle {
     async fn save(&self, host: &str, client_id: &str, scopes: &[String], token: &OAuthToken) {
         let (host, client_id, scopes) = (host.to_string(), client_id.to_string(), scopes.to_vec());
         let saved = token.clone();
-        let last_seen = Arc::clone(&self.last_seen_refresh_token);
+        let known = Arc::clone(&self.known_refresh_tokens);
         let result = self
             .call(move |store| {
                 Box::pin(async move {
                     store.save(&host, &client_id, &scopes, &saved).await?;
                     // Recorded on the call's thread, so a save that finishes
                     // after the caller stopped waiting still counts as seen.
-                    if let Ok(mut seen) = last_seen.lock() {
-                        seen.clone_from(&saved.refresh_token);
-                    }
+                    remember_refresh_token(&known, saved.refresh_token.as_deref());
                     Ok(())
                 })
             })
@@ -227,6 +225,25 @@ impl PersistenceHandle {
             }
             None => crate::klog::warn!("OAuth token store save timed out"),
         }
+    }
+}
+
+/// How many refresh tokens a provider remembers. Enough to cover every token
+/// a store could still hold from this provider after a run of failed saves.
+const MAX_KNOWN_REFRESH_TOKENS: usize = 16;
+
+fn remember_refresh_token(
+    known: &std::sync::Mutex<std::collections::VecDeque<String>>,
+    refresh_token: Option<&str>,
+) {
+    let (Some(refresh_token), Ok(mut known)) = (refresh_token, known.lock()) else {
+        return;
+    };
+    if !known.iter().any(|t| t == refresh_token) {
+        if known.len() == MAX_KNOWN_REFRESH_TOKENS {
+            known.pop_front();
+        }
+        known.push_back(refresh_token.to_owned());
     }
 }
 
@@ -469,7 +486,7 @@ impl AuthorizationCodeProvider {
         let token_persistence = token_persistence.map(|store| PersistenceHandle {
             store,
             timeout: DEFAULT_TOKEN_STORE_TIMEOUT,
-            last_seen_refresh_token: Arc::default(),
+            known_refresh_tokens: Arc::default(),
             call_in_flight: Arc::default(),
         });
         // Discover OIDC endpoints (unless token_endpoint is overridden, we still need auth endpoint)
@@ -612,10 +629,23 @@ impl AuthProvider for AuthorizationCodeProvider {
                     // This closure runs only when the in-memory token is
                     // missing, stale or expired, so a fresh stored token was
                     // saved by another session sharing the store. Use it
-                    // rather than spend the refresh token again.
-                    if let Some((cached_token, _)) = cached_token.as_ref().filter(|(t, seen)| {
-                        !seen && t.refresh_token.is_some() && !t.is_stale() && !t.is_expired()
-                    }) {
+                    // rather than spend the refresh token again. A seen
+                    // refresh token is reused only when it is the held one
+                    // (an IdP that does not rotate it) with a newer access
+                    // token; otherwise it may already be rotated.
+                    let reusable = |t: &OAuthToken, seen: bool| {
+                        t.refresh_token.is_some()
+                            && !t.is_stale()
+                            && !t.is_expired()
+                            && (!seen
+                                || held_token.as_ref().is_some_and(|h| {
+                                    h.refresh_token == t.refresh_token
+                                        && h.access_token != t.access_token
+                                }))
+                    };
+                    if let Some((cached_token, _)) =
+                        cached_token.as_ref().filter(|(t, seen)| reusable(t, *seen))
+                    {
                         crate::klog::debug!("Using a fresh token from the token store");
                         if let Some(persistence) = &token_persistence {
                             persistence.remember_refresh_token(cached_token.refresh_token.as_deref());
@@ -697,6 +727,10 @@ impl AuthProvider for AuthorizationCodeProvider {
                                         refresh_token_result,
                                         scopes_result,
                                     );
+                                    if let Some(persistence) = &token_persistence {
+                                        persistence
+                                            .remember_refresh_token(token.refresh_token.as_deref());
+                                    }
 
                                     // Save via the store (no-op when disabled)
                                     persist_token(
@@ -942,9 +976,9 @@ mod tests {
                 "passphrase".to_string(),
             )),
             timeout: DEFAULT_TOKEN_STORE_TIMEOUT,
-            last_seen_refresh_token: Arc::new(std::sync::Mutex::new(Some(
-                "distinctive-refresh-value".to_string(),
-            ))),
+            known_refresh_tokens: Arc::new(std::sync::Mutex::new(
+                ["distinctive-refresh-value".to_string()].into(),
+            )),
             call_in_flight: Arc::default(),
         };
         let debug = format!("{handle:?}");

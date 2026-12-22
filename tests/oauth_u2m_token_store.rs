@@ -359,6 +359,9 @@ async fn older_stored_token_does_not_override_the_held_one() {
     let provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
     assert_eq!(provider.get_auth_header().unwrap(), "Bearer first");
     assert_eq!(provider.get_auth_header().unwrap(), "Bearer second");
+    // Still the held token on later refreshes, not the store's original one.
+    mock_short_refresh(&server, "second-refresh", "third").await;
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer third");
 }
 
 /// The same, when the older stored token expires later than the token the
@@ -467,4 +470,43 @@ async fn failed_refresh_with_another_sessions_token_is_retried_with_it() {
         .insert(key(&server.uri(), CLIENT_ID, &scopes()), other);
     assert!(provider.get_auth_header().is_err());
     assert_eq!(provider.get_auth_header().unwrap(), "Bearer third");
+}
+
+/// With an IdP that does not rotate refresh tokens, a fresh access token
+/// another session stored under the same refresh token is reused rather than
+/// refreshed again (the token endpoint allows one refresh).
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_token_under_an_unrotated_refresh_token_is_reused() {
+    let server = MockServer::start().await;
+    mock_oidc(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/oidc/v1/token"))
+        .and(body_string_contains("refresh_token=old-refresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "first",
+            "token_type": "Bearer",
+            "expires_in": 1,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let http_client = http_client();
+    let store = Arc::new(SharedStore::default().seed_expired(&server.uri()));
+
+    let provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer first");
+
+    let other = OAuthToken::new(
+        "other-access".to_string(),
+        "Bearer".to_string(),
+        3600,
+        Some("old-refresh".to_string()),
+        scopes(),
+    );
+    store
+        .tokens
+        .lock()
+        .unwrap()
+        .insert(key(&server.uri(), CLIENT_ID, &scopes()), other);
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer other-access");
 }

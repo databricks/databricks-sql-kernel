@@ -101,7 +101,7 @@ pub fn token_from_store_json(json: &str) -> Result<OAuthToken> {
         refresh_token: Option<String>,
         expires_at: Option<serde_json::Value>,
         scopes: Option<serde_json::Value>,
-        stale_threshold_seconds: Option<i64>,
+        stale_threshold_seconds: Option<serde_json::Value>,
     }
 
     let stored: StoredToken = serde_json::from_str(json).map_err(|e| {
@@ -123,6 +123,8 @@ pub fn token_from_store_json(json: &str) -> Result<OAuthToken> {
         .unwrap_or_else(Utc::now);
     let stale_threshold_seconds = stored
         .stale_threshold_seconds
+        .as_ref()
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
         .or_else(|| {
             let issued_at = jwt_issued_at?;
             Some(expires_at.timestamp().saturating_sub(issued_at) / 2)
@@ -330,6 +332,23 @@ mod tests {
         assert_eq!(back.expires_at, token.expires_at);
         assert_eq!(back.scopes, token.scopes);
         assert_eq!(back.stale_threshold_seconds, token.stale_threshold_seconds);
+    }
+
+    #[test]
+    fn float_stale_threshold_is_read() {
+        let json = serde_json::json!({
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "expires_at": (Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+            "stale_threshold_seconds": 300.0,
+        })
+        .to_string();
+        assert_eq!(
+            token_from_store_json(&json)
+                .unwrap()
+                .stale_threshold_seconds,
+            300
+        );
     }
 
     #[test]
