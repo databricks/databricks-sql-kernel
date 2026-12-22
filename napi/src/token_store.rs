@@ -21,14 +21,12 @@
 //! Promise that the kernel awaits on its own runtime, so the JS thread is never
 //! blocked on a kernel call and a kernel-side wait cannot deadlock the JS side.
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use databricks_sql_kernel::auth::oauth::persistence::{
     token_from_store_json, token_to_store_json, TokenPersistence,
 };
 use databricks_sql_kernel::auth::oauth::OAuthToken;
-use databricks_sql_kernel::{AuthConfig, Error as KernelError, Result as KernelResult};
+use databricks_sql_kernel::{Error as KernelError, Result as KernelResult};
 use napi::bindgen_prelude::Promise;
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi::Status;
@@ -124,16 +122,6 @@ impl TokenPersistence for TokenStore {
     }
 }
 
-/// Attaches `store` to a U2M config. The kernel rejects it for any other auth
-/// mode, so the caller gets the kernel's message rather than a silent no-op.
-pub fn attach_token_store<S>(auth: AuthConfig, store: S) -> napi::Result<AuthConfig>
-where
-    S: TokenPersistence + 'static,
-{
-    auth.with_u2m_token_store(Arc::new(store))
-        .map_err(napi_err_from_kernel)
-}
-
 /// Reports whether this binding honours `openSession`'s `tokenLoad` /
 /// `tokenSave`. An older binding ignores extra arguments without error, so the
 /// JS driver calls this before relying on a store.
@@ -182,33 +170,6 @@ mod tests {
     use super::*;
     use base64::Engine;
     use chrono::{TimeZone, Utc};
-
-    /// A store that is never called; it only lets `attach_token_store` be
-    /// exercised without a JS callback.
-    #[derive(Debug)]
-    struct NoopStore;
-
-    #[async_trait]
-    impl TokenPersistence for NoopStore {
-        async fn load(
-            &self,
-            _host: &str,
-            _client_id: &str,
-            _scopes: &[String],
-        ) -> KernelResult<Option<OAuthToken>> {
-            Ok(None)
-        }
-
-        async fn save(
-            &self,
-            _host: &str,
-            _client_id: &str,
-            _scopes: &[String],
-            _token: &OAuthToken,
-        ) -> KernelResult<()> {
-            Ok(())
-        }
-    }
 
     fn scopes() -> Vec<String> {
         vec!["sql".to_string(), "offline_access".to_string()]
@@ -283,19 +244,5 @@ mod tests {
     fn callback_error_does_not_carry_the_rejection_reason() {
         let err = callback_error(napi::Error::from_reason("refresh_token=secret-value"));
         assert!(!err.to_string().contains("secret-value"), "{err}");
-    }
-
-    #[test]
-    fn attach_token_store_accepts_u2m_and_rejects_other_modes() {
-        let u2m = AuthConfig::oauth_u2m(None, None, None, None, None, None, None);
-        assert!(attach_token_store(u2m, NoopStore).is_ok());
-
-        let pat = AuthConfig::pat(Some("tok".to_string()), None).unwrap();
-        let err = attach_token_store(pat, NoopStore).unwrap_err();
-        assert!(
-            err.reason.contains("only supported for OAuth U2M"),
-            "{}",
-            err.reason
-        );
     }
 }

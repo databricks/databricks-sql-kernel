@@ -62,7 +62,7 @@ pub const NAPI_DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 100;
 use crate::connection::Connection;
 use crate::error::napi_err_from_kernel;
 use crate::runtime;
-use crate::token_store::{attach_token_store, TokenLoadFn, TokenSaveFn, TokenStore};
+use crate::token_store::{TokenLoadFn, TokenSaveFn, TokenStore};
 use crate::util::guarded;
 
 /// Authentication mode selector crossing the napi boundary. The string
@@ -972,10 +972,7 @@ pub async fn open_session(
                 ),
             ));
         }
-        let mut auth_config = resolve_auth_config(&options, header_provider)?;
-        if let Some(store) = token_store {
-            auth_config = attach_token_store(auth_config, store)?;
-        }
+        let auth_config = resolve_auth_config(&options, header_provider)?;
         // Resolve host + port + http path before the builder moves them out
         // of `options`, so a bad port fails fast, before any network I/O.
         let connection = build_connection(&options)?;
@@ -998,6 +995,11 @@ pub async fn open_session(
         // `connection` is the `ConnectionConfig` built (with the port
         // folded in) by `build_connection` above.
         let mut builder = Session::builder().connection(connection).auth(auth_config);
+        // The kernel refuses a store for any auth mode other than U2M when
+        // the session opens, before any request.
+        if let Some(store) = token_store {
+            builder = builder.u2m_token_store(Arc::new(store));
+        }
         // Only wire `DefaultOpts` when at least one of catalog / schema
         // was provided; otherwise leave the config's `defaults` field
         // `None` so the kernel can distinguish "no defaults" from
