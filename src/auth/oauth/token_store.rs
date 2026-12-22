@@ -85,7 +85,7 @@ impl Drop for RefreshGuard {
 /// })?;
 /// ```
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct TokenStore {
     /// The current token, protected by a read-write lock.
     token: Arc<RwLock<Option<OAuthToken>>>,

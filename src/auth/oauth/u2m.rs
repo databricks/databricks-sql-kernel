@@ -602,16 +602,25 @@ impl AuthProvider for AuthorizationCodeProvider {
         let open_browser = self.open_browser;
         let http_client = self.http_client.clone();
         let token_persistence = self.token_persistence.clone();
-        // The token this session already holds, so a store that misses or
-        // fails mid-session does not send it back to the browser.
-        let held_token = self
-            .token_store
-            .current()
-            .filter(|t| t.refresh_token.is_some());
+        let held_tokens = self.token_store.clone();
 
         // Get or refresh token via TokenStore
         let runtime_handle = self.runtime_handle.clone();
         let token = self.token_store.get_or_refresh(move || {
+            // The token this session holds, read here rather than before the
+            // call: this closure runs under the refresh flag, so it sees a
+            // refresh another caller finished after this one saw the token
+            // expire, and does not repeat it.
+            let held_token = held_tokens.current();
+            if let Some(token) = held_token
+                .as_ref()
+                .filter(|t| !t.is_expired() && !t.is_stale())
+            {
+                return Ok(token.clone());
+            }
+            // Kept so a store that misses or fails mid-session does not send
+            // the session back to the browser.
+            let held_token = held_token.filter(|t| t.refresh_token.is_some());
             let http_client = super::upgrade_http_client(&http_client)?;
             // Execute async token fetch/refresh via the kernel's
             // captured runtime handle. `block_on_in_runtime`
