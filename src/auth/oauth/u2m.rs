@@ -82,11 +82,11 @@ struct PersistenceHandle {
     call_in_flight: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Leaves out the remembered refresh token.
+/// Leaves out the remembered refresh tokens, and the store, whose `Debug` is
+/// caller code that may print what it holds.
 impl std::fmt::Debug for PersistenceHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PersistenceHandle")
-            .field("store", &self.store)
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
