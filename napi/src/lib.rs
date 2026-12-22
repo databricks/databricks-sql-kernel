@@ -50,6 +50,7 @@ pub(crate) mod params;
 pub(crate) mod result;
 pub(crate) mod runtime;
 pub(crate) mod statement;
+pub(crate) mod token_store;
 pub(crate) mod util;
 
 /// Returns the native binding's crate version (`CARGO_PKG_VERSION`).

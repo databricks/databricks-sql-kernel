@@ -654,10 +654,13 @@ export interface ConnectionOptions {
  * exchange does not run for it. A rejection fails that request. Conflicting
  * token, OAuth, JWT, Azure, federation or token-cache options are rejected.
  *
+ * `tokenLoad` / `tokenSave` (U2M only) replace the built-in disk token cache
+ * with a JS store; see [`TokenStore`]. They must be supplied together.
+ *
  * The JS-visible name is `openSession` (napi-rs converts snake_case
  * to camelCase for free functions).
  */
-export declare function openSession(options: ConnectionOptions, headerProvider?: (() => Promise<Array<HeaderEntry>>) | undefined | null): Promise<Connection>
+export declare function openSession(options: ConnectionOptions, headerProvider?: (() => Promise<Array<HeaderEntry>>) | undefined | null, tokenLoad?: ((key: TokenStoreKey) => Promise<string | null | undefined>) | undefined | null, tokenSave?: ((entry: TokenStoreSave) => Promise<void>) | undefined | null): Promise<Connection>
 /**
  * One kernel log event, as handed to JS. `level` is a lower-case string
  * (`error`/`warn`/`info`/`debug`/`trace`) the Node side maps onto its
@@ -708,6 +711,28 @@ export declare function kernelLoggingStats(): KernelLoggingStats
  * `off`/`error`/`warn`/`info`/`debug`/`trace`, case-insensitive).
  */
 export declare function setKernelLogLevel(level: string): void
+/**
+ * Reports whether this binding honours `openSession`'s `tokenLoad` /
+ * `tokenSave`. An older binding ignores extra arguments without error, so the
+ * JS driver calls this before relying on a store.
+ */
+export declare function supportsU2MTokenStore(): boolean
+/** The key a JS `tokenLoad` callback is called with. */
+export interface TokenStoreKey {
+  host: string
+  clientId: string
+  scopes: Array<string>
+}
+/**
+ * The key a JS `tokenSave` callback is called with, plus the token as kernel
+ * store JSON (`token`), which the JS side parses with `JSON.parse`.
+ */
+export interface TokenStoreSave {
+  host: string
+  clientId: string
+  scopes: Array<string>
+  token: string
+}
 /**
  * JS-visible binding for a single positional parameter.
  *

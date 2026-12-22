@@ -62,6 +62,7 @@ pub const NAPI_DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 100;
 use crate::connection::Connection;
 use crate::error::napi_err_from_kernel;
 use crate::runtime;
+use crate::token_store::{TokenLoadFn, TokenSaveFn, TokenStore};
 use crate::util::guarded;
 
 /// Authentication mode selector crossing the napi boundary. The string
@@ -927,6 +928,9 @@ fn geospatial_result_representation(enabled: Option<bool>) -> GeospatialResultRe
 /// exchange does not run for it. A rejection fails that request. Conflicting
 /// token, OAuth, JWT, Azure, federation or token-cache options are rejected.
 ///
+/// `tokenLoad` / `tokenSave` (U2M only) replace the built-in disk token cache
+/// with a JS store; see [`TokenStore`]. They must be supplied together.
+///
 /// The JS-visible name is `openSession` (napi-rs converts snake_case
 /// to camelCase for free functions).
 #[allow(
@@ -938,6 +942,12 @@ pub async fn open_session(
     mut options: ConnectionOptions,
     #[napi(ts_arg_type = "(() => Promise<Array<HeaderEntry>>) | undefined | null")]
     header_provider: Option<HeaderProvider>,
+    #[napi(
+        ts_arg_type = "((key: TokenStoreKey) => Promise<string | null | undefined>) | undefined | null"
+    )]
+    token_load: Option<TokenLoadFn>,
+    #[napi(ts_arg_type = "((entry: TokenStoreSave) => Promise<void>) | undefined | null")]
+    token_save: Option<TokenSaveFn>,
 ) -> napi::Result<Connection> {
     guarded(async move {
         // Cache the napi-rs tokio Handle on the very first async call
@@ -948,6 +958,20 @@ pub async fn open_session(
 
         // Resolve auth before the builder moves `host_name` / `http_path`
         // out of `options` (validation can fail fast, before any network).
+        let token_store = TokenStore::from_callbacks(token_load, token_save)?;
+        // A store replaces the disk cache, so asking for the cache as well is
+        // contradictory rather than something to ignore silently.
+        if token_store.is_some()
+            && (options.token_cache_enabled == Some(true)
+                || options.token_cache_passphrase.is_some())
+        {
+            return Err(napi_err_from_kernel(
+                KernelError::invalid_argument().message(
+                    "tokenLoad and tokenSave replace the token cache; do not also set \
+                 tokenCacheEnabled or tokenCachePassphrase",
+                ),
+            ));
+        }
         let auth_config = resolve_auth_config(&options, header_provider)?;
         // Resolve host + port + http path before the builder moves them out
         // of `options`, so a bad port fails fast, before any network I/O.
@@ -971,6 +995,11 @@ pub async fn open_session(
         // `connection` is the `ConnectionConfig` built (with the port
         // folded in) by `build_connection` above.
         let mut builder = Session::builder().connection(connection).auth(auth_config);
+        // The kernel refuses a store for any auth mode other than U2M when
+        // the session opens, before any request.
+        if let Some(store) = token_store {
+            builder = builder.u2m_token_store(Arc::new(store));
+        }
         // Only wire `DefaultOpts` when at least one of catalog / schema
         // was provided; otherwise leave the config's `defaults` field
         // `None` so the kernel can distinguish "no defaults" from
