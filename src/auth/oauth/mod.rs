@@ -45,7 +45,7 @@ pub use federation::FederationProvider;
 pub use jwt_m2m::JwtClientCredentialsProvider;
 pub use m2m::ClientCredentialsProvider;
 pub use oidc::OidcEndpoints;
-pub use persistence::{DiskTokenCache, TokenPersistence};
+pub use persistence::{DiskTokenCache, TokenPersistence, U2mTokenStore};
 pub use token::OAuthToken;
 pub use u2m::AuthorizationCodeProvider;
 

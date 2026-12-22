@@ -1974,8 +1974,7 @@ pub struct SessionConfig {
     /// policy is then ignored). Only U2M uses it: opening with another auth
     /// mode fails with `InvalidArgument`. See
     /// [`crate::auth::oauth::persistence`].
-    pub u2m_token_store:
-        Option<std::sync::Arc<dyn crate::auth::oauth::persistence::TokenPersistence>>,
+    pub u2m_token_store: Option<crate::auth::oauth::persistence::U2mTokenStore>,
 }
 
 #[cfg(test)]

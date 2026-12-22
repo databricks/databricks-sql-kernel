@@ -45,7 +45,7 @@
 //! enabled, they drive real transactions (a Private Preview feature that
 //! requires catalog-managed tables server-side).
 
-use crate::auth::oauth::persistence::{DiskTokenCache, TokenPersistence};
+use crate::auth::oauth::persistence::{DiskTokenCache, TokenPersistence, U2mTokenStore};
 use crate::auth::{
     AuthProvider, AuthorizationCodeProvider, ClientCredentialsProvider, FederationProvider,
     JwtClientCredentialsProvider, PersonalAccessToken,
@@ -449,7 +449,7 @@ impl Session {
         //    discovery endpoint.
         let auth_provider: Arc<dyn AuthProvider> = build_auth_provider(
             &mut config.auth,
-            config.u2m_token_store.take(),
+            config.u2m_token_store.take().map(U2mTokenStore::into_inner),
             &host,
             &http_client,
         )
@@ -921,7 +921,7 @@ pub struct SessionBuilder {
     session_conf: HashMap<String, String>,
     geospatial_result_representation: Option<GeospatialResultRepresentation>,
     transport: Option<TransportMode>,
-    u2m_token_store: Option<Arc<dyn TokenPersistence>>,
+    u2m_token_store: Option<U2mTokenStore>,
     /// Sentinel for [`SessionBuilder::http_path`] parse failures.
     /// Defers the error to `open()` so the builder API stays
     /// infallible (matching the rest of its setters).
@@ -979,7 +979,7 @@ impl SessionBuilder {
     /// `InvalidArgument` for any other auth mode. See
     /// [`SessionConfig::u2m_token_store`].
     pub fn u2m_token_store(mut self, store: Arc<dyn TokenPersistence>) -> Self {
-        self.u2m_token_store = Some(store);
+        self.u2m_token_store = Some(U2mTokenStore::new(store));
         self
     }
 

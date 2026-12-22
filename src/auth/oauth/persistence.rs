@@ -141,6 +141,28 @@ pub fn token_from_store_json(json: &str) -> Result<OAuthToken> {
     })
 }
 
+/// A caller's [`TokenPersistence`] as held in
+/// [`SessionConfig`](crate::config::SessionConfig). Its `Debug` does not call
+/// the store's own, which is caller code that may print the tokens it holds.
+#[derive(Clone)]
+pub struct U2mTokenStore(std::sync::Arc<dyn TokenPersistence>);
+
+impl U2mTokenStore {
+    pub fn new(store: std::sync::Arc<dyn TokenPersistence>) -> Self {
+        Self(store)
+    }
+
+    pub fn into_inner(self) -> std::sync::Arc<dyn TokenPersistence> {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for U2mTokenStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("U2mTokenStore(..)")
+    }
+}
+
 /// A store for U2M OAuth tokens, keyed by the `{host, client_id, scopes}`
 /// triple.
 ///
@@ -332,6 +354,29 @@ mod tests {
         assert_eq!(back.expires_at, token.expires_at);
         assert_eq!(back.scopes, token.scopes);
         assert_eq!(back.stale_threshold_seconds, token.stale_threshold_seconds);
+    }
+
+    #[test]
+    fn u2m_token_store_debug_does_not_call_the_store() {
+        #[derive(Debug)]
+        struct Leaky {
+            #[allow(dead_code)]
+            refresh_token: &'static str,
+        }
+        #[async_trait::async_trait]
+        impl TokenPersistence for Leaky {
+            async fn load(&self, _: &str, _: &str, _: &[String]) -> Result<Option<OAuthToken>> {
+                Ok(None)
+            }
+            async fn save(&self, _: &str, _: &str, _: &[String], _: &OAuthToken) -> Result<()> {
+                Ok(())
+            }
+        }
+        let store = U2mTokenStore::new(std::sync::Arc::new(Leaky {
+            refresh_token: "distinctive-refresh-value",
+        }));
+        let debug = format!("{:?}", Some(store));
+        assert!(!debug.contains("distinctive-refresh-value"), "{debug}");
     }
 
     #[test]
