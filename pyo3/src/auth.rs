@@ -427,9 +427,13 @@ pub(crate) fn build_token_store(
 ) -> PyResult<(Arc<dyn TokenPersistence>, ProviderLink)> {
     Python::attach(|py| -> PyResult<()> {
         for method in ["load", "save"] {
-            if !store.bind(py).hasattr(method)? {
+            let callable = store
+                .bind(py)
+                .getattr(method)
+                .is_ok_and(|attr| attr.is_callable());
+            if !callable {
                 return Err(PyValueError::new_err(format!(
-                    "token_store must have a {method}() method"
+                    "token_store must have a callable {method}() method"
                 )));
             }
         }
@@ -515,10 +519,15 @@ fn slot_object(py: Python<'_>, slot: &Mutex<Option<Py<PyAny>>>) -> Option<Py<PyA
 }
 
 /// Maps a Python exception raised by a token store into the kernel error.
-/// The kernel treats a `load` error as a cache miss and logs a `save` error, so
-/// the message only needs to name the failed call.
-fn store_error(call: &str, err: PyErr) -> KError {
-    KError::io().message(format!("OAuth token store {call} failed: {err}"))
+/// The kernel treats a `load` error as a cache miss and logs a `save` error.
+/// Only the exception type is kept: its message may quote the token.
+fn store_error(py: Python<'_>, call: &str, err: PyErr) -> KError {
+    let kind = err
+        .get_type(py)
+        .name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|_| "exception".to_string());
+    KError::io().message(format!("OAuth token store {call} raised {kind}"))
 }
 
 fn call_store_load(
@@ -533,14 +542,14 @@ fn call_store_load(
     let result = store
         .bind(py)
         .call_method1("load", (host, client_id, scopes.to_vec()))
-        .map_err(|e| store_error("load", e))?;
+        .map_err(|e| store_error(py, "load", e))?;
     if result.is_none() {
         return Ok(None);
     }
     result
         .extract::<String>()
         .map(Some)
-        .map_err(|e| store_error("load", e))
+        .map_err(|e| store_error(py, "load", e))
 }
 
 fn call_store_save(
@@ -557,7 +566,7 @@ fn call_store_save(
         .bind(py)
         .call_method1("save", (host, client_id, scopes.to_vec(), token_json))
         .map(drop)
-        .map_err(|e| store_error("save", e))
+        .map_err(|e| store_error(py, "save", e))
 }
 
 /// Parks a Python callable or store object where the kernel's Rust code can
@@ -1277,12 +1286,13 @@ class Store:
         let load_err = rt
             .block_on(store.load("https://h", "cid", &scopes))
             .unwrap_err();
-        assert!(load_err.to_string().contains("load failed"), "{load_err}");
-        assert!(load_err.to_string().contains("load boom"), "{load_err}");
+        assert!(load_err.to_string().contains("load raised"), "{load_err}");
+        // The exception message may quote the token, so it is not kept.
+        assert!(!load_err.to_string().contains("load boom"), "{load_err}");
         let save_err = rt
             .block_on(store.save("https://h", "cid", &scopes, &sample_token()))
             .unwrap_err();
-        assert!(save_err.to_string().contains("save failed"), "{save_err}");
+        assert!(save_err.to_string().contains("save raised"), "{save_err}");
     }
 
     #[test]

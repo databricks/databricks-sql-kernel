@@ -228,9 +228,13 @@ class LoadOnly:
         return None
 
 
+class NonCallableLoad(SaveOnly):
+    load = None
+
+
 @pytest.mark.parametrize(
     "store, missing",
-    [(SaveOnly(), "load"), (LoadOnly(), "save")],
+    [(SaveOnly(), "load"), (LoadOnly(), "save"), (NonCallableLoad(), "load")],
 )
 def test_store_object_must_have_load_and_save(store, missing):
     with pytest.raises(ValueError, match=f"{missing}\\(\\)"):
