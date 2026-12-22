@@ -77,6 +77,9 @@ struct PersistenceHandle {
     /// A stored token still carrying it is one this provider has already
     /// seen, so the token it holds is at least as new.
     last_seen_refresh_token: Arc<std::sync::Mutex<Option<String>>>,
+    /// Set while a store call's thread is running, including after the caller
+    /// stopped waiting for it.
+    call_in_flight: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Leaves out the remembered refresh token.
@@ -96,20 +99,37 @@ impl PersistenceHandle {
     /// keeps its thread until it returns; the thread is not in the runtime's
     /// blocking pool, so it cannot stall runtime shutdown. `None` means it
     /// timed out.
+    ///
+    /// Only one call runs at a time. While a timed-out call is still running,
+    /// later calls fail at once, so a hung store holds one thread rather than
+    /// one per refresh, and a late save cannot overwrite a newer one.
     async fn call<T, F>(&self, call: F) -> Option<Result<T>>
     where
         T: Send + 'static,
         F: FnOnce(Arc<dyn TokenPersistence>) -> BoxFuture<'static, Result<T>> + Send + 'static,
     {
+        use std::sync::atomic::Ordering;
+        if self.call_in_flight.swap(true, Ordering::AcqRel) {
+            return Some(Err(
+                Error::internal().message("a previous OAuth token store call has not returned")
+            ));
+        }
+        let in_flight = Arc::clone(&self.call_in_flight);
         let runtime = RuntimeHandle::current();
         let store = Arc::clone(&self.store);
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let spawned = std::thread::Builder::new()
             .name("kernel-token-store".to_string())
+            .stack_size(crate::util::runtime::runtime_thread_stack_size(
+                crate::util::runtime::ambient_rust_min_stack(),
+            ))
             .spawn(move || {
-                let _ = sender.send(runtime.block_on(call(store)));
+                let result = runtime.block_on(call(store));
+                in_flight.store(false, Ordering::Release);
+                let _ = sender.send(result);
             });
         if let Err(e) = spawned {
+            self.call_in_flight.store(false, Ordering::Release);
             return Some(Err(Error::internal()
                 .message(format!("could not start an OAuth token store call: {e}"))));
         }
@@ -430,6 +450,7 @@ impl AuthorizationCodeProvider {
             store,
             timeout: DEFAULT_TOKEN_STORE_TIMEOUT,
             last_seen_refresh_token: Arc::default(),
+            call_in_flight: Arc::default(),
         });
         // Discover OIDC endpoints (unless token_endpoint is overridden, we still need auth endpoint)
         let endpoints = OidcEndpoints::discover(host, http_client).await?;
@@ -882,6 +903,22 @@ mod tests {
             .expect("Failed to get auth header");
 
         assert_eq!(auth_header, "Bearer refreshed-access-token");
+    }
+
+    #[test]
+    fn persistence_handle_debug_omits_the_remembered_refresh_token() {
+        let handle = PersistenceHandle {
+            store: Arc::new(crate::auth::oauth::persistence::DiskTokenCache::new(
+                "passphrase".to_string(),
+            )),
+            timeout: DEFAULT_TOKEN_STORE_TIMEOUT,
+            last_seen_refresh_token: Arc::new(std::sync::Mutex::new(Some(
+                "distinctive-refresh-value".to_string(),
+            ))),
+            call_in_flight: Arc::default(),
+        };
+        let debug = format!("{handle:?}");
+        assert!(!debug.contains("distinctive-refresh-value"), "{debug}");
     }
 
     /// With persistence disabled there is nothing to load, so an expired token

@@ -147,12 +147,13 @@ The custom store follows the design above, with these changes from review:
 
 - `AuthConfig::with_u2m_token_store(store)` attaches it, so `oauth_u2m(...)`
   is unchanged.
-- Each `load`/`save` runs on a blocking-pool thread under a 30s timeout, so a
-  store that blocks inline (Python GIL, a cgo call) or hangs cannot hang
-  connect or queries.
-- Mid-session, the kernel refreshes with the newer of the stored and in-memory
-  tokens, and uses the held refresh token when the store misses or fails,
-  rather than opening a browser. A fresh token another session saved is reused
+- Each `load`/`save` runs on its own thread under a 30s timeout, so a store
+  that blocks inline (Python GIL, a cgo call) or hangs cannot hang connect or
+  queries. One call runs at a time: while a timed-out call is still running,
+  later calls fail at once (a load is a miss, a save is skipped).
+- Mid-session, the kernel refreshes with the token it holds unless another
+  session has stored one it has not seen, and uses the held refresh token when
+  the store misses or fails, rather than opening a browser. A fresh token another session saved is reused
   instead of refreshing again.
 - `token_from_store_json` accepts the connectors' smaller tokens (expiry from
   the JWT, stale threshold from the token's full lifetime).

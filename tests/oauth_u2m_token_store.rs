@@ -304,6 +304,11 @@ async fn hung_store_load_times_out() {
     let started = std::time::Instant::now();
     assert_eq!(provider.get_auth_header().unwrap(), "Bearer new-access");
     assert!(started.elapsed() < Duration::from_secs(10));
+    // One load when the provider was built, then the hung one. It still holds
+    // its thread, so the save after the refresh is skipped rather than started
+    // on a second thread.
+    assert_eq!(store.loads.load(Ordering::SeqCst), 2);
+    assert_eq!(store.saves.load(Ordering::SeqCst), 0);
 }
 
 /// A store that blocks its thread (rather than awaiting) is bounded by the
