@@ -69,7 +69,7 @@ const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_TOKEN_STORE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The token store a provider loads from and saves to, with its call timeout.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct PersistenceHandle {
     store: Arc<dyn TokenPersistence>,
     timeout: Duration,
@@ -77,6 +77,16 @@ struct PersistenceHandle {
     /// A stored token still carrying it is one this provider has already
     /// seen, so the token it holds is at least as new.
     last_seen_refresh_token: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// Leaves out the remembered refresh token.
+impl std::fmt::Debug for PersistenceHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistenceHandle")
+            .field("store", &self.store)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PersistenceHandle {
@@ -127,9 +137,15 @@ impl PersistenceHandle {
             .unwrap_or(false)
     }
 
-    /// Loads the stored token. An error or timeout is a cache miss, per the
-    /// [`TokenPersistence`] contract.
-    async fn load(&self, host: &str, client_id: &str, scopes: &[String]) -> Option<OAuthToken> {
+    /// Loads the stored token, and whether this provider had already seen its
+    /// refresh token before this load. An error or timeout is a cache miss, per
+    /// the [`TokenPersistence`] contract.
+    async fn load(
+        &self,
+        host: &str,
+        client_id: &str,
+        scopes: &[String],
+    ) -> Option<(OAuthToken, bool)> {
         let (host, client_id, scopes) = (host.to_string(), client_id.to_string(), scopes.to_vec());
         let result = self
             .call(move |store| {
@@ -137,12 +153,11 @@ impl PersistenceHandle {
             })
             .await;
         match result {
-            Some(Ok(token)) => {
-                if let Some(token) = &token {
-                    self.remember_refresh_token(token);
-                }
-                token
-            }
+            Some(Ok(token)) => token.map(|token| {
+                let seen = self.has_seen(&token);
+                self.remember_refresh_token(&token);
+                (token, seen)
+            }),
             Some(Err(e)) => {
                 crate::klog::warn!(
                     "Failed to load OAuth token from store (treating as miss): {}",
@@ -431,7 +446,11 @@ impl AuthorizationCodeProvider {
         // contract a load error is treated as a cache miss (browser flow on
         // first auth), never fatal.
         if let Some(persistence) = &token_persistence {
-            match persistence.load(host, client_id, &scopes).await {
+            match persistence
+                .load(host, client_id, &scopes)
+                .await
+                .map(|(token, _)| token)
+            {
                 Some(cached_token) if cached_token.refresh_token.is_some() => {
                     crate::klog::debug!("Loaded cached token with refresh_token for U2M flow");
                     // Seed the in-memory TokenStore; it will refresh if needed.
@@ -552,10 +571,9 @@ impl AuthProvider for AuthorizationCodeProvider {
                     // missing, stale or expired, so a fresh stored token was
                     // saved by another session sharing the store. Use it
                     // rather than spend the refresh token again.
-                    if let Some(cached_token) = cached_token
-                        .as_ref()
-                        .filter(|t| t.refresh_token.is_some() && !t.is_stale() && !t.is_expired())
-                    {
+                    if let Some((cached_token, _)) = cached_token.as_ref().filter(|(t, _)| {
+                        t.refresh_token.is_some() && !t.is_stale() && !t.is_expired()
+                    }) {
                         crate::klog::debug!("Using a fresh token from the token store");
                         return Ok(cached_token.clone());
                     }
@@ -563,17 +581,12 @@ impl AuthProvider for AuthorizationCodeProvider {
                     // stored a newer one: after a failed save the store still
                     // holds a token this provider has seen, whose refresh token
                     // it may already have rotated.
-                    let stored_is_newer = |stored: &OAuthToken| {
-                        token_persistence.as_ref().is_some_and(|p| !p.has_seen(stored))
-                    };
                     let refresh_token = match (
-                        cached_token.filter(|t| t.refresh_token.is_some()),
+                        cached_token.filter(|(t, _)| t.refresh_token.is_some()),
                         held_token,
                     ) {
-                        (Some(stored), Some(held)) if !stored_is_newer(&stored) => {
-                            held.refresh_token
-                        }
-                        (Some(stored), _) => stored.refresh_token,
+                        (Some((_, true)), Some(held)) => held.refresh_token,
+                        (Some((stored, _)), _) => stored.refresh_token,
                         (None, held) => held.and_then(|t| t.refresh_token),
                     };
                     {

@@ -374,3 +374,32 @@ async fn older_stored_token_with_later_expiry_does_not_override_the_held_one() {
     assert_eq!(provider.get_auth_header().unwrap(), "Bearer first");
     assert_eq!(provider.get_auth_header().unwrap(), "Bearer second");
 }
+
+/// A newer token another session stored mid-session wins over the one this
+/// session holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn newer_token_stored_by_another_session_is_used() {
+    let server = MockServer::start().await;
+    mock_oidc(&server).await;
+    mock_short_refresh(&server, "old-refresh", "first").await;
+    mock_short_refresh(&server, "other-refresh", "third").await;
+    let http_client = http_client();
+    let store = Arc::new(SharedStore::default().seed_expired(&server.uri()));
+
+    let provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer first");
+
+    let other = OAuthToken::new(
+        "other-access".to_string(),
+        "Bearer".to_string(),
+        1,
+        Some("other-refresh".to_string()),
+        scopes(),
+    );
+    store
+        .tokens
+        .lock()
+        .unwrap()
+        .insert(key(&server.uri(), CLIENT_ID, &scopes()), other);
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer third");
+}
