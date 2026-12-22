@@ -488,8 +488,8 @@ fn callback_outcome(
 
 /// The [`TokenPersistence`] the U2M flow sees for a registered callback set.
 ///
-/// The callbacks are synchronous C calls, so they run inline. The kernel drives
-/// every store call on a blocking-pool thread under its timeout, and that task
+/// The callbacks are synchronous C calls, so they run inline. The kernel runs
+/// every store call on a thread of its own under its timeout, and that thread
 /// owns this store, so a callback that outlives the timeout keeps its state alive.
 #[derive(Debug)]
 struct CallbackTokenStore(Arc<U2mTokenStoreCallbacks>);
