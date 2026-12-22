@@ -45,6 +45,7 @@
 //! enabled, they drive real transactions (a Private Preview feature that
 //! requires catalog-managed tables server-side).
 
+use crate::auth::oauth::persistence::{DiskTokenCache, TokenPersistence, U2mTokenStore};
 use crate::auth::{
     AuthProvider, AuthorizationCodeProvider, ClientCredentialsProvider, FederationProvider,
     JwtClientCredentialsProvider, PersonalAccessToken,
@@ -350,6 +351,10 @@ impl Session {
         // reqwest silently ignores the identity for `http://` and sends the
         // bearer credential in cleartext.
         validate_mtls_endpoint_scheme(&config)?;
+        if config.u2m_token_store.is_some() && !matches!(config.auth, AuthConfig::OAuthU2M { .. }) {
+            return Err(Error::invalid_argument()
+                .message("a token store is only supported for OAuth U2M authentication"));
+        }
 
         // Install the tracing subscriber from the caller's LoggingConfig —
         // but ONLY when they explicitly configured a filter or a
@@ -442,8 +447,13 @@ impl Session {
 
         // 2. Auth provider — async because OAuth flows hit the OIDC
         //    discovery endpoint.
-        let auth_provider: Arc<dyn AuthProvider> =
-            build_auth_provider(&mut config.auth, &host, &http_client).await?;
+        let auth_provider: Arc<dyn AuthProvider> = build_auth_provider(
+            &mut config.auth,
+            config.u2m_token_store.take().map(U2mTokenStore::into_inner),
+            &host,
+            &http_client,
+        )
+        .await?;
         http_client.set_auth_provider(Arc::clone(&auth_provider));
         // Authenticate before the feature-flag prefetch, which swallows its
         // errors: otherwise a failed token request is sent again by
@@ -911,6 +921,7 @@ pub struct SessionBuilder {
     session_conf: HashMap<String, String>,
     geospatial_result_representation: Option<GeospatialResultRepresentation>,
     transport: Option<TransportMode>,
+    u2m_token_store: Option<U2mTokenStore>,
     /// Sentinel for [`SessionBuilder::http_path`] parse failures.
     /// Defers the error to `open()` so the builder API stays
     /// infallible (matching the rest of its setters).
@@ -960,6 +971,15 @@ impl SessionBuilder {
     /// Required: how to authenticate.
     pub fn auth(mut self, auth: AuthConfig) -> Self {
         self.auth = Some(auth);
+        self
+    }
+
+    /// Keep U2M OAuth tokens in `store` instead of the built-in encrypted
+    /// disk cache. Only [`AuthConfig::OAuthU2M`] uses it: `open()` fails with
+    /// `InvalidArgument` for any other auth mode. See
+    /// [`SessionConfig::u2m_token_store`].
+    pub fn u2m_token_store(mut self, store: Arc<dyn TokenPersistence>) -> Self {
+        self.u2m_token_store = Some(U2mTokenStore::new(store));
         self
     }
 
@@ -1115,6 +1135,7 @@ impl SessionBuilder {
             logging: self.logging.unwrap_or_default(),
             telemetry: self.telemetry.unwrap_or_default(),
             transport: self.transport,
+            u2m_token_store: self.u2m_token_store,
         };
         Session::open(config).await
     }
@@ -1527,6 +1548,7 @@ fn resolve_u2m_bundle(
 /// workspace URL — used for OIDC discovery on M2M / U2M flows.
 async fn build_auth_provider(
     auth: &mut AuthConfig,
+    u2m_token_store: Option<Arc<dyn TokenPersistence>>,
     host: &str,
     http_client: &Arc<DatabricksHttpClient>,
 ) -> Result<Arc<dyn AuthProvider>> {
@@ -1564,7 +1586,7 @@ async fn build_auth_provider(
     // mandatory OIDC token exchange (BYOT federation). The wrapper is a no-op
     // for non-JWT and same-host-issuer tokens, so it is safe to apply
     // unconditionally across PAT / M2M / U2M. See `auth::oauth::federation`.
-    let base = build_base_auth_provider(auth, host, http_client).await?;
+    let base = build_base_auth_provider(auth, u2m_token_store, host, http_client).await?;
     let provider = FederationProvider::new(
         base,
         host,
@@ -1579,6 +1601,7 @@ async fn build_auth_provider(
 /// before token-federation wrapping.
 async fn build_base_auth_provider(
     auth: &AuthConfig,
+    u2m_token_store: Option<Arc<dyn TokenPersistence>>,
     host: &str,
     http_client: &Arc<DatabricksHttpClient>,
 ) -> Result<Arc<dyn AuthProvider>> {
@@ -1637,16 +1660,19 @@ async fn build_base_auth_provider(
                 scopes.as_deref(),
             );
             let timeout = callback_timeout.unwrap_or_else(|| Duration::from_secs(120));
-            // `Some(passphrase)` enables the on-disk cache, `None` disables
-            // it. When the cache is on but the caller supplied no passphrase,
-            // `resolve` substitutes a machine-local derived one rather than
-            // failing or writing plaintext — see `TokenCacheConfig`.
-            let cache_policy = token_cache
-                .clone()
-                .unwrap_or_default()
-                .resolve()
-                .map(|p| p.into_owned());
-            let provider = AuthorizationCodeProvider::new_with_full_config(
+            // A caller-supplied token store wins outright; otherwise derive
+            // the built-in encrypted disk cache from the `token_cache` policy.
+            // `resolve()` returns `Some(passphrase)` when caching is enabled
+            // (substituting a machine-local derived key when the caller gave
+            // none, rather than failing or writing plaintext — see
+            // `TokenCacheConfig`) and `None` to disable persistence entirely.
+            let token_persistence: Option<Arc<dyn TokenPersistence>> =
+                u2m_token_store.or_else(|| {
+                    token_cache.clone().unwrap_or_default().resolve().map(|p| {
+                        Arc::new(DiskTokenCache::new(p.into_owned())) as Arc<dyn TokenPersistence>
+                    })
+                });
+            let provider = AuthorizationCodeProvider::new_with_token_store(
                 host,
                 &client_id,
                 http_client,
@@ -1654,7 +1680,7 @@ async fn build_base_auth_provider(
                 callback_ports,
                 timeout,
                 token_url_override.clone(),
-                cache_policy,
+                token_persistence,
             )
             .await?;
             Ok(Arc::new(provider))
@@ -1765,6 +1791,7 @@ mod mtls_endpoint_tests {
             logging: LoggingConfig::default(),
             telemetry: TelemetryConfig::default(),
             transport: None,
+            u2m_token_store: None,
         }
     }
 
@@ -1928,6 +1955,7 @@ mod retry_config_tests {
             logging: Default::default(),
             telemetry: Default::default(),
             transport: None,
+            u2m_token_store: None,
         }
     }
 
@@ -4313,6 +4341,7 @@ mod revocation_open_tests {
             logging: LoggingConfig::default(),
             telemetry: TelemetryConfig::default(),
             transport: None,
+            u2m_token_store: None,
         };
         let error = Session::open(config)
             .await
@@ -4322,6 +4351,93 @@ mod revocation_open_tests {
             error
                 .message
                 .contains("TLS certificate revocation checking"),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[cfg(test)]
+mod token_store_tests {
+    use super::*;
+    use crate::auth::oauth::persistence::TokenPersistence;
+    use crate::auth::oauth::OAuthToken;
+    use crate::client::http::HttpClientConfig;
+    use crate::config::TokenCacheConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[derive(Debug, Default)]
+    struct CountingStore {
+        loads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl TokenPersistence for CountingStore {
+        async fn load(&self, _: &str, _: &str, _: &[String]) -> Result<Option<OAuthToken>> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        async fn save(&self, _: &str, _: &str, _: &[String], _: &OAuthToken) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An attached store is consulted even when the disk cache is enabled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn u2m_token_store_replaces_the_disk_cache() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/oidc/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "authorization_endpoint": format!("{}/oidc/v1/authorize", server.uri()),
+                "token_endpoint": format!("{}/oidc/v1/token", server.uri()),
+            })))
+            .mount(&server)
+            .await;
+        let store = Arc::new(CountingStore::default());
+        let auth = AuthConfig::oauth_u2m(
+            Some("client".to_string()),
+            None,
+            None,
+            None,
+            None,
+            Some(TokenCacheConfig {
+                enabled: true,
+                passphrase: Some("passphrase".to_string()),
+            }),
+            None,
+        );
+        let http_client = Arc::new(
+            DatabricksHttpClient::with_default_retry(HttpClientConfig::default()).unwrap(),
+        );
+
+        let store_arg: Arc<dyn TokenPersistence> = store.clone();
+        build_base_auth_provider(&auth, Some(store_arg), &server.uri(), &http_client)
+            .await
+            .unwrap();
+        assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+    }
+
+    /// Only U2M uses a token store, so any other auth mode is refused before
+    /// the session makes a request.
+    #[tokio::test]
+    async fn u2m_token_store_is_refused_for_other_auth_modes() {
+        let error = Session::builder()
+            .connection(ConnectionConfig::new(
+                "https://workspace.invalid",
+                "test_wh",
+            ))
+            .auth(AuthConfig::pat(Some("dapi-test".to_string()), None).unwrap())
+            .u2m_token_store(Arc::new(CountingStore::default()))
+            .open()
+            .await
+            .expect_err("a token store needs U2M");
+        assert_eq!(error.code, crate::kernel_error::ErrorCode::InvalidArgument);
+        assert!(
+            error.message.contains("only supported for OAuth U2M"),
             "{}",
             error.message
         );

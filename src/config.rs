@@ -555,6 +555,7 @@ pub enum AuthConfig {
         callback_timeout: Option<std::time::Duration>,
         /// On-disk token-cache policy. `None` → [`TokenCacheConfig::default`]
         /// (enabled, which then requires a passphrase — see that type).
+        /// Ignored when [`SessionConfig::u2m_token_store`] is set.
         token_cache: Option<TokenCacheConfig>,
         /// SP-wide Workload Identity Federation client id. `None` selects
         /// BYOT / account-wide WIF behavior when token exchange is needed.
@@ -1967,6 +1968,13 @@ pub struct SessionConfig {
 
     /// `None` = kernel picks the default (`SeaRest` today).
     pub transport: Option<TransportMode>,
+
+    /// Caller-supplied store for U2M OAuth tokens, replacing the built-in
+    /// encrypted disk cache (the [`AuthConfig::OAuthU2M`] `token_cache`
+    /// policy is then ignored). Only U2M uses it: opening with another auth
+    /// mode fails with `InvalidArgument`. See
+    /// [`crate::auth::oauth::persistence`].
+    pub u2m_token_store: Option<crate::auth::oauth::persistence::U2mTokenStore>,
 }
 
 #[cfg(test)]

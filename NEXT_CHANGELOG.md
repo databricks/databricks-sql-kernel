@@ -11,6 +11,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- Pluggable OAuth U2M token store: implement `TokenPersistence` and attach it with `SessionBuilder::u2m_token_store` (`SessionConfig::u2m_token_store`) to load and save U2M tokens in your own store (keychain, database) instead of the built-in encrypted disk cache. `token_to_store_json` / `token_from_store_json` define the token JSON bindings exchange with such stores.
 - Kerberos (`Proxy-Authorization: Negotiate`) authentication to HTTP proxies via `ProxyConfig::auth` and the C ABI setter `kernel_session_config_set_proxy_negotiate`, behind the non-default cargo feature `proxy-negotiate`. Each new proxy connection gets a fresh token.
 - **C ABI:** Added `kernel_set_call_context` and the context-aware
   `KernelAuthHeadersContextCallback` and `kernel_session_config_set_auth_external_with_context`
@@ -45,6 +46,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Fixed
 
+- OAuth U2M: when a token expires mid-session and no cached token can be loaded (the disk cache is disabled, misses, or fails), the kernel refreshes with the refresh token it already holds instead of starting a new browser login. A fresh token another process already saved to the shared cache is reused instead of refreshing again.
 - Metadata calls close their server statements when they fail after the
   statement starts or when they are abandoned, including wildcard fan-out
   siblings, primary-keys namespace lookups, and requests still in flight. This
