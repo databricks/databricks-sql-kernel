@@ -172,3 +172,16 @@ test('token-store callbacks must be supplied together', async () => {
     assert.equal(sqlRequests.length, 0);
   });
 });
+
+test('token-store callbacks cannot be combined with the token cache', async () => {
+  await withMockServer(async ({ options, sqlRequests }) => {
+    await assert.rejects(
+      openSession({ ...options, tokenCacheEnabled: true }, undefined, async () => null, async () => {}),
+      (error) => {
+        assert.match(error.message, /replace the token cache/);
+        return true;
+      },
+    );
+    assert.equal(sqlRequests.length, 0);
+  });
+});

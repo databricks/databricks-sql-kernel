@@ -170,10 +170,11 @@ fn decode_loaded(json: Option<String>) -> KernelResult<Option<OAuthToken>> {
     json.as_deref().map(token_from_store_json).transpose()
 }
 
-/// Surfaces a JS rejection to the kernel. The kernel logs and swallows store
-/// errors, so the message is for diagnostics only.
+/// Surfaces a JS rejection to the kernel, which logs and swallows store
+/// errors. The rejection reason is dropped: it may quote the token or a
+/// credentialed store URL.
 fn callback_error(e: napi::Error) -> KernelError {
-    KernelError::internal().message(format!("OAuth token store callback failed: {}", e.reason))
+    KernelError::internal().message(format!("OAuth token store callback failed ({})", e.status))
 }
 
 #[cfg(test)]
@@ -276,6 +277,12 @@ mod tests {
     #[test]
     fn decode_loaded_rejects_malformed_json() {
         assert!(decode_loaded(Some("{not json".to_string())).is_err());
+    }
+
+    #[test]
+    fn callback_error_does_not_carry_the_rejection_reason() {
+        let err = callback_error(napi::Error::from_reason("refresh_token=secret-value"));
+        assert!(!err.to_string().contains("secret-value"), "{err}");
     }
 
     #[test]

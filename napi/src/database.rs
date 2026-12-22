@@ -959,6 +959,19 @@ pub async fn open_session(
         // Resolve auth before the builder moves `host_name` / `http_path`
         // out of `options` (validation can fail fast, before any network).
         let token_store = TokenStore::from_callbacks(token_load, token_save)?;
+        // A store replaces the disk cache, so asking for the cache as well is
+        // contradictory rather than something to ignore silently.
+        if token_store.is_some()
+            && (options.token_cache_enabled == Some(true)
+                || options.token_cache_passphrase.is_some())
+        {
+            return Err(napi_err_from_kernel(
+                KernelError::invalid_argument().message(
+                    "tokenLoad and tokenSave replace the token cache; do not also set \
+                 tokenCacheEnabled or tokenCachePassphrase",
+                ),
+            ));
+        }
         let mut auth_config = resolve_auth_config(&options, header_provider)?;
         if let Some(store) = token_store {
             auth_config = attach_token_store(auth_config, store)?;
