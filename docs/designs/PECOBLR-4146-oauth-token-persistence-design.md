@@ -145,8 +145,10 @@ plus a named requirement, is the gate before it ships.
 
 The custom store follows the design above, with these changes from review:
 
-- `AuthConfig::with_u2m_token_store(store)` attaches it, so `oauth_u2m(...)`
-  is unchanged.
+- `SessionBuilder::u2m_token_store(store)` attaches it, as an optional
+  `SessionConfig` field, so `AuthConfig` is unchanged and the change is
+  additive. Opening a non-U2M session with a store fails with
+  `InvalidArgument`.
 - Each `load`/`save` runs on its own thread under a 30s timeout, so a store
   that blocks inline (Python GIL, a cgo call) or hangs cannot hang connect or
   queries. One call runs at a time: while a timed-out call is still running,

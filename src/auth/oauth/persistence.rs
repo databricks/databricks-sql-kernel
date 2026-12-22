@@ -18,8 +18,8 @@
 //! restarts. By default that is an encrypted on-disk cache ([`DiskTokenCache`],
 //! under `~/.config/databricks-sql-kernel/oauth/`), but a caller can inject any
 //! [`TokenPersistence`] — a database, an OS keychain, an in-memory store — via
-//! the `token_store` field of
-//! [`AuthConfig::OAuthU2M`](crate::config::AuthConfig). This is the kernel-side
+//! [`SessionBuilder::u2m_token_store`](crate::SessionBuilder::u2m_token_store)
+//! ([`SessionConfig::u2m_token_store`](crate::config::SessionConfig)). This is the kernel-side
 //! contract the driver bindings map their `OAuthPersistence` (Node) /
 //! `experimental_oauth_persistence` (Python) objects onto.
 

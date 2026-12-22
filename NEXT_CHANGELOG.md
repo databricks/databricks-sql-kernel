@@ -11,7 +11,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
-- Pluggable OAuth U2M token store: implement `TokenPersistence` and attach it with `AuthConfig::with_u2m_token_store` to load and save U2M tokens in your own store (keychain, database) instead of the built-in encrypted disk cache. `token_to_store_json` / `token_from_store_json` define the token JSON bindings exchange with such stores.
+- Pluggable OAuth U2M token store: implement `TokenPersistence` and attach it with `SessionBuilder::u2m_token_store` (`SessionConfig::u2m_token_store`) to load and save U2M tokens in your own store (keychain, database) instead of the built-in encrypted disk cache. `token_to_store_json` / `token_from_store_json` define the token JSON bindings exchange with such stores.
 - Kerberos (`Proxy-Authorization: Negotiate`) authentication to HTTP proxies via `ProxyConfig::auth` and the C ABI setter `kernel_session_config_set_proxy_negotiate`, behind the non-default cargo feature `proxy-negotiate`. Each new proxy connection gets a fresh token.
 - **C ABI:** Added `kernel_set_call_context` and the context-aware
   `KernelAuthHeadersContextCallback` and `kernel_session_config_set_auth_external_with_context`
@@ -29,7 +29,6 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
-- **Breaking (Rust API):** `AuthConfig::OAuthU2M` has a new `token_store` field and is now `#[non_exhaustive]`: build it with `AuthConfig::oauth_u2m(...)` (unchanged) and match it with `..`. Later U2M options will then not be breaking changes.
 - Federation exchange now occurs on the first authenticated request rather than
   during preflight. Synchronous federation returns an error rather than skipping
   exchange when a current-thread runtime cannot drive it; use async headers there.

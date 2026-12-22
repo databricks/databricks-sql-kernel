@@ -527,10 +527,6 @@ pub enum AuthConfig {
     /// free `redirect_ports` candidate, opens the user's browser to
     /// the workspace's authorize endpoint, and exchanges the returned
     /// code for a token.
-    ///
-    /// `#[non_exhaustive]`: build it with [`AuthConfig::oauth_u2m`], and match
-    /// it with `..`, so new options are not breaking changes.
-    #[non_exhaustive]
     OAuthU2M {
         /// OAuth client ID. `None` → `"databricks-sql-connector"` (the
         /// default OAuth app, shared by the Node and Go drivers).
@@ -559,17 +555,8 @@ pub enum AuthConfig {
         callback_timeout: Option<std::time::Duration>,
         /// On-disk token-cache policy. `None` → [`TokenCacheConfig::default`]
         /// (enabled, which then requires a passphrase — see that type).
-        /// Ignored when `token_store` is `Some` (a caller store fully
-        /// replaces the built-in disk cache).
+        /// Ignored when [`SessionConfig::u2m_token_store`] is set.
         token_cache: Option<TokenCacheConfig>,
-        /// Caller-supplied token store. When `Some`, it fully overrides the
-        /// built-in [`token_cache`](Self::OAuthU2M::token_cache) disk policy:
-        /// the kernel calls it to load/persist the U2M token instead of the
-        /// encrypted disk cache. `None` → use the `token_cache` policy. This is
-        /// the injection point the bindings map their `OAuthPersistence` /
-        /// `experimental_oauth_persistence` objects onto. See
-        /// [`crate::auth::oauth::persistence`].
-        token_store: Option<std::sync::Arc<dyn crate::auth::oauth::persistence::TokenPersistence>>,
         /// SP-wide Workload Identity Federation client id. `None` selects
         /// BYOT / account-wide WIF behavior when token exchange is needed.
         identity_federation_client_id: Option<String>,
@@ -749,28 +736,7 @@ impl AuthConfig {
             token_url_override,
             callback_timeout,
             token_cache,
-            token_store: None,
             identity_federation_client_id,
-        }
-    }
-
-    /// Attach a caller-supplied U2M token store, which then replaces the
-    /// built-in disk cache (the `token_cache` policy is ignored).
-    ///
-    /// Fails with `InvalidArgument` for any auth mode other than
-    /// [`AuthConfig::OAuthU2M`]: only the U2M flow has a refresh token to
-    /// persist.
-    pub fn with_u2m_token_store(
-        mut self,
-        store: std::sync::Arc<dyn crate::auth::oauth::persistence::TokenPersistence>,
-    ) -> crate::kernel_error::Result<Self> {
-        match &mut self {
-            AuthConfig::OAuthU2M { token_store, .. } => {
-                *token_store = Some(store);
-                Ok(self)
-            }
-            _ => Err(crate::kernel_error::Error::invalid_argument()
-                .message("a token store is only supported for OAuth U2M authentication")),
         }
     }
 
@@ -2002,6 +1968,14 @@ pub struct SessionConfig {
 
     /// `None` = kernel picks the default (`SeaRest` today).
     pub transport: Option<TransportMode>,
+
+    /// Caller-supplied store for U2M OAuth tokens, replacing the built-in
+    /// encrypted disk cache (the [`AuthConfig::OAuthU2M`] `token_cache`
+    /// policy is then ignored). Only U2M uses it: opening with another auth
+    /// mode fails with `InvalidArgument`. See
+    /// [`crate::auth::oauth::persistence`].
+    pub u2m_token_store:
+        Option<std::sync::Arc<dyn crate::auth::oauth::persistence::TokenPersistence>>,
 }
 
 #[cfg(test)]
@@ -2351,51 +2325,6 @@ mod tests {
         );
     }
 
-    #[derive(Debug)]
-    struct NoopStore;
-
-    #[async_trait::async_trait]
-    impl crate::auth::oauth::persistence::TokenPersistence for NoopStore {
-        async fn load(
-            &self,
-            _: &str,
-            _: &str,
-            _: &[String],
-        ) -> crate::Result<Option<crate::auth::oauth::OAuthToken>> {
-            Ok(None)
-        }
-
-        async fn save(
-            &self,
-            _: &str,
-            _: &str,
-            _: &[String],
-            _: &crate::auth::oauth::OAuthToken,
-        ) -> crate::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn token_store_attaches_only_to_u2m() {
-        let u2m = AuthConfig::oauth_u2m(None, None, None, None, None, None, None)
-            .with_u2m_token_store(std::sync::Arc::new(NoopStore))
-            .unwrap();
-        assert!(matches!(
-            u2m,
-            AuthConfig::OAuthU2M {
-                token_store: Some(_),
-                ..
-            }
-        ));
-
-        let err = AuthConfig::pat(Some("dapi".to_string()), None)
-            .unwrap()
-            .with_u2m_token_store(std::sync::Arc::new(NoopStore))
-            .unwrap_err();
-        assert_eq!(err.code, crate::ErrorCode::InvalidArgument);
-    }
-
     #[test]
     fn oauth_u2m_none_ports_stays_none() {
         // No ports supplied → redirect_ports is None (session fills the default).
@@ -2448,7 +2377,6 @@ mod tests {
                 token_url_override: None,
                 callback_timeout: None,
                 token_cache: None,
-                token_store: None,
                 identity_federation_client_id: Some("federation-client".to_string()),
             },
         ];
