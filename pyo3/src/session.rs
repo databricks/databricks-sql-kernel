@@ -21,7 +21,8 @@
 //! pyclass alive longer than the user keeps a reference.
 
 use crate::auth::{
-    build_auth_config, build_external_auth_config, owned_callable, OAuthParams, ProviderLink,
+    build_auth_config, build_external_auth_config, build_token_store, owned_callable, OAuthParams,
+    ProviderLink,
 };
 use crate::executed_async::ExecutedAsyncStatement;
 use crate::metadata::Metadata;
@@ -409,6 +410,16 @@ impl Session {
     ///   (optional `client_id`, `redirect_ports`, `oauth_scopes`,
     ///   `token_url`, `oauth_callback_timeout_secs`).
     ///
+    /// `token_store` (U2M only) is an object with
+    /// `load(host, client_id, scopes) -> Optional[str]` and
+    /// `save(host, client_id, scopes, token_json) -> None`. The kernel passes
+    /// its token as a JSON string and reads the same format back, so a store
+    /// may keep the string as-is. `load` runs before any browser login and
+    /// before each refresh; `save` runs after each login or refresh. It
+    /// replaces the on-disk cache. An exception from `load` is a cache miss,
+    /// and one from `save` is logged; neither fails the connection. Any other
+    /// `auth_type` (or `external`) with `token_store` raises `ValueError`.
+    ///
     /// - `"external"`: `header_provider`, a callable returning the request
     ///   headers (`dict[str, str]`, usually `{"Authorization": ...}`). It is
     ///   called once per authenticated request with no kernel caching, and
@@ -511,6 +522,7 @@ impl Session {
         azure_workspace_resource_id=None,
         token_cache_enabled=None,
         token_cache_passphrase=None,
+        token_store=None,
         tls_ca_cert=None,
         tls_skip_verify=false,
         tls_skip_hostname_verify=false,
@@ -584,6 +596,8 @@ impl Session {
         // default (enabled). `False` disables on-disk persistence.
         token_cache_enabled: Option<bool>,
         token_cache_passphrase: Option<String>,
+        // Caller U2M token store (`load`/`save` object); replaces the disk cache.
+        token_store: Option<Py<PyAny>>,
         tls_ca_cert: Option<Vec<u8>>,
         tls_skip_verify: bool,
         tls_skip_hostname_verify: bool,
@@ -684,6 +698,7 @@ impl Session {
                 ),
                 ("token_cache_enabled", token_cache_enabled.is_some()),
                 ("token_cache_passphrase", token_cache_passphrase.is_some()),
+                ("token_store", token_store.is_some()),
             ]
             .into_iter()
             .filter_map(|(name, present)| present.then_some(name))
@@ -695,6 +710,13 @@ impl Session {
                 )));
             }
         }
+        let (token_store, store_link) = match token_store {
+            Some(store) => {
+                let (store, link) = build_token_store(store)?;
+                (Some(store), link)
+            }
+            None => (None, ProviderLink::default()),
+        };
         let oauth = OAuthParams {
             client_id,
             client_secret,
@@ -713,6 +735,7 @@ impl Session {
             azure_workspace_resource_id,
             token_cache_enabled,
             token_cache_passphrase,
+            token_store: token_store.clone(),
         };
         let (auth_config, mut header_provider) =
             match (resolved_auth_type.as_str(), header_provider) {
@@ -752,6 +775,7 @@ impl Session {
         let (proxy_config, negotiate_link) =
             build_proxy_config(proxy_url, proxy_bypass_hosts, proxy_negotiate_token)?;
         header_provider.absorb(negotiate_link);
+        header_provider.absorb(store_link);
 
         // Build an HttpConfig only when the caller tuned the request timeout,
         // retry/backoff, or supplied custom headers; otherwise leave the
@@ -828,6 +852,9 @@ impl Session {
             let mut builder = KSession::builder()
                 .connection(connection_config(host, &http_path, port)?)
                 .auth(auth_config);
+            if let Some(store) = token_store {
+                builder = builder.u2m_token_store(store);
+            }
             if let Some(tls) = tls_config {
                 builder = builder.tls(tls);
             }

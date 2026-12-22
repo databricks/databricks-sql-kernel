@@ -14,6 +14,7 @@ changes go in the root `NEXT_CHANGELOG.md`.
 ### Added
 
 - `Session` accepts `proxy_url`, `proxy_bypass_hosts` and `proxy_negotiate_token` (a callable returning a Kerberos token as `bytes`) to authenticate to an HTTP proxy with `Proxy-Authorization: Negotiate`. The wheel links no GSSAPI library.
+- `Session(auth_type="oauth-u2m", token_store=...)` keeps U2M OAuth tokens in a caller object with `load(host, client_id, scopes) -> Optional[str]` and `save(host, client_id, scopes, token_json)`, replacing the on-disk token cache. Any other `auth_type` with `token_store` raises `ValueError`.
 
 ### Changed
 

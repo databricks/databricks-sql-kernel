@@ -82,6 +82,7 @@ def test_external_auth_type_requires_a_callable_header_provider():
         ("azure_workspace_resource_id", "workspace"),
         ("token_cache_enabled", False),
         ("token_cache_passphrase", "passphrase"),
+        ("token_store", "store"),
     ],
 )
 def test_external_auth_rejects_other_auth_options(name, value):
