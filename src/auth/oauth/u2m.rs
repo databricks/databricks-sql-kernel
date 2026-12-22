@@ -73,13 +73,19 @@ const DEFAULT_TOKEN_STORE_TIMEOUT: Duration = Duration::from_secs(30);
 struct PersistenceHandle {
     store: Arc<dyn TokenPersistence>,
     timeout: Duration,
+    /// The refresh token this provider last read from or wrote to the store.
+    /// A stored token still carrying it is one this provider has already
+    /// seen, so the token it holds is at least as new.
+    last_seen_refresh_token: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl PersistenceHandle {
-    /// Runs one store call on a blocking-pool thread, bounded by the timeout.
-    /// Binding stores may block inline (taking the Python GIL, a cgo call),
-    /// which a timeout on the future alone could not interrupt. A call that
-    /// times out keeps its thread until it returns. `None` means it timed out.
+    /// Runs one store call on its own thread, bounded by the timeout. Binding
+    /// stores may block inline (taking the Python GIL, a cgo call), which a
+    /// timeout on the future alone could not interrupt. A call that times out
+    /// keeps its thread until it returns; the thread is not in the runtime's
+    /// blocking pool, so it cannot stall runtime shutdown. `None` means it
+    /// timed out.
     async fn call<T, F>(&self, call: F) -> Option<Result<T>>
     where
         T: Send + 'static,
@@ -87,14 +93,38 @@ impl PersistenceHandle {
     {
         let runtime = RuntimeHandle::current();
         let store = Arc::clone(&self.store);
-        let task = tokio::task::spawn_blocking(move || runtime.block_on(call(store)));
-        match tokio::time::timeout(self.timeout, task).await {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("kernel-token-store".to_string())
+            .spawn(move || {
+                let _ = sender.send(runtime.block_on(call(store)));
+            });
+        if let Err(e) = spawned {
+            return Some(Err(Error::internal()
+                .message(format!("could not start an OAuth token store call: {e}"))));
+        }
+        match tokio::time::timeout(self.timeout, receiver).await {
             Ok(Ok(result)) => Some(result),
-            Ok(Err(join_error)) => Some(Err(
-                Error::internal().message(format!("OAuth token store call failed: {join_error}"))
+            Ok(Err(_)) => Some(Err(
+                Error::internal().message("OAuth token store call ended without a result")
             )),
             Err(_) => None,
         }
+    }
+
+    fn remember_refresh_token(&self, token: &OAuthToken) {
+        if let Ok(mut seen) = self.last_seen_refresh_token.lock() {
+            seen.clone_from(&token.refresh_token);
+        }
+    }
+
+    /// Whether `stored` still carries the refresh token this provider last
+    /// read or wrote, so no other session has replaced it since.
+    fn has_seen(&self, stored: &OAuthToken) -> bool {
+        self.last_seen_refresh_token
+            .lock()
+            .map(|seen| stored.refresh_token.is_some() && *seen == stored.refresh_token)
+            .unwrap_or(false)
     }
 
     /// Loads the stored token. An error or timeout is a cache miss, per the
@@ -107,7 +137,12 @@ impl PersistenceHandle {
             })
             .await;
         match result {
-            Some(Ok(token)) => token,
+            Some(Ok(token)) => {
+                if let Some(token) = &token {
+                    self.remember_refresh_token(token);
+                }
+                token
+            }
             Some(Err(e)) => {
                 crate::klog::warn!(
                     "Failed to load OAuth token from store (treating as miss): {}",
@@ -126,14 +161,14 @@ impl PersistenceHandle {
     /// write must not fail an otherwise successful authentication.
     async fn save(&self, host: &str, client_id: &str, scopes: &[String], token: &OAuthToken) {
         let (host, client_id, scopes) = (host.to_string(), client_id.to_string(), scopes.to_vec());
-        let token = token.clone();
+        let saved = token.clone();
         let result = self
             .call(move |store| {
-                Box::pin(async move { store.save(&host, &client_id, &scopes, &token).await })
+                Box::pin(async move { store.save(&host, &client_id, &scopes, &saved).await })
             })
             .await;
         match result {
-            Some(Ok(())) => {}
+            Some(Ok(())) => self.remember_refresh_token(token),
             Some(Err(e)) => crate::klog::warn!("Failed to save OAuth token to store: {}", e),
             None => crate::klog::warn!("OAuth token store save timed out"),
         }
@@ -379,6 +414,7 @@ impl AuthorizationCodeProvider {
         let token_persistence = token_persistence.map(|store| PersistenceHandle {
             store,
             timeout: DEFAULT_TOKEN_STORE_TIMEOUT,
+            last_seen_refresh_token: Arc::default(),
         });
         // Discover OIDC endpoints (unless token_endpoint is overridden, we still need auth endpoint)
         let endpoints = OidcEndpoints::discover(host, http_client).await?;
@@ -523,14 +559,18 @@ impl AuthProvider for AuthorizationCodeProvider {
                         crate::klog::debug!("Using a fresh token from the token store");
                         return Ok(cached_token.clone());
                     }
-                    // Refresh with the newer of the stored and held tokens: after a
-                    // failed save the store may still hold an older, already
-                    // rotated refresh token.
+                    // Refresh with the held token unless another session has
+                    // stored a newer one: after a failed save the store still
+                    // holds a token this provider has seen, whose refresh token
+                    // it may already have rotated.
+                    let stored_is_newer = |stored: &OAuthToken| {
+                        token_persistence.as_ref().is_some_and(|p| !p.has_seen(stored))
+                    };
                     let refresh_token = match (
                         cached_token.filter(|t| t.refresh_token.is_some()),
                         held_token,
                     ) {
-                        (Some(stored), Some(held)) if held.expires_at >= stored.expires_at => {
+                        (Some(stored), Some(held)) if !stored_is_newer(&stored) => {
                             held.refresh_token
                         }
                         (Some(stored), _) => stored.refresh_token,
@@ -829,6 +869,58 @@ mod tests {
             .expect("Failed to get auth header");
 
         assert_eq!(auth_header, "Bearer refreshed-access-token");
+    }
+
+    /// With persistence disabled there is nothing to load, so an expired token
+    /// refreshes with the refresh token the provider holds (the browser flow
+    /// would time out and fail the request).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_token_refreshes_without_a_store() {
+        let mock_server = MockServer::start().await;
+        mock_oidc_discovery(&mock_server).await;
+        Mock::given(method("POST"))
+            .and(path("/oidc/v1/token"))
+            .and(body_string_contains("refresh_token=held-refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "refreshed",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "next-refresh",
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let http_client = Arc::new(
+            DatabricksHttpClient::with_default_retry(HttpClientConfig::default())
+                .expect("Failed to create HTTP client"),
+        );
+        let scopes = vec!["all-apis".to_string(), "offline_access".to_string()];
+        let mut provider = AuthorizationCodeProvider::new_with_token_store(
+            &mock_server.uri(),
+            "test-client-id",
+            &http_client,
+            scopes.clone(),
+            vec![0],
+            Duration::from_secs(1),
+            None,
+            None,
+        )
+        .await
+        .expect("Failed to create provider");
+        provider.suppress_browser();
+        let held = OAuthToken::new(
+            "held".to_string(),
+            "Bearer".to_string(),
+            1,
+            Some("held-refresh".to_string()),
+            scopes,
+        );
+        provider
+            .token_store
+            .get_or_refresh(move || Ok(held))
+            .unwrap();
+
+        assert_eq!(provider.get_auth_header().unwrap(), "Bearer refreshed");
     }
 
     #[tokio::test(flavor = "multi_thread")]

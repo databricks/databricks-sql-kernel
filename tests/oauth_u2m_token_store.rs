@@ -102,10 +102,16 @@ impl TokenPersistence for SharedStore {
 impl SharedStore {
     /// Seeds the token a previous session saved: expired, with a refresh token.
     fn seed_expired(self, host: &str) -> Self {
+        self.seed_expiring_in(host, 1)
+    }
+
+    /// Seeds an expired token (inside the 40s expiry buffer) that expires
+    /// `seconds` from now.
+    fn seed_expiring_in(self, host: &str, seconds: i64) -> Self {
         let token = OAuthToken::new(
             "old-access".to_string(),
             "Bearer".to_string(),
-            1,
+            seconds,
             Some("old-refresh".to_string()),
             scopes(),
         );
@@ -339,6 +345,29 @@ async fn older_stored_token_does_not_override_the_held_one() {
             ..Default::default()
         }
         .seed_expired(&server.uri()),
+    );
+
+    let provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer first");
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer second");
+}
+
+/// The same, when the older stored token expires later than the token the
+/// session refreshed into: expiry says nothing about which refresh token is
+/// newer.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_stored_token_with_later_expiry_does_not_override_the_held_one() {
+    let server = MockServer::start().await;
+    mock_oidc(&server).await;
+    mock_short_refresh(&server, "old-refresh", "first").await;
+    mock_short_refresh(&server, "first-refresh", "second").await;
+    let http_client = http_client();
+    let store = Arc::new(
+        SharedStore {
+            fail_saves: true,
+            ..Default::default()
+        }
+        .seed_expiring_in(&server.uri(), 30),
     );
 
     let provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;

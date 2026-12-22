@@ -105,7 +105,14 @@ pub fn token_from_store_json(json: &str) -> Result<OAuthToken> {
     }
 
     let stored: StoredToken = serde_json::from_str(json).map_err(|e| {
-        Error::invalid_argument().message(format!("token store returned malformed token JSON: {e}"))
+        // Only the error's category and position: serde's message can quote
+        // the offending value, which may be a token.
+        Error::invalid_argument().message(format!(
+            "token store returned malformed token JSON ({:?} error at line {}, column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
     })?;
     let (jwt_expiry, jwt_issued_at) = super::jwt::lifetime(&stored.access_token);
     let expires_at = stored
@@ -147,7 +154,7 @@ pub fn token_from_store_json(json: &str) -> Result<OAuthToken> {
 /// implementations may surface store/transport errors freely.
 ///
 /// Each call is bounded by a timeout (30 seconds), after which it counts as
-/// that failure. Calls run on a kernel blocking-pool thread while the thread
+/// that failure. Calls run on a kernel-owned thread while the thread
 /// that issued the query waits, so an implementation must not need that thread
 /// (for example the Python GIL or the Node.js event loop held by the caller).
 ///
@@ -210,10 +217,9 @@ impl TokenPersistence for DiskTokenCache {
         client_id: &str,
         scopes: &[String],
     ) -> Result<Option<OAuthToken>> {
-        // `TokenCache::load` is synchronous, local, and fast (one small
-        // encrypted file). The U2M paths that call this already run inside a
-        // `block_in_place` region, so invoking it directly preserves the exact
-        // prior behavior without an extra `spawn_blocking` hop.
+        // `TokenCache::load` is synchronous, local and fast (one small
+        // encrypted file), so it runs directly on the thread the kernel gives
+        // every store call.
         Ok(TokenCache::load(host, client_id, scopes, &self.passphrase))
     }
 
