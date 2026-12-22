@@ -114,7 +114,14 @@ impl PersistenceHandle {
                 Error::internal().message("a previous OAuth token store call has not returned")
             ));
         }
-        let in_flight = Arc::clone(&self.call_in_flight);
+        // Cleared when the thread ends, even if the store panics.
+        struct ClearOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let in_flight = ClearOnDrop(Arc::clone(&self.call_in_flight));
         let runtime = RuntimeHandle::current();
         let store = Arc::clone(&self.store);
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -124,12 +131,13 @@ impl PersistenceHandle {
                 crate::util::runtime::ambient_rust_min_stack(),
             ))
             .spawn(move || {
+                let in_flight = in_flight;
                 let result = runtime.block_on(call(store));
-                in_flight.store(false, Ordering::Release);
+                // Before sending, so the caller's next call is not refused.
+                drop(in_flight);
                 let _ = sender.send(result);
             });
         if let Err(e) = spawned {
-            self.call_in_flight.store(false, Ordering::Release);
             return Some(Err(Error::internal()
                 .message(format!("could not start an OAuth token store call: {e}"))));
         }
@@ -181,7 +189,7 @@ impl PersistenceHandle {
             Some(Err(e)) => {
                 crate::klog::warn!(
                     "Failed to load OAuth token from store (treating as miss): {}",
-                    e
+                    e.code.slug()
                 );
                 None
             }
@@ -197,14 +205,25 @@ impl PersistenceHandle {
     async fn save(&self, host: &str, client_id: &str, scopes: &[String], token: &OAuthToken) {
         let (host, client_id, scopes) = (host.to_string(), client_id.to_string(), scopes.to_vec());
         let saved = token.clone();
+        let last_seen = Arc::clone(&self.last_seen_refresh_token);
         let result = self
             .call(move |store| {
-                Box::pin(async move { store.save(&host, &client_id, &scopes, &saved).await })
+                Box::pin(async move {
+                    store.save(&host, &client_id, &scopes, &saved).await?;
+                    // Recorded on the call's thread, so a save that finishes
+                    // after the caller stopped waiting still counts as seen.
+                    if let Ok(mut seen) = last_seen.lock() {
+                        seen.clone_from(&saved.refresh_token);
+                    }
+                    Ok(())
+                })
             })
             .await;
         match result {
-            Some(Ok(())) => self.remember_refresh_token(token),
-            Some(Err(e)) => crate::klog::warn!("Failed to save OAuth token to store: {}", e),
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                crate::klog::warn!("Failed to save OAuth token to store: {}", e.code.slug())
+            }
             None => crate::klog::warn!("OAuth token store save timed out"),
         }
     }

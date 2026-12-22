@@ -45,6 +45,7 @@ struct SharedStore {
     fail_loads: AtomicBool,
     hang_loads: AtomicBool,
     block_loads: AtomicBool,
+    panic_loads: AtomicBool,
     fail_saves: bool,
 }
 
@@ -68,6 +69,9 @@ impl TokenPersistence for SharedStore {
         }
         if self.hang_loads.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        if self.panic_loads.load(Ordering::SeqCst) {
+            panic!("store bug");
         }
         if self.fail_loads.load(Ordering::SeqCst) {
             return Err(Error::io().message("store unavailable"));
@@ -407,4 +411,20 @@ async fn newer_token_stored_by_another_session_is_used() {
         .unwrap()
         .insert(key(&server.uri(), CLIENT_ID, &scopes()), other);
     assert_eq!(provider.get_auth_header().unwrap(), "Bearer third");
+}
+
+/// A store that panics fails that call only: the next store call still runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn panicking_store_load_does_not_block_later_calls() {
+    let server = MockServer::start().await;
+    mock_oidc(&server).await;
+    mock_refresh(&server, 1).await;
+    let http_client = http_client();
+    let store = Arc::new(SharedStore::default().seed_expired(&server.uri()));
+
+    let provider = provider(&server, &http_client, store.clone(), Duration::from_secs(1)).await;
+    store.panic_loads.store(true, Ordering::SeqCst);
+    assert_eq!(provider.get_auth_header().unwrap(), "Bearer new-access");
+    // The save after the panicked load still reached the store.
+    assert_eq!(store.saves.load(Ordering::SeqCst), 1);
 }

@@ -125,7 +125,7 @@ pub fn token_from_store_json(json: &str) -> Result<OAuthToken> {
         .stale_threshold_seconds
         .or_else(|| {
             let issued_at = jwt_issued_at?;
-            Some((expires_at.timestamp() - issued_at) / 2)
+            Some(expires_at.timestamp().saturating_sub(issued_at) / 2)
         })
         .unwrap_or(MAX_STALE_THRESHOLD_SECONDS)
         .clamp(0, MAX_STALE_THRESHOLD_SECONDS);
@@ -330,6 +330,18 @@ mod tests {
         assert_eq!(back.expires_at, token.expires_at);
         assert_eq!(back.scopes, token.scopes);
         assert_eq!(back.stale_threshold_seconds, token.stale_threshold_seconds);
+    }
+
+    #[test]
+    fn extreme_jwt_issued_at_does_not_overflow() {
+        let exp = (Utc::now() + chrono::Duration::hours(1)).timestamp();
+        let json = serde_json::json!({
+            "access_token": jwt(serde_json::json!({ "exp": exp, "iat": -1e300 })),
+            "refresh_token": "refresh",
+        })
+        .to_string();
+        let token = token_from_store_json(&json).unwrap();
+        assert_eq!(token.stale_threshold_seconds, MAX_STALE_THRESHOLD_SECONDS);
     }
 
     #[test]
