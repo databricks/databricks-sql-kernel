@@ -136,7 +136,11 @@ impl ResultReaderFactory {
             {
                 // Payload-free pages do not choose inline versus external delivery.
                 let mut manifest = response.manifest.clone();
-                let mut chunk_index = 0;
+                let mut chunk_index = response
+                    .result
+                    .as_ref()
+                    .and_then(|data| data.inline_next_chunk_index)
+                    .unwrap_or(0);
                 loop {
                     let (page_manifest, data) = transport
                         .apc_result_page(statement_id, chunk_index, 0, session_attribution)

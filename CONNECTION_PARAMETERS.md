@@ -25,6 +25,8 @@ by the struct it lives on. `ConnectionConfig` and `AuthConfig` are
 Construct via `ConnectionConfig::new(host, warehouse_id)` or
 `ConnectionConfig::from_http_path(host, http_path)` (which parses the
 warehouse id and org id out of a `/sql/1.0/warehouses/{id}` path).
+`from_http_path` also accepts `/o/{org}/{cluster}` and
+`/sql/protocolv1/o/{org}/{cluster}` for all-purpose clusters, where no warehouse id is used.
 
 | Field | Description | Default |
 |-------|-------------|---------|

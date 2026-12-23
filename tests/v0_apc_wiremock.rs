@@ -198,8 +198,13 @@ fn assert_target(request: &wiremock::Request, row_offset: Option<&str>) {
 
 #[tokio::test]
 async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
-    for (manifest_only, compressed) in [(false, false), (false, true), (true, false), (true, true)]
-    {
+    for (manifest_only, compressed, first_chunk) in [
+        (false, false, 0),
+        (false, true, 0),
+        (true, false, 0),
+        (true, true, 0),
+        (true, false, 2),
+    ] {
         let server = server().await;
         let session = open(&server, false).await;
         let positional = Arc::new(Schema::new(vec![Field::new(
@@ -227,11 +232,15 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
         let mut terminal = first.clone();
         if manifest_only {
             terminal.as_object_mut().unwrap().remove("result");
+            if first_chunk != 0 {
+                terminal["result"] = json!({"next_chunk_index":first_chunk});
+            }
             let mut page = first["result"].clone();
+            page["chunk_index"] = json!(first_chunk);
             page["manifest"] = first["manifest"].clone();
             // The first fetch may supply logical columns.
             terminal["manifest"]["schema"] = json!({"column_count":1});
-            chunk_page(&server, 0, page).await;
+            chunk_page(&server, first_chunk, page).await;
         }
         execute_body(&server, terminal).await;
         let mut zero = inline(vec![], "ARROW_STREAM", compressed);
@@ -305,12 +314,10 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
         for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
             assert_target(
                 request,
-                Some(if request.url.path().ends_with("/0") {
-                    "0"
-                } else if request.url.path().ends_with("/21") {
-                    "4"
-                } else {
-                    "3"
+                Some(match request.url.path().rsplit('/').next().unwrap() {
+                    "0" | "2" => "0",
+                    "21" => "4",
+                    _ => "3",
                 }),
             );
         }

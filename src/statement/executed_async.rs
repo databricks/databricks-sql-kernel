@@ -854,13 +854,6 @@ impl ExecutedAsyncStatement {
                 return self.materialise_result(response).await;
             }
 
-            if let Some(status) = self.apc_terminal_status() {
-                match status {
-                    StatementStatus::Failed(error) => return Err(error),
-                    StatementStatus::Cancelled => return Err(self.cancelled_error_from_cache()),
-                    _ => {}
-                }
-            }
             let cfg = self.session.transport().poll_config();
             let start = std::time::Instant::now();
 
@@ -888,9 +881,14 @@ impl ExecutedAsyncStatement {
             loop {
                 self.check_read_validity()?;
                 // Another reader may have completed while this poll released the gate.
-                if self.apc_terminal_status().is_some() {
+                if let Some(status) = self.apc_terminal_status() {
                     if let Some(g) = cancel_guard.take() {
                         g.defuse();
+                    }
+                    match status {
+                        StatementStatus::Failed(error) => return Err(error),
+                        StatementStatus::Cancelled => return Err(self.cancelled_error_from_cache()),
+                        _ => {}
                     }
                     self.check_apc_result_unread()?;
                     if let Some(response) = self.take_pending_result() {
@@ -1536,7 +1534,12 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        for (state, error_name) in [("FAILED", "SqlError"), ("CANCELED", "Cancelled")] {
+        for (state, error_name, sleeping) in [
+            ("FAILED", "SqlError", false),
+            ("CANCELED", "Cancelled", false),
+            ("FAILED", "SqlError", true),
+            ("CANCELED", "Cancelled", true),
+        ] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/api/2.0/sql/sessions"))
@@ -1546,18 +1549,23 @@ mod tests {
                 )
                 .mount(&server)
                 .await;
-            Mock::given(method("POST"))
-                .and(path("/api/2.0/sql/statements"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            Mock::given(|r: &wiremock::Request| {
+                matches!(r.method.as_str(), "POST" | "GET")
+                    && r.url.path().starts_with("/api/2.0/sql/statements")
+            })
+            .respond_with(move |_: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(json!({
                     "statement_id": "terminal-error",
                     "status": {
-                        "state": state,
-                        "sql_state": "42000",
-                        "error": {"message": "server failure"}
+                        "state": if sleeping && calls.fetch_add(1, Ordering::Relaxed) < 2 { "RUNNING" } else { state },
+                        "sql_state": "42000", "error": {"message": "server failure"}
                     }
-                })))
-                .mount(&server)
-                .await;
+                }))
+            })
+            .expect(if sleeping { 3 } else { 1 })
+            .mount(&server)
+            .await;
             Mock::given(method("DELETE"))
                 .respond_with(ResponseTemplate::new(200))
                 .mount(&server)
@@ -1584,6 +1592,16 @@ mod tests {
             let mut statement = session.statement();
             statement.spec().sql("SELECT missing_column");
             let executed = statement.submit().await.unwrap();
+            let mut waiter = Box::pin(executed.await_result());
+            if sleeping {
+                // RUNNING releases the gate to sleep.
+                tokio::select! {
+                    biased;
+                    _ = &mut waiter => panic!("waiter must sleep after RUNNING"),
+                    _ = executed.apc_result_gate.lock() => {}
+                }
+                executed.reader().unwrap().status().await.unwrap();
+            }
             for _ in 0..2 {
                 let status = executed.status().await.unwrap();
                 assert!(matches!(
@@ -1592,7 +1610,7 @@ mod tests {
                         | ("CANCELED", StatementStatus::Cancelled)
                 ));
             }
-            for result in [executed.fetch_result().await, executed.await_result().await] {
+            for result in [executed.fetch_result().await, waiter.await] {
                 let error = result
                     .err()
                     .expect("terminal failure must not become an empty result");
@@ -1632,12 +1650,15 @@ mod tests {
                 captured[0]["entry"]["sql_driver_log"]["error_info"]["error_name"].as_str(),
                 Some(error_name)
             );
-            assert!(!server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .any(|r| r.method.as_str() == "GET"));
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.method.as_str() == "GET")
+                    .count(),
+                if sleeping { 2 } else { 0 }
+            );
+            assert!(!requests.iter().any(|r| r.url.path().ends_with("/cancel")));
         }
     }
 
