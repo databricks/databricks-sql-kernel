@@ -21,7 +21,8 @@ use arrow_schema::{DataType, Field, Schema};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use databricks_sql_kernel::{
     AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, HttpConfig, Identifier,
-    LikePattern, ResultBatch, ResultConfig, ResultStream, Session, StatementStatus, TypedValue,
+    LikePattern, ResultBatch, ResultConfig, ResultStream, Session, Statement, StatementStatus,
+    TypedValue,
 };
 use serde_json::{json, Value};
 use std::io::Write;
@@ -116,19 +117,15 @@ fn inline_with_schema(
     let rows = values.len();
     let batch =
         RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(values))]).unwrap();
-    let mut schema_bytes = Vec::new();
-    StreamWriter::try_new(&mut schema_bytes, &schema)
-        .unwrap()
-        .finish()
-        .unwrap();
-    let schema_length = schema_bytes.len() - 8;
-    schema_bytes.truncate(schema_length);
     let mut stream = Vec::new();
+    let schema_length;
     {
         let mut writer = StreamWriter::try_new(&mut stream, &schema).unwrap();
+        schema_length = writer.get_ref().len();
         writer.write(&batch).unwrap();
         writer.finish().unwrap();
     }
+    let schema_bytes = STANDARD.encode(&stream[..schema_length]);
     let mut payload = if format == "ARROW_BATCH" {
         stream[schema_length..stream.len() - 8].to_vec()
     } else {
@@ -149,7 +146,7 @@ fn inline_with_schema(
         "statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
         "manifest":{
             "format":format,
-            "arrow_schema":STANDARD.encode(schema_bytes),
+            "arrow_schema":schema_bytes,
             "schema":{"column_count":1,"columns":[{"name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0}]},
             "result_compression":if compressed { "LZ4_FRAME" } else { "NONE" }
         },
@@ -161,6 +158,22 @@ async fn execute_body(server: &MockServer, body: Value) {
     Mock::given(method("POST"))
         .and(path("/api/2.0/sql/statements"))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+async fn finish(statement: Statement, session: Session) {
+    statement.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+async fn chunk_page(server: &MockServer, index: i64, body: Value) {
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/2.0/sql/statements/raw-statement/result/chunks/{index}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
         .mount(server)
         .await;
 }
@@ -233,14 +246,7 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
                 page["manifest"] = first["manifest"].clone();
                 // Logical columns may arrive only with the first targeted page.
                 terminal["manifest"]["schema"] = json!({"column_count":1});
-                Mock::given(method("GET"))
-                    .and(path(
-                        "/api/2.0/sql/statements/raw-statement/result/chunks/0",
-                    ))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(page))
-                    .expect(1)
-                    .mount(&server)
-                    .await;
+                chunk_page(&server, 0, page).await;
             }
             execute_body(&server, terminal).await;
             let mut zero = inline(vec![], "ARROW_STREAM", compressed);
@@ -260,38 +266,18 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
                 .expect(1)
                 .mount(&server)
                 .await;
-            Mock::given(method("GET"))
-                .and(path(
-                    "/api/2.0/sql/statements/raw-statement/result/chunks/7",
-                ))
-                .respond_with(ResponseTemplate::new(200).set_body_json(zero["result"].clone()))
-                .with_priority(2)
-                .expect(1)
-                .mount(&server)
-                .await;
+            chunk_page(&server, 7, zero["result"].clone()).await;
             let mut last = inline(vec![Some(11)], "ARROW_BATCH", compressed);
             last["result"]["chunk_index"] = json!(13);
             last["result"]["row_offset"] = json!(3);
             last["result"]["next_chunk_index"] = json!(21);
-            Mock::given(method("GET"))
-                .and(path(
-                    "/api/2.0/sql/statements/raw-statement/result/chunks/21",
-                ))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(json!({"chunk_index":21,"row_offset":4,"row_count":0})),
-                )
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("GET"))
-                .and(path(
-                    "/api/2.0/sql/statements/raw-statement/result/chunks/13",
-                ))
-                .respond_with(ResponseTemplate::new(200).set_body_json(last["result"].clone()))
-                .expect(1)
-                .mount(&server)
-                .await;
+            chunk_page(
+                &server,
+                21,
+                json!({"chunk_index":21,"row_offset":4,"row_count":0}),
+            )
+            .await;
+            chunk_page(&server, 13, last["result"].clone()).await;
             let mut statement = session.statement();
             statement.spec().sql("SELECT value");
             let mut executed = statement.execute().await.unwrap();
@@ -305,8 +291,7 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
                 vec![Some(7), None, Some(9), Some(11)]
             );
             executed.close().await.unwrap();
-            statement.close().await.unwrap();
-            session.close().await.unwrap();
+            finish(statement, session).await;
             let requests = server.received_requests().await.unwrap();
             assert_eq!(
                 requests
@@ -325,6 +310,11 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
                 assert!(body.get("warehouse_id").is_none());
                 if request.url.path().ends_with("/sessions") {
                     assert_eq!(body["session_confs"]["can_cloud_download"], "false");
+                } else {
+                    assert_eq!(body["format"], "ARROW_BATCH");
+                    assert_eq!(body["disposition"], "INLINE_OR_EXTERNAL_LINKS");
+                    assert_eq!(body["session_id"], "raw-session");
+                    assert!(body.get("wait_timeout").is_none());
                 }
             }
             for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
@@ -374,10 +364,14 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                     .decode(stream["result"]["attachment"].as_str().unwrap())
                     .unwrap();
                 let url = format!("{}/chunk{index}?sig=a%2Fb%3D&x=1%2B2", storage.uri());
-                links.push(json!({"external_link":url,"chunk_index":if index == 2 { 13 } else { index },
-                    "row_offset":([0,2,3][index]),"row_count":values.len(),"byte_count":bytes.len(),
-                    "expiration":"2099-01-01T00:00:00Z", "http_headers":{"x-storage-required":"exact"},
-                    "next_chunk_index":match index { 0 => json!(1), 1 => json!(7), _ => json!(21) }}));
+                links.push(external_link(
+                    &url,
+                    [0, 1, 13][index],
+                    [0, 2, 3][index],
+                    values.len() as i64,
+                    bytes.len(),
+                    Some([1, 7, 21][index]),
+                ));
                 Mock::given(method("GET"))
                     .and(path(format!("/chunk{index}")))
                     .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
@@ -395,14 +389,16 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                     !["total_chunk_count", "total_row_count", "chunks"].contains(&key.as_str())
                 });
                 body.as_object_mut().unwrap().remove("result");
-                Mock::given(method("GET"))
-                    .and(path(
-                        "/api/2.0/sql/statements/raw-statement/result/chunks/0",
-                    ))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(initial))
-                    .expect(1)
-                    .mount(&server)
-                    .await;
+                for (index, page) in [
+                    (0, json!({"next_chunk_index":3})),
+                    (
+                        3,
+                        json!({"next_chunk_internal_link":"/api/2.0/sql/statements/raw-statement/result/chunks/5"}),
+                    ),
+                    (5, initial),
+                ] {
+                    chunk_page(&server, index, page).await;
+                }
             }
             execute_body(&server, body).await;
             let continuation = if compressed {
@@ -411,26 +407,9 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                 json!({"external_links":[],"next_chunk_index":13})
             };
             for (index, page) in [(7, continuation), (21, json!({"external_links":[]}))] {
-                Mock::given(method("GET"))
-                    .and(path(format!(
-                        "/api/2.0/sql/statements/raw-statement/result/chunks/{index}"
-                    )))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(page))
-                    .expect(1)
-                    .mount(&server)
-                    .await;
+                chunk_page(&server, index, page).await;
             }
-            Mock::given(method("GET"))
-                .and(path(
-                    "/api/2.0/sql/statements/raw-statement/result/chunks/13",
-                ))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(json!({"manifest":{"format":"ARROW_BATCH","schema":{"column_count":1,"columns":[{"name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0}]}},"external_links":[links[2].clone()]})),
-                )
-                .expect(1)
-                .mount(&server)
-                .await;
+            chunk_page(&server, 13, json!({"manifest":{"format":"ARROW_BATCH","schema":{"column_count":1,"columns":[{"name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0}]}},"external_links":[links[2].clone()]})).await;
             let mut statement = session.statement();
             statement.spec().sql("SELECT external_values");
             let mut executed = statement.execute().await.unwrap();
@@ -444,8 +423,7 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                 vec![Some(1), None, Some(3), Some(4), Some(5)]
             );
             executed.close().await.unwrap();
-            statement.close().await.unwrap();
-            session.close().await.unwrap();
+            finish(statement, session).await;
             let requests = server.received_requests().await.unwrap();
             assert_eq!(
                 requests
@@ -458,13 +436,18 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
             for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
                 assert_target(
                     request,
-                    Some(if request.url.path().ends_with("/0") {
-                        "0"
-                    } else if request.url.path().ends_with("/21") {
-                        "5"
-                    } else {
-                        "3"
-                    }),
+                    Some(
+                        if ["/0", "/3", "/5"]
+                            .iter()
+                            .any(|s| request.url.path().ends_with(s))
+                        {
+                            "0"
+                        } else if request.url.path().ends_with("/21") {
+                            "5"
+                        } else {
+                            "3"
+                        },
+                    ),
                 );
             }
             for request in storage.received_requests().await.unwrap() {
@@ -570,8 +553,7 @@ async fn expired_external_link_refresh_uses_actual_server_cursor() {
         vec![Some(1), None, Some(3)]
     );
     executed.close().await.unwrap();
-    statement.close().await.unwrap();
-    session.close().await.unwrap();
+    finish(statement, session).await;
     let requests = server.received_requests().await.unwrap();
     let fetches = requests
         .iter()
@@ -591,8 +573,14 @@ async fn expired_external_link_refresh_uses_actual_server_cursor() {
 
 #[tokio::test]
 async fn nonadvancing_apc_pages_fail_instead_of_looping() {
-    for kind in ["inline", "external", "empty_external"] {
-        for next in [7, 3] {
+    for (kind, indices) in [
+        ("inline", &[7, 3][..]),
+        ("external", &[7, 3]),
+        ("empty_external", &[7, 3]),
+        ("COLUMN_BASED_SET", &[7]),
+        ("FUTURE_FORMAT", &[7]),
+    ] {
+        for &next in indices {
             let server = server().await;
             let storage = storage_server().await;
             let session = open(&server, true).await;
@@ -615,8 +603,10 @@ async fn nonadvancing_apc_pages_fail_instead_of_looping() {
                 link["next_chunk_index"] = json!(next);
                 page = if kind == "external" {
                     json!({"external_links":[link]})
-                } else {
+                } else if kind == "empty_external" {
                     json!({"external_links":[],"next_chunk_index":next})
+                } else {
+                    json!({"manifest":{"format":kind,"schema":{"column_count":0}}})
                 };
                 Mock::given(method("GET"))
                     .and(path("/chunk"))
@@ -647,17 +637,28 @@ async fn nonadvancing_apc_pages_fail_instead_of_looping() {
             })
             .await
             .unwrap_or_else(|_| panic!("continuation must not hang: {kind}, next={next}"));
-            assert!(
-                error.message.contains(if kind == "inline" {
-                    "non-monotonic"
-                } else {
-                    "did not advance"
-                }),
-                "{error:?}"
-            );
+            if kind.ends_with("SET") || kind.ends_with("FORMAT") {
+                assert_eq!(
+                    error.sql_state.as_deref(),
+                    Some(if kind == "COLUMN_BASED_SET" {
+                        "HYC00"
+                    } else {
+                        "HY000"
+                    }),
+                    "{error:?}"
+                );
+            } else {
+                assert!(
+                    error.message.contains(if kind == "inline" {
+                        "non-monotonic"
+                    } else {
+                        "did not advance"
+                    }),
+                    "{error:?}"
+                );
+            }
             executed.close().await.unwrap();
-            statement.close().await.unwrap();
-            session.close().await.unwrap();
+            finish(statement, session).await;
         }
     }
 }
@@ -680,14 +681,7 @@ async fn download_disabled_rejects_pure_external_page_without_storage_access() {
                 } else {
                     body["result"]["next_chunk_index"] = json!(index);
                 }
-                Mock::given(method("GET"))
-                    .and(path(format!(
-                        "/api/2.0/sql/statements/raw-statement/result/chunks/{index}"
-                    )))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(external))
-                    .expect(1)
-                    .mount(&server)
-                    .await;
+                chunk_page(&server, index, external).await;
             }
         }
         execute_body(&server, body).await;
@@ -710,8 +704,7 @@ async fn download_disabled_rejects_pure_external_page_without_storage_access() {
         assert_eq!(error.code, ErrorCode::DataLoss);
         assert_eq!(error.sql_state.as_deref(), Some("HY000"));
         assert!(storage.received_requests().await.unwrap().is_empty());
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
+        finish(statement, session).await;
         let requests = server.received_requests().await.unwrap();
         let create = requests
             .iter()
@@ -856,8 +849,7 @@ async fn live_zero_row_shapes_preserve_schema_and_stop_fetching() {
             assert!(values(executed.result_stream_mut()).await.is_empty());
             executed.close().await.unwrap();
         }
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
+        finish(statement, session).await;
     }
 }
 
@@ -881,8 +873,7 @@ async fn resultless_commands_do_not_fetch() {
         assert_eq!(executed.num_modified_rows(), count);
         assert!(executed.next_batch().await.unwrap().is_none());
         executed.close().await.unwrap();
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
+        finish(statement, session).await;
         assert!(!server
             .received_requests()
             .await
@@ -909,8 +900,7 @@ async fn unbound_direct_execution_and_lazy_describe_keep_ordinary_sql_classifica
     statement.spec().sql("DESCRIBE QUERY SELECT '?'");
     let described = statement.execute().await.unwrap();
     described.close().await.unwrap();
-    statement.close().await.unwrap();
-    session.close().await.unwrap();
+    finish(statement, session).await;
     let requests = server.received_requests().await.unwrap();
     let submits: Vec<_> = requests
         .iter()
@@ -983,14 +973,7 @@ async fn status_internal_link_uses_requested_id_when_response_omits_it() {
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path(
-            "/api/2.0/sql/statements/raw-statement/result/chunks/0",
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(page))
-        .expect(1)
-        .mount(&server)
-        .await;
+    chunk_page(&server, 0, page).await;
     let mut statement = session.statement();
     statement.spec().sql("SELECT 42");
     let owner = statement.submit().await.unwrap();
@@ -1002,8 +985,7 @@ async fn status_internal_link_uses_requested_id_when_response_omits_it() {
     assert!(stream.next_batch().await.unwrap().is_some());
     assert!(stream.next_batch().await.unwrap().is_none());
     owner.close().await.unwrap();
-    statement.close().await.unwrap();
-    session.close().await.unwrap();
+    finish(statement, session).await;
 }
 
 #[tokio::test]
@@ -1018,6 +1000,10 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
         body["manifest"][field] = value;
         cases.push((body, "HY000"));
     }
+    let mut empty = good.clone();
+    empty["manifest"]["arrow_schema"] = Value::Null;
+    empty["result"] = json!({"chunk_index":0,"row_offset":0,"row_count":0});
+    cases.push((empty, "HY000"));
     let mut invalid_link = good.clone();
     invalid_link["result"]["next_chunk_internal_link"] = json!("/next");
     cases.push((invalid_link, "HY000"));
@@ -1047,8 +1033,7 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
         if state == "HY000" {
             assert_eq!(error.code, ErrorCode::DataLoss);
         }
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
+        finish(statement, session).await;
     }
 }
 
@@ -1193,11 +1178,12 @@ async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
 
 #[tokio::test]
 async fn apc_result_is_take_once_across_owner_and_derived_readers() {
-    for (pending, closed, reader_first) in [
-        (false, true, false),
-        (false, false, true),
-        (true, true, true),
-        (true, false, false),
+    for (pending, closed, mode) in [
+        (false, true, "owner"),
+        (false, false, "reader"),
+        (true, true, "reader"),
+        (true, false, "owner"),
+        (true, false, "concurrent"),
     ] {
         let server = server().await;
         let session = open(&server, false).await;
@@ -1208,14 +1194,7 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
         if !closed {
             let page = terminal.as_object_mut().unwrap().remove("result").unwrap();
             // Live APC chunk reads are forward-only; a second request would return zero rows.
-            Mock::given(method("GET"))
-                .and(path(
-                    "/api/2.0/sql/statements/raw-statement/result/chunks/0",
-                ))
-                .respond_with(ResponseTemplate::new(200).set_body_json(page))
-                .expect(1)
-                .mount(&server)
-                .await;
+            chunk_page(&server, 0, page).await;
         }
         if pending {
             execute_body(
@@ -1225,8 +1204,21 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
             .await;
             Mock::given(method("GET"))
                 .and(path("/api/2.0/sql/statements/raw-statement"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(terminal))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(terminal.clone())
+                        .set_delay(std::time::Duration::from_millis(50)),
+                )
+                .up_to_n_times(1)
+                .with_priority(1)
                 .expect(1)
+                .mount(&server)
+                .await;
+            terminal["result"] = json!({"chunk_index":0,"row_offset":0,"row_count":0});
+            Mock::given(method("GET"))
+                .and(path("/api/2.0/sql/statements/raw-statement"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(terminal))
+                .expect(0)
                 .mount(&server)
                 .await;
         } else {
@@ -1236,28 +1228,27 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
         statement.spec().sql("SELECT 42");
         let owner = statement.submit().await.unwrap();
         let early = owner.reader().unwrap();
-        assert!(matches!(
-            owner.status().await.unwrap(),
-            StatementStatus::Succeeded | StatementStatus::Closed
-        ));
-        let mut stream = if reader_first {
+        if mode != "concurrent" {
+            assert!(matches!(
+                owner.status().await.unwrap(),
+                StatementStatus::Succeeded | StatementStatus::Closed
+            ));
+        }
+        let mut stream = if mode == "concurrent" {
+            let (first, second) = tokio::join!(owner.fetch_result(), early.await_result());
+            assert!(second
+                .err()
+                .unwrap()
+                .message
+                .contains("APC result was already read"));
+            first
+        } else if mode == "reader" {
             early.await_result().await
         } else {
             owner.fetch_result().await
         }
         .unwrap();
-        let Some(ResultBatch::Arrow(batch)) = stream.next_batch().await.unwrap() else {
-            panic!("expected rows")
-        };
-        assert_eq!(
-            batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0),
-            42
-        );
+        assert_eq!(values(&mut stream).await, vec![Some(42)]);
         assert!(stream.next_batch().await.unwrap().is_none());
         drop(stream);
         let late = owner.reader().unwrap();
@@ -1284,8 +1275,7 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
             late.fetch_result().await.err().unwrap().code,
             ErrorCode::InvalidStatementHandle
         );
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
+        finish(statement, session).await;
         let requests = server.received_requests().await.unwrap();
         assert_eq!(
             requests
@@ -1332,8 +1322,7 @@ async fn running_status_cancel_and_close_keep_the_saved_target() {
     assert!(stream.next_batch().await.unwrap().is_some());
     drop(stream);
     executed.close().await.unwrap();
-    statement.close().await.unwrap();
-    session.close().await.unwrap();
+    finish(statement, session).await;
     let requests = server.received_requests().await.unwrap();
     for request in requests
         .iter()

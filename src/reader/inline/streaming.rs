@@ -617,17 +617,13 @@ impl PrefetchTask {
             // Equal or less means the server emitted a self-loop
             // (a server bug). Surface as a hard error sticky on
             // the channel; do not synthesise our way past it.
-            if let Some(next) = fetch_result.next_chunk_index {
-                if next <= fetch_result.chunk_index {
-                    let err = Error::data_loss().message(format!(
-                        "Server returned non-monotonic next_chunk_index: \
-                         chunk={} next_chunk_index={}; refusing to spin",
-                        fetch_result.chunk_index, next,
-                    ));
-                    error!("inline prefetch: {}", err);
-                    let _ = self.tx.send(Err(err)).await;
-                    return;
-                }
+            if let Err(err) = crate::reader::check_next_chunk_index(
+                fetch_result.chunk_index,
+                fetch_result.next_chunk_index,
+            ) {
+                error!("inline prefetch: {}", err);
+                let _ = self.tx.send(Err(err)).await;
+                return;
             }
 
             // Decode synchronously. Arrow IPC parsing is fast and

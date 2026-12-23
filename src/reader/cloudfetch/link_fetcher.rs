@@ -878,7 +878,7 @@ impl SeaChunkLinkFetcher {
                 )
                 .await;
         }
-        let (_, data) = self
+        let (manifest, data) = self
             .client
             .apc_result_page(
                 &self.statement_id,
@@ -887,6 +887,9 @@ impl SeaChunkLinkFetcher {
                 self.session_attribution,
             )
             .await?;
+        if let Some(manifest) = manifest.as_ref() {
+            crate::reader::ResultReaderFactory::check_apc_format(manifest)?;
+        }
         if data.inline_arrow_data.is_some()
             || data
                 .inline_arrow_batches

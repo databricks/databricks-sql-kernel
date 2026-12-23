@@ -134,19 +134,29 @@ impl ResultReaderFactory {
             if (response.result.is_none() && schema.is_some_and(|s| !s.fields().is_empty()))
                 || (!has_payload && has_continuation)
             {
-                // Terminal status can precede the first payload. Fetch it once,
-                // on the retained statement and target, never by re-executing SQL.
-                let (page_manifest, data) = transport
-                    .apc_result_page(statement_id, 0, 0, session_attribution)
-                    .await?;
+                // Payload-free pages do not choose inline versus external delivery.
                 let mut manifest = response.manifest.clone();
-                merge_page_manifest(&mut manifest, page_manifest);
-                Some(ExecuteResponse {
-                    statement_id: statement_id.to_owned(),
-                    status: response.status.clone(),
-                    manifest,
-                    result: Some(data),
-                })
+                let mut chunk_index = 0;
+                loop {
+                    let (page_manifest, data) = transport
+                        .apc_result_page(statement_id, chunk_index, 0, session_attribution)
+                        .await?;
+                    merge_page_manifest(&mut manifest, page_manifest);
+                    Self::apc_arrow_schema(manifest.as_ref())?;
+                    check_next_chunk_index(chunk_index, data.inline_next_chunk_index)?;
+                    if !data.has_payload() {
+                        if let Some(next) = data.inline_next_chunk_index {
+                            chunk_index = next;
+                            continue;
+                        }
+                    }
+                    break Some(ExecuteResponse {
+                        statement_id: statement_id.to_owned(),
+                        status: response.status.clone(),
+                        manifest,
+                        result: Some(data),
+                    });
+                }
             } else {
                 None
             }
@@ -510,20 +520,22 @@ impl ResultReaderFactory {
         }
     }
 
+    fn check_apc_format(manifest: &ResultManifest) -> Result<()> {
+        match manifest.format.as_str() {
+            "ARROW_BATCH" | "ARROW_STREAM" => Ok(()),
+            "COLUMN_BASED_SET" => Err(Error::not_implemented()
+                .message("APC COLUMN_BASED_SET results are not supported")
+                .with_sql_state("HYC00")),
+            _ => Err(malformed_result("unknown APC result format")),
+        }
+    }
+
     /// APC requires a physical schema for Arrow results, not deprecated totals.
     fn apc_arrow_schema(manifest: Option<&ResultManifest>) -> Result<Option<SchemaRef>> {
         let Some(manifest) = manifest else {
             return Ok(None);
         };
-        match manifest.format.as_str() {
-            "ARROW_BATCH" | "ARROW_STREAM" => {}
-            "COLUMN_BASED_SET" => {
-                return Err(Error::not_implemented()
-                    .message("APC COLUMN_BASED_SET results are not supported")
-                    .with_sql_state("HYC00"))
-            }
-            _ => return Err(malformed_result("unknown APC result format")),
-        }
+        Self::check_apc_format(manifest)?;
         let Some(bytes) = manifest.arrow_schema.as_deref() else {
             if !manifest.schema.columns.is_empty() || manifest.schema.column_count > 0 {
                 return Err(malformed_result(
@@ -801,6 +813,16 @@ impl ResultReaderFactory {
 
 fn malformed_result(message: &str) -> Error {
     Error::data_loss().message(message).with_sql_state("HY000")
+}
+
+fn check_next_chunk_index(chunk_index: i64, next: Option<i64>) -> Result<()> {
+    if let Some(next) = next.filter(|next| *next <= chunk_index) {
+        return Err(Error::data_loss().message(format!(
+            "Server returned non-monotonic next_chunk_index: \
+             chunk={chunk_index} next_chunk_index={next}; refusing to spin"
+        )));
+    }
+    Ok(())
 }
 
 /// Retain the schema/codec when a continuation only carries changed metadata.

@@ -223,6 +223,7 @@ pub struct ExecutedAsyncStatement {
     /// Take-once response ownership; APC shares the slot and read claim with derived readers.
     pending_result: Arc<std::sync::Mutex<Option<ExecuteResponse>>>,
     apc_result_read: Arc<AtomicBool>,
+    apc_result_gate: Arc<tokio::sync::Mutex<()>>,
     parameter_set_count: usize,
     statement_telemetry: StatementTelemetry,
     /// Set once result materialisation hands success finalization to
@@ -338,6 +339,7 @@ impl ExecutedAsyncStatement {
             latest_status: Arc::new(std::sync::Mutex::new(initial_status)),
             pending_result: Arc::new(std::sync::Mutex::new(None)),
             apc_result_read: Arc::new(AtomicBool::new(false)),
+            apc_result_gate: Arc::new(tokio::sync::Mutex::new(())),
             parameter_set_count: 0,
             statement_telemetry,
             result_stream_owns_success_telemetry: AtomicBool::new(false),
@@ -428,6 +430,7 @@ impl ExecutedAsyncStatement {
             latest_status: Arc::new(std::sync::Mutex::new(initial_status)),
             pending_result: Arc::new(std::sync::Mutex::new(None)),
             apc_result_read: Arc::new(AtomicBool::new(false)),
+            apc_result_gate: Arc::new(tokio::sync::Mutex::new(())),
             parameter_set_count: 0,
             statement_telemetry: StatementTelemetry::noop(),
             result_stream_owns_success_telemetry: AtomicBool::new(false),
@@ -462,6 +465,7 @@ impl ExecutedAsyncStatement {
         if self.session.transport().is_all_purpose_cluster() {
             inner.pending_result = Arc::clone(&self.pending_result);
             inner.apc_result_read = Arc::clone(&self.apc_result_read);
+            inner.apc_result_gate = Arc::clone(&self.apc_result_gate);
             inner.latest_status = Arc::clone(&self.latest_status);
             inner.terminal_observed = Arc::clone(&self.terminal_observed);
         }
@@ -681,6 +685,14 @@ impl ExecutedAsyncStatement {
         Some(status)
     }
 
+    async fn lock_apc_result(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.session.transport().is_all_purpose_cluster() {
+            Some(self.apc_result_gate.lock().await)
+        } else {
+            None
+        }
+    }
+
     fn check_apc_result_unread(&self) -> Result<()> {
         if self.session.transport().is_all_purpose_cluster()
             && self.apc_result_read.load(Ordering::Acquire)
@@ -708,6 +720,7 @@ impl ExecutedAsyncStatement {
     pub async fn status(&self) -> Result<StatementStatus> {
         let span = self.session.log_span().clone();
         let result = async {
+            let _gate = self.lock_apc_result().await;
             self.check_read_validity()?;
             if let Some(status) = self.apc_terminal_status() {
                 return Ok(status);
@@ -823,6 +836,7 @@ impl ExecutedAsyncStatement {
     pub async fn await_result(&self) -> Result<ResultStream> {
         let span = self.session.log_span().clone();
         let result = async {
+            let mut gate = self.lock_apc_result().await;
             self.check_read_validity()?;
             self.check_apc_result_unread()?;
             if let Some(response) = self.take_pending_result() {
@@ -862,6 +876,16 @@ impl ExecutedAsyncStatement {
 
             loop {
                 self.check_read_validity()?;
+                // Another reader may have completed while this poll released the gate.
+                if self.apc_terminal_status().is_some() {
+                    if let Some(g) = cancel_guard.take() {
+                        g.defuse();
+                    }
+                    self.check_apc_result_unread()?;
+                    if let Some(response) = self.take_pending_result() {
+                        return self.materialise_result(response).await;
+                    }
+                }
                 // The client deadline governs only the pre-terminal
                 // window. Once this handle has observed a terminal state
                 // (here or via a prior `status()` / initial-submit
@@ -972,7 +996,9 @@ impl ExecutedAsyncStatement {
                                 ))
                                 .with_query_id(&self.statement_id));
                         }
+                        drop(gate.take());
                         tokio::time::sleep(cfg.poll_interval).await;
+                        gate = self.lock_apc_result().await;
                     }
                 }
             }
@@ -995,6 +1021,7 @@ impl ExecutedAsyncStatement {
     pub async fn fetch_result(&self) -> Result<ResultStream> {
         let span = self.session.log_span().clone();
         let result = async {
+            let _gate = self.lock_apc_result().await;
             self.check_read_validity()?;
             self.check_apc_result_unread()?;
             let response = match self.take_pending_result() {
@@ -1016,6 +1043,9 @@ impl ExecutedAsyncStatement {
                         .await?;
                     self.check_read_validity()?;
                     self.clear_pending_result();
+                    if self.session.transport().is_all_purpose_cluster() {
+                        self.record_latest_status(response.status.clone(), None);
+                    }
                     response
                 }
             };
@@ -1060,15 +1090,6 @@ impl ExecutedAsyncStatement {
     /// actionable follow-up.
     async fn materialise_result(&self, response: ExecuteResponse) -> Result<ResultStream> {
         self.check_read_validity()?;
-        if self.session.transport().is_all_purpose_cluster()
-            && matches!(
-                response.status.state,
-                StatementState::Succeeded | StatementState::Closed
-            )
-            && self.apc_result_read.swap(true, Ordering::AcqRel)
-        {
-            return Err(self.apc_already_read_error());
-        }
         let observed = match response.status.state {
             StatementState::Pending => "Pending",
             StatementState::Running => "Running",
@@ -1148,6 +1169,7 @@ impl ExecutedAsyncStatement {
                 self.check_read_validity()?;
                 self.result_stream_owns_success_telemetry
                     .store(true, Ordering::Release);
+                self.apc_result_read.store(true, Ordering::Release);
                 Ok(stream)
             }
             None => Err(Error::invalid_state().message(format!(
