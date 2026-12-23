@@ -13,6 +13,13 @@ changes go in the root `NEXT_CHANGELOG.md`.
 
 ### Added
 
+- `Session(..., http_path=...)` accepts concrete `/o/<org>/<cluster>` and
+  `/sql/protocolv1/o/<org>/<cluster>` APC paths for unbound SQL with complete
+  inline, paged, compressed and external Arrow results, or resultless commands.
+  Parameters, remote catalogs and `COLUMN_BASED_SET` remain unsupported (`HYC00`).
+  Client identity, authentication, TLS, retry settings and warehouse behavior are
+  unchanged; APC still requires server admission.
+
 - `Session` accepts `proxy_url`, `proxy_bypass_hosts` and `proxy_negotiate_token` (a callable returning a Kerberos token as `bytes`) to authenticate to an HTTP proxy with `Proxy-Authorization: Negotiate`. The wheel links no GSSAPI library.
 
 ### Changed
