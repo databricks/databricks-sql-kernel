@@ -212,6 +212,84 @@ impl ConsumerState {
 }
 
 impl InlineStreamingProvider {
+    /// Decode one APC page. Attachments are complete streams; native batches
+    /// need the physical manifest schema prefixed before IPC decoding.
+    pub(crate) fn decode_page(
+        manifest: &crate::types::sea::ResultManifest,
+        data: &crate::client::transport::ExecuteResultData,
+        chunk_index: i64,
+        row_offset: i64,
+        cursor_schema: Option<&SchemaRef>,
+    ) -> Result<DecodedInlineChunk> {
+        use crate::reader::{malformed_result, ResultReaderFactory};
+        let physical = ResultReaderFactory::apc_arrow_schema(Some(manifest))?
+            .ok_or_else(|| malformed_result("APC Arrow result is missing manifest.arrow_schema"))?;
+        let schema = cursor_schema.unwrap_or(&physical);
+        if !physical
+            .fields()
+            .iter()
+            .map(|field| field.data_type())
+            .eq(schema.fields().iter().map(|field| field.data_type()))
+        {
+            return Err(malformed_result(
+                "APC continuation changed its physical value types",
+            ));
+        }
+        let compression = CompressionCodec::from_manifest(manifest.result_compression.as_deref());
+        let (mut batches, row_count) = if let Some(bytes) = data.inline_arrow_data.as_deref() {
+            let batches = parse_arrow_ipc(bytes, compression)
+                .map_err(|_| malformed_result("invalid APC Arrow attachment"))?;
+            let rows = batches.iter().map(|batch| batch.num_rows() as i64).sum();
+            (batches, rows)
+        } else if let Some(native) = data.inline_arrow_batches.as_ref().filter(|b| !b.is_empty()) {
+            let mut batches = Vec::new();
+            let mut rows = 0_i64;
+            for native in native {
+                let payload = native
+                    .batch
+                    .as_deref()
+                    .ok_or_else(|| malformed_result("APC Arrow batch is missing batch bytes"))?;
+                let decoded = crate::reader::cloudfetch::arrow_parser::parse_arrow_batch(
+                    manifest
+                        .arrow_schema
+                        .as_deref()
+                        .expect("decoded physical schema"),
+                    payload,
+                    compression,
+                )
+                .map_err(|_| malformed_result("invalid APC Arrow batch"))?;
+                let count = native
+                    .row_count
+                    .unwrap_or_else(|| decoded.iter().map(|batch| batch.num_rows() as i64).sum());
+                rows = rows.saturating_add(count);
+                batches.extend(decoded);
+            }
+            (batches, rows)
+        } else {
+            return Err(malformed_result("APC page is missing its result payload"));
+        };
+        if batches.is_empty() {
+            return Err(malformed_result("APC Arrow result has no record batch"));
+        }
+        for batch in &mut batches {
+            // Positional names/metadata may differ, but physical values must
+            // fit the manifest schema consumed by the shared post-processor.
+            *batch = RecordBatch::try_new_with_options(
+                schema.clone(),
+                batch.columns().to_vec(),
+                &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+            )
+            .map_err(|_| malformed_result("APC Arrow payload disagrees with its schema"))?;
+        }
+        Ok(DecodedInlineChunk {
+            batches,
+            chunk_index,
+            row_offset,
+            row_count,
+            next_chunk_index: data.inline_next_chunk_index,
+        })
+    }
+
     /// Build a streaming provider seeded by the first chunk's payload
     /// (which the kernel already received in the initial execute
     /// response — see `reader/mod.rs::create_inner_reader`).
@@ -529,7 +607,10 @@ impl PrefetchTask {
             // Equal or less means the server emitted a self-loop
             // (a server bug). Surface as a hard error sticky on
             // the channel; do not synthesise our way past it.
-            if let Some(next) = fetch_result.next_chunk_index {
+            if let Some(next) = fetch_result
+                .next_chunk_index
+                .filter(|_| self.permits.is_none())
+            {
                 if next <= fetch_result.chunk_index {
                     let err = Error::data_loss().message(format!(
                         "Server returned non-monotonic next_chunk_index: \

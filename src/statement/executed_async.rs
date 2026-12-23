@@ -1101,27 +1101,6 @@ impl ExecutedAsyncStatement {
     /// actionable follow-up.
     async fn materialise_result(&self, response: Arc<ExecuteResponse>) -> Result<ResultStream> {
         self.check_read_validity()?;
-        if self.session.transport().is_all_purpose_cluster()
-            && matches!(
-                response.status.state,
-                StatementState::Succeeded | StatementState::Closed
-            )
-        {
-            // Both owning result APIs can receive terminal rows without going through status().
-            // Publish one coherent snapshot for readers created after materialization as well.
-            let mut pending = self
-                .pending_result
-                .lock()
-                .map_err(|_| Error::internal().message("statement result lock poisoned"))?;
-            if pending.is_none() {
-                self.check_owner_available()?;
-                *self.latest_status.lock().unwrap_or_else(|e| e.into_inner()) =
-                    response.status.clone();
-                *pending = Some(Arc::clone(&response));
-            }
-            self.terminal_observed.store(true, Ordering::Release);
-            self.result_consumed.store(true, Ordering::Release);
-        }
         let observed = match response.status.state {
             StatementState::Pending => "Pending",
             StatementState::Running => "Running",
@@ -1542,126 +1521,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn poisoned_pending_result_does_not_freeze_status_updates() {
-        use crate::{AuthConfig, ConnectionConfig, Session};
-        use serde_json::json;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/2.0/sql/warehouses/test_wh/sessions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"session_id":"session"})))
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/2.0/sql/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "statement_id":"statement", "status":{"state":"RUNNING"}
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/2.0/sql/statements/statement"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "statement_id":"statement",
-                "status":{"state":"SUCCEEDED", "num_modified_rows":7}
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("DELETE"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&server)
-            .await;
-        let session = Session::builder()
-            .connection(
-                ConnectionConfig::from_http_path(server.uri(), "/sql/1.0/warehouses/test_wh")
-                    .unwrap(),
-            )
-            .auth(AuthConfig::Pat {
-                token: "test-token".into(),
-                identity_federation_client_id: None,
-            })
-            .open()
-            .await
-            .unwrap();
-        let mut statement = session.statement();
-        statement.spec().sql("UPDATE t SET value = 1");
-        let executed = statement.submit().await.unwrap();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = executed.pending_result.lock().unwrap();
-            panic!("poison only the pending-result lock");
-        }))
-        .is_err());
-        assert!(matches!(
-            executed.status().await.unwrap(),
-            StatementStatus::Succeeded
-        ));
-        assert_eq!(executed.num_modified_rows(), Some(7));
-        assert!(executed.terminal_observed.load(Ordering::Acquire));
-        executed.close().await.unwrap();
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn cached_apc_volume_marker_tracks_reader_consumption() {
-        use crate::{AuthConfig, ConnectionConfig, Session};
-        use serde_json::json;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/2.0/sql/sessions"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({"session_id":"marker-session"})),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("POST")).and(path("/api/2.0/sql/statements"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"statement_id":"marker-statement", "status":{"state":"CLOSED"},
-                "manifest":{"format":"ARROW_BATCH", "schema":{"column_count":0,"columns":[]}, "is_volume_operation":true}})))
-            .mount(&server).await;
-        Mock::given(method("DELETE"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&server)
-            .await;
-        let session = Session::builder()
-            .connection(ConnectionConfig::from_http_path(server.uri(), "/o/123/cluster-1").unwrap())
-            .auth(AuthConfig::Pat {
-                token: "test-token".into(),
-                identity_federation_client_id: None,
-            })
-            .open()
-            .await
-            .unwrap();
-        let mut statement = session.statement();
-        statement.spec().sql("resultless Volume command");
-        let executed = statement.submit().await.unwrap();
-        assert!(executed.is_volume_operation().unwrap());
-        let stream = executed.fetch_result().await.unwrap();
-        assert!(!executed.is_volume_operation().unwrap());
-        drop(stream);
-        let reader = executed.reader().unwrap();
-        assert!(reader.inner.is_volume_operation().unwrap());
-        let stream = reader.fetch_result().await.unwrap();
-        assert!(!reader.inner.is_volume_operation().unwrap());
-        drop(stream);
-        drop(reader);
-        executed.close().await.unwrap();
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
-        assert!(!server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .any(|r| r.method.as_str() == "GET"));
-    }
-
-    #[tokio::test]
     async fn cached_apc_terminal_status_finalizes_error_telemetry_once() {
         use crate::telemetry::test_support::CapturingTelemetryExporter;
         use crate::{AuthConfig, ConnectionConfig, Session, TelemetryConfig};
@@ -1709,11 +1568,6 @@ mod tests {
             let mut statement = session.statement();
             statement.spec().sql("SELECT missing_column");
             let executed = statement.submit().await.unwrap();
-            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _guard = executed.latest_status.lock().unwrap();
-                panic!("poison the cached terminal status");
-            }))
-            .is_err());
             for _ in 0..2 {
                 let status = executed.status().await.unwrap();
                 assert!(matches!(

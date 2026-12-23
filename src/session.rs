@@ -468,15 +468,27 @@ impl Session {
             config.connection.compute_target(),
             transport_config,
         ));
+        // APC org routing belongs to SEA, never to signed storage requests.
+        // Keep the warehouse client and its existing header behavior unchanged.
+        let download_http_client = if config.connection.cluster_id.is_some() {
+            let mut download_config = http_client.config().clone();
+            download_config.org_id = None;
+            Arc::new(DatabricksHttpClient::with_revocation(
+                download_config,
+                build_retry_configs_for_session(&config),
+                revocation,
+            )?)
+        } else {
+            http_client.clone()
+        };
         let reader_factory = ResultReaderFactory::new(
             Arc::<SeaRestTransport>::downgrade(&sea),
-            http_client.clone(),
+            download_http_client,
             result_to_cloudfetch_config(&config.result),
             result_to_post_process_options(&config.result),
             geospatial_result_representation,
             runtime_handle.clone(),
-        )
-        .with_session_time_zone(configured_session_time_zone(&config.session_conf));
+        );
         sea.set_reader_factory(reader_factory, runtime_handle.clone());
         let statement_cleanup = StatementCleanupManager::default();
         sea.set_statement_cleanup(statement_cleanup.clone());
@@ -900,48 +912,6 @@ impl Session {
         }
         .instrument(span)
         .await
-    }
-}
-
-/// TIMEZONE takes precedence over the Spark alias. Sort case variants too,
-/// rather than depending on randomized HashMap iteration order.
-fn configured_session_time_zone(conf: &HashMap<String, String>) -> Option<&str> {
-    ["TIMEZONE", "spark.sql.session.timeZone"]
-        .into_iter()
-        .find_map(|name| {
-            conf.iter()
-                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-                .min_by_key(|(key, _)| *key)
-                .map(|(_, value)| value.as_str())
-        })
-}
-
-#[cfg(test)]
-mod session_time_zone_tests {
-    use super::*;
-
-    #[test]
-    fn timezone_alias_precedence_is_deterministic() {
-        for _ in 0..32 {
-            let mut conf = HashMap::from([
-                ("TIMEZONE".into(), "UTC".into()),
-                ("timezone".into(), "+05:30".into()),
-                (
-                    "spark.sql.session.timeZone".into(),
-                    "America/Los_Angeles".into(),
-                ),
-            ]);
-            assert_eq!(configured_session_time_zone(&conf), Some("UTC"));
-            conf.remove("TIMEZONE");
-            assert_eq!(configured_session_time_zone(&conf), Some("+05:30"));
-            conf.remove("timezone");
-            assert_eq!(
-                configured_session_time_zone(&conf),
-                Some("America/Los_Angeles")
-            );
-            conf.clear();
-            assert_eq!(configured_session_time_zone(&conf), None);
-        }
     }
 }
 

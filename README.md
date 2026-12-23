@@ -69,31 +69,35 @@ extra segments, query strings, fragments, and legacy `cliservice` placeholders
 are rejected with `HY009`. Existing warehouse and endpoint paths keep their
 warehouse behavior. No enablement setter is required.
 
-APC supports unbound SQL with multiple/compressed inline `ARROW_BATCH` batches,
-`ARROW_STREAM` attachments, logical-schema `COLUMN_BASED_SET` vectors, external
-complete IPC streams, and genuine resultless commands. Manifest-only results
-start with a targeted chunk-zero/row-offset-zero fetch. Continuation uses server
-chunk indices and actual per-page row counts, never deprecated manifest totals
-or chunk lists. Scalar bindings, native arrays, and remote catalogs still return
-`HYC00`; unparseable result data or a missing schema needed for bare batches or
-columnar vectors return `DataLoss` with `HY000`. Self-contained Arrow streams
-use their embedded schema. Informational format labels, logical metadata, counts,
-and echoed positions do not override usable Arrow data. Resultless commands need
-no manifest or explicit modified-row count, and SQL size limits are left to the
-server. Columnar TIMESTAMP strings use the session's configured `TIMEZONE`
-(including named zones and fixed offsets), ahead of `spark.sql.session.timeZone`,
-while TIMESTAMP_NTZ preserves its wall clock. Each cursor retains its decode zone.
-After SQL that may change session configuration (`SET`, `RESET`, scripts, `CALL`,
-or dynamic execution), new columnar TIMESTAMP results fail with `HYC00` rather
-than guessing the effective zone; use Arrow results or reopen the session.
-TIMESTAMP_NTZ, null timestamps, and Arrow results remain readable. Unparseable
-timestamps, unknown zone names, and ambiguous/nonexistent local instants fail
-with `DataLoss` rather than silently assuming UTC. CreateSession
-protocol negotiation remains separate from FAST session versions; neither missing
-negotiation nor V10 enables bound SQL or native batching in this increment. Local
-metadata remains available.
-Client-visible ODBC behavior also requires a matching driver consumer and
-server admission for its real identity; local tests do not establish admission.
+K1 supports unbound direct, prepared, and async SQL with complete Arrow delivery:
+multiple/compressed inline `ARROW_BATCH` batches, `ARROW_STREAM` attachments,
+paging, and external complete IPC streams. It reuses the warehouse SEA reader
+classes. A terminal manifest without data starts with a targeted
+chunk-zero/row-offset-zero fetch. Inline offsets advance by the page's batch row
+counts; external offsets use the final link's `row_offset + row_count` and its
+continuation. Deprecated APC manifest totals and chunk lists never establish
+emptiness, truncate results, or drive paging. SQL row limits remain independent.
+
+Arrow results require valid, nonempty `manifest.arrow_schema` bytes, including
+true zero-row results, which must contain a decoded zero-row batch. Attachments
+and external payloads are complete IPC streams; only bare `arrow_batches` need a
+schema prefix. Missing/malformed schemas, inconsistent physical value types,
+missing result payloads, and unknown formats fail with `DataLoss`/`HY000`.
+Genuine resultless commands need no synthetic Arrow schema or explicit
+modified-row count. SQL size limits are enforced by the server.
+
+Bound parameters, native arrays, remote catalogs, and `COLUMN_BASED_SET` return
+`HYC00` at their unfinished boundary; APC native batching remains ineligible.
+Local metadata remains available. Follow-up packages add:
+
+- **K2:** C ABI, napi, and pyo3 exposure of K1.
+- **K3:** Remote catalog APIs with Arrow results.
+- **K4:** `COLUMN_BASED_SET` vector/null-mask decoding.
+- **K5:** Negotiated V8 scalar bindings and eligible V10 native parameter arrays.
+
+Client-visible ODBC behavior requires a matching driver consumer and server
+admission for its real identity. No live APC validation has been run for this
+change; wire fixtures do not establish deployed support or the R17 polling proof.
 
 After opening a session, Rust consumers can call
 `Session::is_all_purpose_cluster` to read the frozen target kind without I/O.
@@ -108,9 +112,10 @@ standalone CloudFetch defaults to 16. ODBC supplies its own `MaxChunksInMemory`
 policy (default 32, ceiling 256), not the standalone default. CloudFetch retains
 its existing download/concurrency, retry, expiration-refresh, and compression
 policies. Disabling downloads rejects unexpected external links before storage
-access. CloudFetch retains link metadata for fetched pages. Each page selects its
-inline decoder from its payload; changes between inline and external delivery
-within one cursor fail explicitly rather than losing rows.
+access. APC target/org routing stays on SEA requests, not signed storage URLs or
+headers. CloudFetch retains link metadata for fetched pages. Supported Arrow
+formats choose stream or bare-batch decoding per page. Changes between inline
+and external delivery within one cursor fail explicitly rather than losing rows.
 
 Payload windows count the active chunk, queued chunks, and fetch/decode work in
 flight; they do not bound chunk bytes or RSS. The shared async terminal snapshot

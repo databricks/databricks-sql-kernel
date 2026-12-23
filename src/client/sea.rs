@@ -277,9 +277,6 @@ pub(crate) struct SeaRestTransport {
     config: TransportConfig,
     session_route: OnceLock<SessionRoute>,
     session_version: AtomicI64,
-    /// Captured only from CreateSession. Missing negotiation grants no
-    /// capability; APC bindings/native arrays remain disabled in this slice.
-    negotiated_protocol_version: OnceLock<Option<i64>>,
     reader_factory: OnceLock<ResultReaderFactory>,
     runtime_handle: OnceLock<RuntimeHandle>,
     statement_cleanup: OnceLock<StatementCleanupManager>,
@@ -292,10 +289,6 @@ impl std::fmt::Debug for SeaRestTransport {
             .field("target", &self.target)
             .field("config", &self.config)
             .field("session_version", &self.current_session_version())
-            .field(
-                "negotiated_protocol_version",
-                &self.negotiated_protocol_version,
-            )
             .field(
                 "reader_factory",
                 &if self.reader_factory.get().is_some() {
@@ -327,7 +320,6 @@ impl SeaRestTransport {
             config,
             session_route: OnceLock::new(),
             session_version: AtomicI64::new(NO_SESSION_VERSION),
-            negotiated_protocol_version: OnceLock::new(),
             reader_factory: OnceLock::new(),
             runtime_handle: OnceLock::new(),
             statement_cleanup: OnceLock::new(),
@@ -518,11 +510,6 @@ impl SeaRestTransport {
             external_links,
             inline_arrow_data: result.attachment,
             inline_arrow_batches: result.arrow_batches,
-            columnar_data: result
-                .columnar_data
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|_| Error::data_loss().message("malformed columnar result").with_sql_state("HY000"))?,
             inline_chunk_index: result.chunk_index,
             inline_row_offset: result.row_offset,
             inline_row_count: result.row_count,
@@ -535,16 +522,16 @@ impl SeaRestTransport {
         statement_id: &str,
     ) -> Result<ExecuteResultData> {
         let has_payload = result.attachment.is_some()
-            || result.columnar_data.is_some()
             || result.arrow_batches.as_ref().is_some_and(|b| !b.is_empty())
             || result
                 .external_links
                 .as_ref()
                 .is_some_and(|l| !l.is_empty());
         if !has_payload
-            && result.data_array.as_ref().is_some_and(|data| {
-                !data.is_empty()
-            })
+            && result
+                .data_array
+                .as_ref()
+                .is_some_and(|data| !data.is_empty())
         {
             return Err(Error::not_implemented()
                 .message("APC JSON results are not supported")
@@ -570,11 +557,6 @@ impl SeaRestTransport {
             external_links,
             inline_arrow_data: result.attachment,
             inline_arrow_batches: result.arrow_batches,
-            columnar_data: result
-                .columnar_data
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|_| Error::data_loss().message("malformed columnar result").with_sql_state("HY000"))?,
             inline_chunk_index: None,
             inline_row_offset: None,
             inline_row_count: None,
@@ -991,9 +973,6 @@ impl SeaRestTransport {
                 return Err(Error::not_implemented()
                     .message("APC bound parameters and native arrays are not supported")
                     .with_sql_state("HYC00"));
-            }
-            if let Some(factory) = self.reader_factory.get() {
-                factory.observe_session_sql(sql);
             }
         }
         let url = format!("{}/statements", self.base_url());
@@ -1752,15 +1731,10 @@ impl Transport for SeaRestTransport {
                 ))
             }
         })?;
-        if self.is_all_purpose_cluster() {
-            if session_response.session_id.is_empty() {
-                return Err(Error::data_loss()
-                    .message("APC session response is missing session_id")
-                    .with_sql_state("HY000"));
-            }
-            let _ = self
-                .negotiated_protocol_version
-                .set(session_response.negotiated_protocol_version);
+        if self.is_all_purpose_cluster() && session_response.session_id.is_empty() {
+            return Err(Error::data_loss()
+                .message("APC session response is missing session_id")
+                .with_sql_state("HY000"));
         }
         let route = if self.is_all_purpose_cluster() {
             SessionRoute::Standard {
@@ -2010,11 +1984,6 @@ impl Transport for SeaRestTransport {
         row_offset: i64,
         session_attribution: SessionAttribution,
     ) -> Result<(Option<crate::types::sea::ResultManifest>, ExecuteResultData)> {
-        if statement_id.is_empty() || chunk_index < 0 || row_offset < 0 {
-            return Err(Error::data_loss()
-                .message("invalid APC result cursor")
-                .with_sql_state("HY000"));
-        }
         let url = self.target_query(format!(
             "{}/statements/{}/result/chunks/{}?row_offset={}",
             self.statement_read_base_url(session_attribution),
@@ -2050,7 +2019,7 @@ impl Transport for SeaRestTransport {
                 .message("malformed APC result page")
                 .with_sql_state("HY000")
         })?;
-        let manifest = page.manifest.map(Into::into);
+        let manifest = page.manifest;
         let data = Self::convert_apc_result_data(page.data, statement_id)?;
         Ok((manifest, data))
     }
@@ -2721,7 +2690,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apc_negotiation_is_session_scoped_and_never_enables_native_batches() {
+    async fn apc_native_batches_stay_ineligible_regardless_of_server_version() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2748,10 +2717,6 @@ mod tests {
                 .create_session(None, None, HashMap::new())
                 .await
                 .unwrap();
-            assert_eq!(
-                transport.negotiated_protocol_version.get(),
-                Some(&negotiated)
-            );
             assert_eq!(
                 transport.current_session_version().unwrap().version_id,
                 99999

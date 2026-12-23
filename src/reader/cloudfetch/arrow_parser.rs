@@ -117,13 +117,13 @@ impl<'a> Read for MultiFrameLz4Reader<'a> {
     }
 }
 
-/// Decode APC batch messages after their separate schema, or a complete stream
-/// when `schema` is empty. Compression applies only to the payload bytes.
+/// Decode bare batch messages through the same IPC reader as complete streams.
+/// Only the payload is compressed; the separate schema stays uncompressed.
 pub(crate) fn parse_arrow_batch(
     schema: &[u8],
     batch: &[u8],
     compression: CompressionCodec,
-) -> Result<(arrow_schema::SchemaRef, Vec<RecordBatch>)> {
+) -> Result<Vec<RecordBatch>> {
     let schema = schema
         .strip_suffix(&[255, 255, 255, 255, 0, 0, 0, 0])
         .unwrap_or(schema);
@@ -131,21 +131,7 @@ pub(crate) fn parse_arrow_batch(
         CompressionCodec::None => Box::new(Cursor::new(batch)),
         CompressionCodec::Lz4Frame => Box::new(MultiFrameLz4Reader::new(batch)),
     };
-    let reader = StreamReader::try_new(BufReader::new(Cursor::new(schema).chain(payload)), None)
-        .map_err(|e| {
-            Error::data_loss()
-                .message(format!("invalid APC Arrow stream: {e}"))
-                .with_sql_state("HY000")
-        })?;
-    let schema = reader.schema();
-    let batches = reader
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| {
-            Error::data_loss()
-                .message(format!("invalid APC Arrow batch: {e}"))
-                .with_sql_state("HY000")
-        })?;
-    Ok((schema, batches))
+    read_arrow_ipc(Cursor::new(schema).chain(payload))
 }
 
 /// Parse Arrow IPC data into RecordBatches.
@@ -169,14 +155,6 @@ pub(crate) fn parse_arrow_batch(
 /// - If LZ4 decompression fails
 /// - If Arrow IPC parsing fails
 pub fn parse_arrow_ipc(data: &[u8], compression: CompressionCodec) -> Result<Vec<RecordBatch>> {
-    parse_arrow_ipc_with_schema(data, compression).map(|(_, batches)| batches)
-}
-
-/// Also retain the embedded schema when an IPC stream contains no record batches.
-pub(crate) fn parse_arrow_ipc_with_schema(
-    data: &[u8],
-    compression: CompressionCodec,
-) -> Result<(arrow_schema::SchemaRef, Vec<RecordBatch>)> {
     // Pipe the (possibly LZ4-decompressed) byte stream directly into the
     // Arrow IPC reader. The decompressed body is never materialized as a
     // single `Vec<u8>` — that removes the >2 GiB contiguous-buffer
@@ -199,6 +177,10 @@ pub(crate) fn parse_arrow_ipc_with_schema(
         CompressionCodec::None => Box::new(Cursor::new(data)),
     };
 
+    read_arrow_ipc(reader)
+}
+
+fn read_arrow_ipc(reader: impl Read) -> Result<Vec<RecordBatch>> {
     // Wrap in `BufReader` so the many small reads `StreamReader` issues
     // (4–8 byte continuation/length prefixes, then FlatBuffer metadata)
     // are coalesced into block-sized reads against `MultiFrameLz4Reader`
@@ -211,13 +193,12 @@ pub(crate) fn parse_arrow_ipc_with_schema(
     let stream = StreamReader::try_new(BufReader::new(reader), None)
         .map_err(|e| Error::io().message(format!("Failed to create Arrow IPC reader: {}", e)))?;
 
-    let schema = stream.schema();
     let batches: Vec<RecordBatch> = stream
         .into_iter()
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| Error::io().message(format!("Failed to read Arrow batches: {}", e)))?;
 
-    Ok((schema, batches))
+    Ok(batches)
 }
 
 #[cfg(test)]

@@ -11,11 +11,17 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
-- URL-selected all-purpose cluster SEA sessions with unbound execution, multiple
-  compressed inline Arrow batches, Arrow streams, logical-schema columnar results,
-  external complete IPC streams, targeted continuation/first fetch, and genuine
-  resultless commands. Bound parameters, native arrays, and remote catalogs still
-  fail explicitly. Deprecated APC totals never hide or truncate decoded rows.
+- URL-selected all-purpose cluster SEA sessions with unbound direct/prepared/async
+  execution and complete Arrow delivery through the shared SEA readers: multiple
+  compressed inline batches, Arrow stream attachments, external IPC streams,
+  targeted continuation/first fetch, true zero-row batches, and resultless commands.
+  Deprecated APC totals never hide or truncate decoded rows. Arrow results require
+  a physical manifest schema; malformed data/unknown formats return `HY000`.
+  Bound parameters, native arrays, remote catalogs, and `COLUMN_BASED_SET` remain
+  unsupported (`HYC00`). K2 adds binding exposure, K3 Arrow catalogs, K4 columnar
+  decoding, and K5 negotiated scalar/native-array support.
+- APC async handles retain the first terminal response for independent readers,
+  including initially delivered `CLOSED` rows, without cloning its payload.
   Inline payload windows include the consumer, queue, and fetch/decode in flight;
   existing CloudFetch download, compression, retry, and refresh policy is retained.
 - `Session::is_all_purpose_cluster` reports the frozen target kind after session
@@ -39,10 +45,10 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
-- **Breaking (Rust wire types):** `ResultData` gains `arrow_batches`,
-  `CreateSessionRequest` and `ExecuteStatementRequest` gain `backend_compute`,
-  and `CreateSessionResponse` gains `negotiated_protocol_version`. The new fields
-  are optional; existing field types are unchanged.
+- **Breaking (Rust wire types):** `ResultData` gains optional `arrow_batches`
+  (`NativeArrowBatch` elements); `CreateSessionRequest` and
+  `ExecuteStatementRequest` gain optional `backend_compute`. Existing field types
+  are unchanged.
 - Federation exchange now occurs on the first authenticated request rather than
   during preflight. Synchronous federation returns an error rather than skipping
   exchange when a current-thread runtime cannot drive it; use async headers there.
@@ -60,25 +66,6 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Fixed
 
-- APC columnar TIMESTAMP strings use the configured session time zone, including
-  named zones and UTC/GMT-prefixed offsets; TIMEZONE deterministically precedes
-  the Spark alias. Existing cursors retain their zone; after session-changing SQL,
-  new columnar TIMESTAMPs fail explicitly when the effective zone is unknown.
-  TIMESTAMP_NTZ keeps its wall clock. Partial page manifests retain omitted codecs
-  and schemas; schema-only external streams accept a declared zero row count.
-  Inline and external Arrow pages reconcile names and metadata before checking
-  value types against the cursor schema.
-- APC execution uses the Arrow payload's schema and row count without requiring
-  exact informational metadata, a result-format echo, or a modified-row count for
-  resultless commands. SQL size limits are enforced by the server.
-- Overlapping APC async status polls preserve terminal status and inline results;
-  materializing retained results avoids an extra payload copy.
-- Feature-flag cache keys retain the APC workspace org ID without adding its
-  SEA-only routing header to connector-service requests.
-- APC external payloads must match each link's declared row count, which supplies
-  subsequent fetch offsets. Only the final link's continuation is needed for a
-  page. Out-of-range signed columnar bytes fail instead of wrapping. Warehouse
-  look-ahead trimming is unchanged.
 - CloudFetch rejects stale scheduler claims when a late link page repopulates an
   already-consumed chunk, preventing duplicate successful storage downloads.
 

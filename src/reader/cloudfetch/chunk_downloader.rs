@@ -166,19 +166,10 @@ impl ChunkDownloader {
             }
         })?;
         if let Some(ref schema) = self.apc_schema {
-            let rows = batches
-                .iter()
-                .map(|batch| batch.num_rows() as i64)
-                .sum::<i64>();
-            if rows != link.row_count {
-                return Err(Error::data_loss()
-                    .message("APC external payload disagrees with its row count")
-                    .with_sql_state("HY000"));
-            }
             if batches.is_empty() {
-                // A schema-only IPC stream is a valid zero-row chunk. Preserve
-                // its cursor schema for the streaming provider's first batch.
-                batches.push(RecordBatch::new_empty(schema.clone()));
+                return Err(Error::data_loss()
+                    .message("APC external Arrow result has no record batch")
+                    .with_sql_state("HY000"));
             }
             for batch in &mut batches {
                 // Names and metadata are not a physical value-type contract.
@@ -214,7 +205,11 @@ impl ChunkDownloader {
         // `row_count`. The inline-Arrow path clamps via the manifest's
         // `total_row_count`; this is the CloudFetch-side equivalent so
         // both transports return exactly N rows.
-        let batches = Self::trim_to_row_count(batches, link.row_count);
+        let batches = if self.apc_schema.is_some() {
+            batches
+        } else {
+            Self::trim_to_row_count(batches, link.row_count)
+        };
 
         Ok(batches)
     }

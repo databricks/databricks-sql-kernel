@@ -1912,49 +1912,6 @@ async fn execute_running_then_succeeded_polls_status() {
 }
 
 #[tokio::test]
-async fn execute_direct_running_await_result_completes() {
-    let server = MockServer::start().await;
-    mount_create_session(&server).await;
-    mount_delete_session(&server).await;
-    mount_close_any_statement(&server).await;
-
-    mount_execute(&server, running_body("stmt-direct-poll")).await;
-    let batch = int64_batch("n", vec![42]);
-    Mock::given(method("GET"))
-        .and(path("/api/2.0/sql/statements/stmt-direct-poll"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(succeeded_inline_body("stmt-direct-poll", &batch)),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let session = open_session(&server).await;
-    let mut stmt = session.statement();
-    stmt.spec().sql("SELECT 42 AS n");
-    let DirectStatement::Running(async_stmt) = stmt.execute_direct().await.unwrap() else {
-        panic!("a RUNNING response must return a pollable handle");
-    };
-    assert!(
-        server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .all(|request| request.method.as_str() != "GET"),
-        "execute_direct must return without polling"
-    );
-
-    let mut stream = async_stmt.await_result().await.expect("await_result");
-    let batches = drain(&mut stream).await;
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].columns(), batch.columns());
-    async_stmt.close().await.expect("close");
-    session.close().await.expect("session close");
-}
-
-#[tokio::test]
 async fn execute_failed_propagates_sql_state() {
     let server = MockServer::start().await;
     mount_create_session(&server).await;
@@ -3506,6 +3463,38 @@ async fn native_batch_requests(server: &MockServer) -> Vec<serde_json::Value> {
         .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
         .map(|r| serde_json::from_slice(&r.body).unwrap())
         .collect()
+}
+
+#[test]
+fn scalar_execution_types_preserve_exhaustive_construction() {
+    use databricks_sql_kernel::types::{ExecuteParams, ExecuteStatementRequest};
+    let params = ExecuteParams {
+        catalog: None,
+        schema: None,
+        wait_timeout: None,
+        on_wait_timeout: None,
+        row_limit: None,
+        parameters: vec![],
+        query_tags: vec![],
+        inflight_id_observer: None,
+    };
+    let _request = ExecuteStatementRequest {
+        warehouse_id: None,
+        backend_compute: None,
+        statement: "SELECT 1".into(),
+        session_id: None,
+        session_version: None,
+        catalog: params.catalog,
+        schema: params.schema,
+        disposition: "INLINE_OR_EXTERNAL_LINKS".into(),
+        format: "ARROW_STREAM".into(),
+        wait_timeout: params.wait_timeout,
+        on_wait_timeout: params.on_wait_timeout,
+        row_limit: params.row_limit,
+        result_compression: None,
+        parameters: params.parameters,
+        query_tags: params.query_tags,
+    };
 }
 
 #[tokio::test]

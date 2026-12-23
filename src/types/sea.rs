@@ -216,7 +216,7 @@ pub struct ResultManifest {
 }
 
 /// Schema of the result set.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ResultSchema {
     pub column_count: i32,
     #[serde(default)]
@@ -290,8 +290,6 @@ pub struct ResultData {
     /// Bare Arrow IPC batches whose physical schema is carried in the manifest.
     #[serde(default)]
     pub arrow_batches: Option<Vec<NativeArrowBatch>>,
-    #[serde(default)]
-    pub columnar_data: Option<serde_json::Value>,
 }
 
 /// One bare Arrow IPC record-batch message; the schema lives in the manifest.
@@ -299,13 +297,15 @@ pub struct ResultData {
 pub struct NativeArrowBatch {
     #[serde(default, deserialize_with = "deserialize_base64_attachment")]
     pub batch: Option<Vec<u8>>,
+    #[serde(default)]
+    pub row_count: Option<i64>,
 }
 
 /// Deserialize base64-encoded attachment field from JSON.
 ///
 /// Decodes from the JSON string in place (borrowed when it has no escapes)
 /// rather than first copying a multi-MB attachment into an owned `String`.
-pub(crate) fn deserialize_base64_attachment<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+fn deserialize_base64_attachment<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -523,8 +523,6 @@ pub struct CreateSessionResponse {
     pub session_id: String,
     #[serde(default)]
     pub session_version: Option<SessionVersion>,
-    #[serde(default)]
-    pub negotiated_protocol_version: Option<i64>,
 }
 
 /// Response from fetching result chunks.

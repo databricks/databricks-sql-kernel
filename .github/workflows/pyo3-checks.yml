@@ -110,6 +110,10 @@ jobs:
           cargo: "true"
           uv: "true"
 
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           # pyo3 is a standalone workspace. The default "." mapping
@@ -131,8 +135,6 @@ jobs:
         with:
           # Pin uv to a known good version; bump deliberately.
           version: "0.11.14"
-          # uv provides Python 3.9 on Ubuntu 26.04; setup-python does not.
-          python-version: ${{ matrix.python-version }}
 
       - name: Install dev dependencies (uv sync)
         # No `--frozen` and no committed lockfile: per go/pinning-
@@ -161,11 +163,7 @@ jobs:
         # TLS feature choice cannot share a workspace with the kernel
         # default.
         working-directory: pyo3
-        # Rust tests embed libpython; uv keeps it outside the system loader path.
-        run: |
-          python_lib_dir="$(uv run --no-sync python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          LD_LIBRARY_PATH="${python_lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
-            uv run --no-sync cargo test
+        run: cargo test
 
       - name: "Build + install pyo3 wheel (maturin develop)"
         working-directory: pyo3
@@ -233,6 +231,10 @@ jobs:
           cargo: "true"
           uv: "true"
 
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           cache-workspaces: "pyo3 -> target"
@@ -244,8 +246,6 @@ jobs:
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: "0.11.14"
-          # uv provides Python 3.9 on Ubuntu 26.04; setup-python does not.
-          python-version: ${{ matrix.python-version }}
 
       - name: Install dev dependencies
         working-directory: pyo3
@@ -253,11 +253,7 @@ jobs:
 
       - name: Cargo unit tests
         working-directory: pyo3
-        # Rust tests embed libpython; uv keeps it outside the system loader path.
-        run: |
-          python_lib_dir="$(uv run --no-sync python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-          LD_LIBRARY_PATH="${python_lib_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
-            uv run --no-sync cargo test
+        run: cargo test
 
       - name: Build and install wheel
         working-directory: pyo3

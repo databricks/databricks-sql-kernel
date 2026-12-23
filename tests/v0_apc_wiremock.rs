@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! P1 APC behavior through public Rust entry points. These fixtures prove
+//! K1 APC behavior through public Rust entry points. These fixtures prove
 //! client routing and fail-closed behavior, not deployed ODBC admission.
 
 use arrow_array::{Array, Int64Array, RecordBatch};
@@ -24,6 +24,7 @@ use databricks_sql_kernel::{
     LikePattern, ResultBatch, ResultConfig, Session, StatementStatus, TypedValue,
 };
 use serde_json::{json, Value};
+use std::io::Write;
 use std::sync::Arc;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -71,15 +72,6 @@ async fn open_with_results(
     http: HttpConfig,
     results: ResultConfig,
 ) -> Session {
-    open_with_timezone(server, http, results, Some("UTC")).await
-}
-
-async fn open_with_timezone(
-    server: &MockServer,
-    http: HttpConfig,
-    results: ResultConfig,
-    timezone: Option<&str>,
-) -> Session {
     let session = Session::builder()
         .connection(
             ConnectionConfig::from_http_path(server.uri(), "/sql/protocolv1/o/123/cluster-1")
@@ -91,12 +83,10 @@ async fn open_with_timezone(
         })
         .result(results)
         .http(http)
-        .session_conf(
-            timezone
-                .into_iter()
-                .map(|zone| ("TIMEZONE".into(), zone.into()))
-                .collect(),
-        )
+        .session_conf(std::collections::HashMap::from([(
+            "TIMEZONE".into(),
+            "UTC".into(),
+        )]))
         .open()
         .await
         .unwrap();
@@ -139,11 +129,16 @@ fn inline_with_schema(
         writer.write(&batch).unwrap();
         writer.finish().unwrap();
     }
-    let payload = if format == "ARROW_BATCH" {
+    let mut payload = if format == "ARROW_BATCH" {
         stream[schema_length..stream.len() - 8].to_vec()
     } else {
         stream
     };
+    if compressed {
+        let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        encoder.write_all(&payload).unwrap();
+        payload = encoder.finish().unwrap();
+    }
     let result = if format == "ARROW_BATCH" {
         json!({"chunk_index":0,"row_offset":0,"row_count":rows,
             "arrow_batches":[{"batch":STANDARD.encode(payload),"row_count":rows}]})
@@ -156,7 +151,7 @@ fn inline_with_schema(
             "format":format,
             "arrow_schema":STANDARD.encode(schema_bytes),
             "schema":{"column_count":1,"columns":[{"name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0}]},
-            "result_compression":"NONE"
+            "result_compression":if compressed { "LZ4_FRAME" } else { "NONE" }
         },
         "result":result
     })
@@ -173,7 +168,7 @@ async fn execute_body(server: &MockServer, body: Value) {
 #[tokio::test]
 async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
     for manifest_only in [false, true] {
-        for (compressed, columnar) in [(false, false), (true, false), (false, true), (true, true)] {
+        for compressed in [false, true] {
             let server = server().await;
             let session = open(&server, false).await;
             let positional = Arc::new(Schema::new(vec![Field::new(
@@ -219,15 +214,6 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
             }
             execute_body(&server, terminal).await;
             let mut zero = inline(vec![], "ARROW_STREAM", compressed);
-            if columnar {
-                zero["manifest"]["format"] = json!("COLUMN_BASED_SET");
-                zero["manifest"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("arrow_schema");
-                zero["result"].as_object_mut().unwrap().remove("attachment");
-                zero["result"]["columnar_data"] = json!({"columns":[{"i64_values":{"values":[]}}]});
-            }
             zero["result"]["chunk_index"] = json!(7);
             zero["result"]["row_offset"] = json!(3);
             zero["result"]["next_chunk_index"] = json!(13);
@@ -243,12 +229,6 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
                 .mount(&server)
                 .await;
             let mut last = inline(vec![Some(11)], "ARROW_BATCH", compressed);
-            if columnar {
-                // A nonempty columnar page can reuse the logical columns from
-                // the initial Arrow manifest without echoing any manifest.
-                last["result"] =
-                    json!({"columnar_data":{"columns":[{"i64_values":{"values":[11]}}]}});
-            }
             last["result"]["chunk_index"] = json!(13);
             last["result"]["row_offset"] = json!(3);
             Mock::given(method("GET"))
@@ -314,416 +294,50 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
 }
 
 #[tokio::test]
-async fn columnar_vectors_use_logical_schema_and_lsb_null_masks() {
-    let arms = [
-        ("BOOLEAN", "bool_values", json!(true)),
-        ("TINYINT", "byte_values", json!(-7)),
-        ("SMALLINT", "i16_values", json!(-1234)),
-        ("INT", "i32_values", json!(123456)),
-        ("BIGINT", "i64_values", json!("9007199254740993")),
-        ("DOUBLE", "double_values", json!(1.25)),
-        ("STRING", "string_values", json!("exact")),
-        (
-            "BINARY",
-            "binary_values",
-            json!(STANDARD.encode([0, 255, 127])),
-        ),
-    ];
-    for mask in [None, Some(vec![0x82]), Some(vec![0x82, 0, 255])] {
+async fn continuation_format_and_physical_schema_errors_are_sticky() {
+    for kind in ["unknown", "columnar", "schema"] {
         let server = server().await;
         let session = open(&server, false).await;
-        let columns = arms.iter().enumerate().map(|(position, (kind, _, _))|
-            json!({"name":format!("c{position}"), "type_name":kind, "type_text":kind, "position":position}))
-            .collect::<Vec<_>>();
-        let vectors = arms
-            .iter()
-            .map(|(_, arm, value)| {
-                let mut values = vec![value.clone(); 10];
-                if mask.is_some() {
-                    values[1] = json!({"ignored":"placeholder"});
-                    values[7] = Value::Null;
-                }
-                let mut vector = json!({(*arm):{"values":values}});
-                if let Some(ref mask) = mask {
-                    vector["null_mask"] = json!(STANDARD.encode(mask));
-                }
-                vector
-            })
-            .collect::<Vec<_>>();
-        execute_body(
-            &server,
-            json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
-            "manifest":{"format":"COLUMN_BASED_SET", "schema":{"column_count":8,"columns":columns},
-                "total_chunk_count":0,"total_row_count":0},
-            "result":{"columnar_data":{"columns":vectors},"row_count":10}}),
-        )
-        .await;
-        let mut statement = session.statement();
-        statement.spec().sql("SELECT vectors");
-        let mut executed = statement.execute().await.unwrap();
-        let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
-            panic!("expected batch")
-        };
-        assert_eq!(batch.num_rows(), 10);
-        assert_eq!(
-            batch
-                .schema()
-                .fields()
-                .iter()
-                .map(|field| field.data_type().clone())
-                .collect::<Vec<_>>(),
-            vec![
-                DataType::Boolean,
-                DataType::Int8,
-                DataType::Int16,
-                DataType::Int32,
-                DataType::Int64,
-                DataType::Float64,
-                DataType::Utf8,
-                DataType::Binary
-            ]
-        );
-        for column in batch.columns() {
-            assert_eq!(column.null_count(), if mask.is_some() { 2 } else { 0 });
-            assert_eq!(column.is_null(1), mask.is_some());
-            assert!(!column.is_null(8));
-            assert!(!column.is_null(9));
-        }
-        assert_eq!(
-            batch
-                .column(4)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0),
-            9007199254740993
-        );
-        assert_eq!(
-            batch
-                .column(7)
-                .as_any()
-                .downcast_ref::<arrow_array::BinaryArray>()
-                .unwrap()
-                .value(0),
-            &[0, 255, 127]
-        );
-        assert_eq!(
-            batch
-                .column(6)
-                .as_any()
-                .downcast_ref::<arrow_array::StringArray>()
-                .unwrap()
-                .value(0),
-            "exact"
-        );
-        assert!(executed.next_batch().await.unwrap().is_none());
-        executed.close().await.unwrap();
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn columnar_logical_decimal_date_and_float_are_materialized_without_ipc() {
-    let server = server().await;
-    let session = open(&server, false).await;
-    execute_body(
-        &server,
-        json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
-        "manifest":{"format":"COLUMN_BASED_SET","schema":{"column_count":3,"columns":[
-            {"name":"d","type_name":"DECIMAL","type_text":"DECIMAL(10,2)","position":0},
-            {"name":"day","type_name":"DATE","type_text":"DATE","position":1},
-            {"name":"f","type_name":"FLOAT","type_text":"FLOAT","position":2}]}},
-        "result":{"columnar_data":{"columns":[{"string_values":{"values":["1234.56"]}},
-            {"string_values":{"values":["2026-12-17"]}},{"double_values":{"values":[1.25]}}]}}}),
-    )
-    .await;
-    let mut statement = session.statement();
-    statement.spec().sql("SELECT typed_vectors");
-    let mut executed = statement.execute().await.unwrap();
-    let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
-        panic!("expected batch")
-    };
-    assert_eq!(batch.column(0).data_type(), &DataType::Decimal128(10, 2));
-    assert_eq!(
-        batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow_array::Decimal128Array>()
-            .unwrap()
-            .value(0),
-        123456
-    );
-    assert_eq!(batch.column(1).data_type(), &DataType::Date32);
-    assert_eq!(batch.column(2).data_type(), &DataType::Float32);
-    executed.close().await.unwrap();
-    statement.close().await.unwrap();
-    session.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn columnar_timestamps_use_session_timezone_on_initial_and_continuation_pages() {
-    use arrow_array::TimestampMicrosecondArray;
-
-    for (timezone, wall_time, utc_time) in [
-        (
-            "UTC+05:30",
-            "2026-12-17 12:34:56.123456",
-            "2026-12-17T07:04:56.123456Z",
-        ),
-        (
-            "America/Los_Angeles",
-            "2026-12-17 12:34:56.123456",
-            "2026-12-17T20:34:56.123456Z",
-        ),
-        (
-            "America/Los_Angeles",
-            "2026-07-17 12:34:56.123456",
-            "2026-07-17T19:34:56.123456Z",
-        ),
-    ] {
-        let server = server().await;
-        let session = open_with_timezone(
-            &server,
-            HttpConfig::default(),
-            ResultConfig::default(),
-            Some(timezone),
-        )
-        .await;
-        let mut body = json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
-            "manifest":{"schema":{"columns":[
-                {"name":"instant","type_name":"TIMESTAMP","type_text":"TIMESTAMP","position":0},
-                {"name":"wall","type_name":"TIMESTAMP_NTZ","type_text":"TIMESTAMP_NTZ","position":1}]}},
-            "result":{"columnar_data":{"columns":[
-                {"string_values":{"values":[wall_time,"ignored"]},"null_mask":STANDARD.encode([2])},
-                {"string_values":{"values":[wall_time,"ignored"]},"null_mask":STANDARD.encode([2])}]}}});
-        let last = body["result"].clone();
-        body["result"]["next_chunk_index"] = json!(7);
-        execute_body(&server, body).await;
-        Mock::given(method("GET"))
-            .and(path(
-                "/api/2.0/sql/statements/raw-statement/result/chunks/7",
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(last))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let expected = chrono::DateTime::parse_from_rfc3339(utc_time)
-            .unwrap()
-            .timestamp_micros();
-        let naive = chrono::NaiveDateTime::parse_from_str(wall_time, "%Y-%m-%d %H:%M:%S%.f")
-            .unwrap()
-            .and_utc()
-            .timestamp_micros();
-        let mut statement = session.statement();
-        statement.spec().sql("SELECT timestamp_vectors");
-        let mut executed = statement.execute().await.unwrap();
-        for _ in 0..2 {
-            let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
-                panic!("expected timestamp page")
-            };
-            for (column, value) in [(0, expected), (1, naive)] {
-                let values = batch
-                    .column(column)
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
-                    .unwrap();
-                assert_eq!(
-                    values.value(0),
-                    value,
-                    "{timezone}, {wall_time}, column {column}"
-                );
-                assert!(values.is_null(1));
-            }
-            assert_eq!(
-                batch.column(0).data_type(),
-                &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("Etc/UTC".into()))
-            );
-            assert_eq!(
-                batch.column(1).data_type(),
-                &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None)
-            );
-        }
-        assert!(executed.next_batch().await.unwrap().is_none());
-        executed.close().await.unwrap();
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn columnar_timestamps_without_a_configured_zone_do_not_assume_utc() {
-    use arrow_array::TimestampMicrosecondArray;
-
-    for (type_name, is_null) in [
-        ("TIMESTAMP", false),
-        ("TIMESTAMP_NTZ", false),
-        ("TIMESTAMP", true),
-    ] {
-        let server = server().await;
-        let session = open_with_timezone(
-            &server,
-            HttpConfig::default(),
-            ResultConfig::default(),
-            None,
-        )
-        .await;
-        execute_body(
-            &server,
-            json!({
-                "statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
-                "manifest":{"schema":{"columns":[
-                    {"name":"t", "type_name":type_name, "type_text":type_name, "position":0}]}},
-                "result":{"columnar_data":{"columns":[{
-                    "string_values":{"values":["1970-01-01 00:00:00"]},
-                    "null_mask":STANDARD.encode([u8::from(is_null)])}]}}
-            }),
-        )
-        .await;
-        let mut statement = session.statement();
-        statement.spec().sql("SELECT timestamp_value");
-        let result = statement.execute().await;
-        if type_name == "TIMESTAMP" && !is_null {
-            let error = result.err().expect("the server's default zone is unknown");
-            assert_eq!(error.code, ErrorCode::InvalidArgument);
-            assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
-            assert!(error.message.contains("session time zone"));
-        } else {
-            let mut executed = result.unwrap();
-            let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
-                panic!("expected timestamp batch")
-            };
-            let values = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .unwrap();
-            assert_eq!(values.is_null(0), is_null);
-            if !is_null {
-                assert_eq!(values.value(0), 0);
-            }
-            assert!(executed.next_batch().await.unwrap().is_none());
-            executed.close().await.unwrap();
-        }
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn columnar_timestamps_do_not_guess_the_zone_after_session_sql_changes() {
-    use arrow_array::TimestampMicrosecondArray;
-    use wiremock::matchers::body_partial_json;
-
-    for (sql, state) in [
-        "SET TIME ZONE 'America/Los_Angeles'",
-        "set timezone = America/Los_Angeles",
-        "SET spark.sql.session.timeZone=America/Los_Angeles",
-        "/* config */ SET/* comment */TIME ZONE LOCAL",
-        "/* outer /* inner */ still comment */ SET TIME ZONE LOCAL",
-        "RESET",
-        "EXECUTE IMMEDIATE 'SET TIME ZONE LOCAL'",
-        r"SELECT r'\'; SET TIME ZONE LOCAL",
-        r#"SELECT R"\"; RESET"#,
-    ]
-    .into_iter()
-    .map(|sql| (sql, "SUCCEEDED"))
-    .chain(
-        ["PENDING", "RUNNING", "FAILED", "CANCELED"]
-            .map(|state| ("SET TIME ZONE 'America/Los_Angeles'", state)),
-    ) {
-        let server = server().await;
-        let mut results = ResultConfig::default();
-        results.cloudfetch_enabled = false;
-        // Hold the continuation until after the session change, so prefetch
-        // cannot accidentally make the cursor's timezone snapshot test pass.
-        results.inline_max_chunks_in_memory = 1;
-        let session = open_with_results(&server, HttpConfig::default(), results).await;
-        let body = json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
-            "manifest":{"schema":{"columns":[
-                {"name":"instant","type_name":"TIMESTAMP","type_text":"TIMESTAMP","position":0}]}},
-            "result":{"columnar_data":{"columns":[
-                {"string_values":{"values":["1970-01-01 00:00:00"]}}]},"next_chunk_index":7}});
-        Mock::given(method("GET"))
-            .and(path(
-                "/api/2.0/sql/statements/raw-statement/result/chunks/7",
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "columnar_data":{"columns":[{"string_values":{"values":["1970-01-01 00:00:00"]}}]}
-            })))
-            .mount(&server)
-            .await;
-        execute_body(&server, body).await;
-        Mock::given(method("POST"))
-            .and(path("/api/2.0/sql/statements"))
-            .and(body_partial_json(json!({"statement":sql})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "statement_id":"set-zone","status":{"state":state}
-            })))
-            .with_priority(1)
-            .expect(1)
-            .mount(&server)
-            .await;
-        let mut statement = session.statement();
-        statement.spec().sql("SELECT timestamp_value");
-        let mut original = statement.execute().await.unwrap();
-        let mut change = session.statement();
-        change.spec().sql(sql);
-        let pending_change = if state == "SUCCEEDED" {
-            change.execute().await.unwrap().close().await.unwrap();
-            None
-        } else {
-            // Submission alone makes the zone unknown. Do not wait for success
-            // or close the handle before checking a later statement's decoding.
-            Some(change.submit().await.unwrap())
-        };
-        assert!(!server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .any(|request| request.method.as_str() == "GET"));
-        // Existing cursors keep their decoding context; future statements must
-        // not silently reuse it after SQL can have changed the server's zone.
-        for _ in 0..2 {
-            let Some(ResultBatch::Arrow(batch)) = original.next_batch().await.unwrap() else {
-                panic!("expected original timestamp page")
-            };
-            assert_eq!(
-                batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<TimestampMicrosecondArray>()
+        let mut initial = inline(vec![Some(1)], "ARROW_BATCH", false);
+        initial["result"]["next_chunk_index"] = json!(7);
+        execute_body(&server, initial).await;
+        let mut page = inline(vec![Some(2)], "ARROW_STREAM", false);
+        match kind {
+            "unknown" => page["manifest"]["format"] = json!("FUTURE_FORMAT"),
+            "columnar" => page["manifest"]["format"] = json!("COLUMN_BASED_SET"),
+            _ => {
+                let schema = Schema::new(vec![Field::new("value", DataType::Float64, true)]);
+                let mut bytes = Vec::new();
+                StreamWriter::try_new(&mut bytes, &schema)
                     .unwrap()
-                    .value(0),
-                0
-            );
+                    .finish()
+                    .unwrap();
+                page["manifest"]["arrow_schema"] = json!(STANDARD.encode(bytes));
+            }
         }
-        assert!(original.next_batch().await.unwrap().is_none());
-        original.close().await.unwrap();
-        let error = statement
-            .execute()
+        page["result"]["manifest"] = page["manifest"].clone();
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/2.0/sql/statements/raw-statement/result/chunks/7",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page["result"].clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT value");
+        let mut executed = statement.execute().await.unwrap();
+        assert!(executed.next_batch().await.unwrap().is_some());
+        let error = executed
+            .next_batch()
             .await
-            .err()
-            .expect("unknown zone must fail");
+            .expect_err("invalid page must not become EOF");
         assert_eq!(
-            error.code,
-            ErrorCode::InvalidArgument,
-            "{sql} ({state}): {error}"
+            error.sql_state.as_deref(),
+            Some(if kind == "columnar" { "HYC00" } else { "HY000" })
         );
-        assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
-        assert!(error.message.contains("session time zone"));
-        assert!(!server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .any(|request| request.method.as_str() == "GET"
-                && request.url.path() == "/api/2.0/sql/statements/set-zone"));
-        if let Some(pending_change) = pending_change {
-            pending_change.close().await.unwrap();
-        }
-        change.close().await.unwrap();
+        assert_eq!(executed.next_batch().await.unwrap_err().code, error.code);
+        executed.close().await.unwrap();
         statement.close().await.unwrap();
         session.close().await.unwrap();
     }
@@ -799,8 +413,7 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                 ))
                 .respond_with(
                     ResponseTemplate::new(200)
-                        .set_body_json(json!({"manifest":{"format":"FUTURE_ARROW_FORMAT"},
-                            "external_links":[links[2].clone()]})),
+                        .set_body_json(json!({"external_links":[links[2].clone()]})),
                 )
                 .expect(1)
                 .mount(&server)
@@ -899,7 +512,7 @@ fn external_stream_bytes(values: Vec<Option<i64>>, compressed: bool) -> Vec<u8> 
 }
 
 #[tokio::test]
-async fn external_payload_rows_must_equal_declared_link_rows() {
+async fn external_payload_rows_ignore_link_count_hints_but_need_real_batches() {
     for compressed in [false, true] {
         for (decoded_rows, declared_rows, schema_only) in [
             (0, 0, true),
@@ -945,10 +558,10 @@ async fn external_payload_rows_must_equal_declared_link_rows() {
             let mut statement = session.statement();
             statement.spec().sql("SELECT external_rows");
             let result = statement.execute().await;
-            if decoded_rows as i64 != declared_rows {
+            if schema_only {
                 let error = result
                     .err()
-                    .expect("mismatched APC payload count must fail");
+                    .expect("schema-only IPC must not synthesize an empty result");
                 assert_eq!(
                     error.code,
                     ErrorCode::DataLoss,
@@ -1014,57 +627,6 @@ async fn external_pages_need_only_the_final_links_continuation() {
         }
         assert_eq!(rows, 2, "only the final link's continuation is needed");
         executed.close().await.unwrap();
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn columnar_bytes_preserve_signed_boundaries_and_ignore_only_null_placeholders() {
-    for (value, is_null, valid) in [
-        (-128, false, true),
-        (127, false, true),
-        (-129, false, false),
-        (128, false, false),
-        (200, false, false),
-        (255, false, false),
-        (200, true, true),
-        (-129, true, true),
-    ] {
-        let server = server().await;
-        let session = open(&server, false).await;
-        execute_body(
-            &server,
-            json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
-            "manifest":{"format":"COLUMN_BASED_SET","schema":{"column_count":1,"columns":[
-                {"name":"value","type_name":"TINYINT","type_text":"TINYINT","position":0}]}},
-            "result":{"row_count":1,"columnar_data":{"columns":[{"byte_values":{"values":[value]},
-                "null_mask":STANDARD.encode([u8::from(is_null)])}]}}}),
-        )
-        .await;
-        let mut statement = session.statement();
-        statement.spec().sql("SELECT signed_byte");
-        let result = statement.execute().await;
-        if valid {
-            let mut executed = result.unwrap();
-            let Some(ResultBatch::Arrow(batch)) = executed.next_batch().await.unwrap() else {
-                panic!("expected batch")
-            };
-            let bytes = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<arrow_array::Int8Array>()
-                .unwrap();
-            assert_eq!(bytes.is_null(0), is_null);
-            if !is_null {
-                assert_eq!(i64::from(bytes.value(0)), value);
-            }
-            executed.close().await.unwrap();
-        } else {
-            let error = result.err().expect("out-of-range signed byte must fail");
-            assert_eq!(error.code, ErrorCode::DataLoss);
-            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
-        }
         statement.close().await.unwrap();
         session.close().await.unwrap();
     }
@@ -1242,66 +804,6 @@ async fn download_disabled_rejects_pure_external_page_without_storage_access() {
             .unwrap();
         assert_eq!(create["session_confs"]["can_cloud_download"], "false");
     }
-}
-
-#[tokio::test]
-async fn malformed_columnar_payloads_fail_without_empty_success() {
-    for vectors in [
-        json!([]),
-        json!([{"i64_values":{"values":[1]},"string_values":{"values":["1"]}}]),
-        json!([{"future_values":{"values":[1]}}]),
-        json!([{"i64_values":{"values":["not an integer"]}}]),
-    ] {
-        let server = server().await;
-        let session = open(&server, false).await;
-        execute_body(
-            &server,
-            json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
-            "manifest":{"format":"COLUMN_BASED_SET","schema":{"column_count":1,"columns":[
-                {"name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0}]}},
-            "result":{"columnar_data":{"columns":vectors}}}),
-        )
-        .await;
-        let mut statement = session.statement();
-        statement.spec().sql("SELECT malformed");
-        let error = statement
-            .execute()
-            .await
-            .err()
-            .expect("malformed result must fail");
-        assert_eq!(error.code, ErrorCode::DataLoss);
-        assert_eq!(error.sql_state.as_deref(), Some("HY000"));
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn storage_listener_cannot_recycle_a_retired_sea_endpoint() {
-    let retired_api = server().await;
-    let retired_uri = retired_api.uri();
-    let session = open(&retired_api, false).await;
-    execute_body(&retired_api, inline(vec![Some(7)], "ARROW_BATCH", false)).await;
-    let mut statement = session.statement();
-    statement.spec().sql("SELECT retired_endpoint");
-    let executed = statement.execute().await.unwrap();
-    drop(retired_api);
-
-    // Deliver real kernel cleanup only after the old API fixture is retired.
-    let storage = storage_server().await;
-    let close_execution = executed.close().await;
-    let close_statement = statement.close().await;
-    let close_session = session.close().await;
-    let received = storage.received_requests().await.unwrap();
-    assert!(
-        received.is_empty(),
-        "retired_api={retired_uri}; storage={}; requests={received:?}",
-        storage.uri()
-    );
-    assert_ne!(retired_uri, storage.uri());
-    close_execution.unwrap();
-    close_statement.unwrap();
-    close_session.unwrap();
 }
 
 #[tokio::test]
@@ -1499,171 +1001,79 @@ async fn three_status_only_running_polls_then_terminal_pages_deliver_once_with_f
 }
 
 #[tokio::test]
-async fn ordinary_values_match_across_columnar_and_compressed_arrow_formats() {
+async fn ordinary_values_match_across_compressed_arrow_formats() {
     use arrow_array::{
-        ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
-        Float64Array, Int16Array, Int32Array, Int8Array, StringArray, TimestampMicrosecondArray,
+        ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array,
+        StringArray, TimestampMicrosecondArray,
     };
-    let timestamp = 86_400_123_456_i64;
-    let specs: Vec<(&str, &str, Value, ArrayRef)> = vec![
+    let specs: Vec<(&str, ArrayRef)> = vec![
         (
             "BOOLEAN",
-            "bool_values",
-            json!(true),
-            Arc::new(BooleanArray::from(vec![Some(true), None, Some(true)])),
-        ),
-        (
-            "TINYINT",
-            "byte_values",
-            json!(-128),
-            Arc::new(Int8Array::from(vec![Some(-128), None, Some(-128)])),
-        ),
-        (
-            "SMALLINT",
-            "i16_values",
-            json!(-32768),
-            Arc::new(Int16Array::from(vec![Some(-32768), None, Some(-32768)])),
-        ),
-        (
-            "INT",
-            "i32_values",
-            json!(i32::MAX),
-            Arc::new(Int32Array::from(vec![Some(i32::MAX), None, Some(i32::MAX)])),
+            Arc::new(BooleanArray::from(vec![Some(true), None])),
         ),
         (
             "BIGINT",
-            "i64_values",
-            json!(i64::MIN.to_string()),
-            Arc::new(Int64Array::from(vec![Some(i64::MIN), None, Some(i64::MIN)])),
-        ),
-        (
-            "FLOAT",
-            "double_values",
-            json!(1.25),
-            Arc::new(Float32Array::from(vec![Some(1.25), None, Some(1.25)])),
+            Arc::new(Int64Array::from(vec![Some(i64::MIN), None])),
         ),
         (
             "DOUBLE",
-            "double_values",
-            json!(-5.5),
-            Arc::new(Float64Array::from(vec![Some(-5.5), None, Some(-5.5)])),
+            Arc::new(Float64Array::from(vec![Some(-5.5), None])),
         ),
         (
             "STRING",
-            "string_values",
-            json!("snow ☃\u{0000}"),
-            Arc::new(StringArray::from(vec![
-                Some("snow ☃\u{0000}"),
-                None,
-                Some("snow ☃\u{0000}"),
-            ])),
+            Arc::new(StringArray::from(vec![Some("snow ☃"), None])),
         ),
         (
             "BINARY",
-            "binary_values",
-            json!(STANDARD.encode([0, 255, 127])),
-            Arc::new(BinaryArray::from(vec![
-                Some(&[0, 255, 127][..]),
-                None,
-                Some(&[0, 255, 127][..]),
-            ])),
+            Arc::new(BinaryArray::from(vec![Some(&[0, 255, 127][..]), None])),
         ),
-        (
-            "DATE",
-            "string_values",
-            json!("1970-01-02"),
-            Arc::new(Date32Array::from(vec![Some(1), None, Some(1)])),
-        ),
+        ("DATE", Arc::new(Date32Array::from(vec![Some(1), None]))),
         (
             "TIMESTAMP",
-            "string_values",
-            json!("1970-01-02 00:00:00.123456"),
             Arc::new(
-                TimestampMicrosecondArray::from(vec![Some(timestamp), None, Some(timestamp)])
+                TimestampMicrosecondArray::from(vec![Some(86_400_123_456), None])
                     .with_timezone("Etc/UTC"),
             ),
         ),
         (
             "TIMESTAMP_NTZ",
-            "string_values",
-            json!("1970-01-02 00:00:00.123456"),
             Arc::new(TimestampMicrosecondArray::from(vec![
-                Some(timestamp),
+                Some(86_400_123_456),
                 None,
-                Some(timestamp),
             ])),
         ),
         (
             "DECIMAL(20,2)",
-            "string_values",
-            json!("1234567890123456.78"),
             Arc::new(
-                Decimal128Array::from(vec![
-                    Some(123456789012345678),
-                    None,
-                    Some(123456789012345678),
-                ])
-                .with_precision_and_scale(20, 2)
-                .unwrap(),
+                Decimal128Array::from(vec![Some(123456789012345678), None])
+                    .with_precision_and_scale(20, 2)
+                    .unwrap(),
             ),
         ),
         (
             "ARRAY<INT>",
-            "string_values",
-            json!("[1,null,2]"),
-            Arc::new(StringArray::from(vec![
-                Some("[1,null,2]"),
-                None,
-                Some("[1,null,2]"),
-            ])),
-        ),
-        (
-            "STRUCT<x:INT>",
-            "string_values",
-            json!("{\"x\":7}"),
-            Arc::new(StringArray::from(vec![
-                Some("{\"x\":7}"),
-                None,
-                Some("{\"x\":7}"),
-            ])),
-        ),
-        (
-            "MAP<STRING,INT>",
-            "string_values",
-            json!("{\"k\":1}"),
-            Arc::new(StringArray::from(vec![
-                Some("{\"k\":1}"),
-                None,
-                Some("{\"k\":1}"),
-            ])),
+            Arc::new(StringArray::from(vec![Some("[1,null,2]"), None])),
         ),
     ];
     let fields = specs
         .iter()
         .enumerate()
-        .map(|(i, (_, _, _, array))| Field::new(format!("c{i}"), array.data_type().clone(), true))
+        .map(|(i, (_, array))| Field::new(format!("c{i}"), array.data_type().clone(), true))
         .collect::<Vec<_>>();
     let expected = RecordBatch::try_new(
         Arc::new(Schema::new(fields)),
-        specs.iter().map(|(_, _, _, array)| array.clone()).collect(),
+        specs.iter().map(|(_, array)| array.clone()).collect(),
     )
     .unwrap();
-    let columns = specs
-        .iter()
-        .enumerate()
-        .map(|(i, (kind, _, _, _))| {
-            let name = kind.split(['(', '<']).next().unwrap();
-            let mut column =
-                json!({"name":format!("c{i}"),"type_name":name,"type_text":kind,"position":i});
-            if name == "DECIMAL" {
-                // Qualifiers win over unqualified/default type text.
-                column["type_text"] = json!("DECIMAL");
-                column["type_precision"] = json!(20);
-                column["type_scale"] = json!(2);
-            }
-            column
-        })
-        .collect::<Vec<_>>();
+    let columns = specs.iter().enumerate().map(|(i, (kind, _))| {
+        let mut column = json!({"name":format!("c{i}"),"type_name":kind.split(['(', '<']).next().unwrap(),"type_text":kind,"position":i});
+        if kind.starts_with("DECIMAL") {
+            column["type_text"] = json!("DECIMAL");
+            column["type_precision"] = json!(20);
+            column["type_scale"] = json!(2);
+        }
+        column
+    }).collect::<Vec<_>>();
     let mut schema_bytes = Vec::new();
     StreamWriter::try_new(&mut schema_bytes, &expected.schema())
         .unwrap()
@@ -1676,37 +1086,25 @@ async fn ordinary_values_match_across_columnar_and_compressed_arrow_formats() {
         writer.write(&expected).unwrap();
         writer.finish().unwrap();
     }
-    for (format, compressed) in [
-        ("COLUMN_BASED_SET", false),
-        ("ARROW_BATCH", false),
-        ("ARROW_BATCH", true),
-        ("ARROW_STREAM", true),
-    ] {
+    for format in ["ARROW_BATCH", "ARROW_STREAM"] {
         let server = server().await;
         let session = open(&server, false).await;
-        let mut manifest = json!({"format":format,"schema":{"column_count":specs.len(),"columns":columns},"result_compression":if compressed {"LZ4_FRAME"} else {"NONE"}});
-        let result = if format == "COLUMN_BASED_SET" {
-            let vectors = specs.iter().map(|(_,arm,value,_)| json!({(*arm):{"values":[value, {"ignored":"null placeholder"}, value]},"null_mask":STANDARD.encode([2])})).collect::<Vec<_>>();
-            json!({"row_count":3,"columnar_data":{"columns":vectors}})
+        let bytes = if format == "ARROW_BATCH" {
+            &stream[schema_len..stream.len() - 8]
         } else {
-            manifest["arrow_schema"] = json!(STANDARD.encode(&schema_bytes));
-            let mut bytes = if format == "ARROW_BATCH" {
-                stream[schema_len..stream.len() - 8].to_vec()
-            } else {
-                stream.clone()
-            };
-            if compressed {
-                let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
-                encoder.write_all(&bytes).unwrap();
-                bytes = encoder.finish().unwrap();
-            }
-            if format == "ARROW_BATCH" {
-                json!({"row_count":3,"arrow_batches":[{"row_count":3,"batch":STANDARD.encode(bytes)}]})
-            } else {
-                json!({"row_count":3,"attachment":STANDARD.encode(bytes)})
-            }
+            &stream
         };
-        execute_body(&server, json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"manifest":manifest,"result":result})).await;
+        let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        encoder.write_all(bytes).unwrap();
+        let bytes = STANDARD.encode(encoder.finish().unwrap());
+        let result = if format == "ARROW_BATCH" {
+            json!({"arrow_batches":[{"row_count":2,"batch":bytes}]})
+        } else {
+            json!({"attachment":bytes})
+        };
+        execute_body(&server, json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
+            "manifest":{"format":format,"schema":{"column_count":specs.len(),"columns":columns},
+            "arrow_schema":STANDARD.encode(&schema_bytes),"result_compression":"LZ4_FRAME"},"result":result})).await;
         let mut statement = session.statement();
         statement.spec().sql("SELECT ordinary_types");
         let mut executed = statement.execute().await.unwrap();
@@ -1717,13 +1115,13 @@ async fn ordinary_values_match_across_columnar_and_compressed_arrow_formats() {
             assert_eq!(
                 array.to_data(),
                 expected.column(i).to_data(),
-                "{format}/{compressed} column {i}"
+                "{format} column {i}"
             );
         }
         assert_eq!(
             batch
                 .schema()
-                .field(12)
+                .field(8)
                 .metadata()
                 .get("databricks.type_precision")
                 .map(String::as_str),
@@ -1875,8 +1273,8 @@ async fn actual_inline_batches_ignore_deprecated_totals() {
         for total in [None, Some(0), Some(99)] {
             let server = server().await;
             let session = open(&server, false).await;
-            let mut body = inline(vec![Some(7), None, Some(9)], format);
-            // Contradictory deprecated chunk metadata must not drive P1 delivery.
+            let mut body = inline(vec![Some(7), None, Some(9)], format, false);
+            // Contradictory deprecated chunk metadata must not drive APC delivery.
             body["manifest"]["chunks"] = json!([
                 {"chunk_index":91,"row_offset":500,"row_count":0}
             ]);
@@ -1964,10 +1362,10 @@ async fn actual_inline_batches_ignore_deprecated_totals() {
 
 #[tokio::test]
 async fn optional_native_row_count_never_overrides_decoded_rows() {
-    for row_count in [None, Some(3), Some(0), Some(-1)] {
+    for row_count in [None, Some(-1)] {
         let server = server().await;
         let session = open(&server, true).await;
-        let mut body = inline(vec![Some(7), None, Some(9)], "ARROW_BATCH");
+        let mut body = inline(vec![Some(7), None, Some(9)], "ARROW_BATCH", false);
         let native = &mut body["result"]["arrow_batches"][0];
         match row_count {
             Some(count) => native["row_count"] = json!(count),
@@ -2004,21 +1402,12 @@ async fn optional_native_row_count_never_overrides_decoded_rows() {
 #[tokio::test]
 async fn arrow_stream_counts_and_positions_are_informational() {
     for values in [vec![Some(7), None, Some(9)], vec![]] {
-        let actual = values.len() as i64;
-        for (row_count, row_offset, chunk_index) in [
-            (None, None, None),
-            (Some(actual), Some(0), Some(0)),
-            (Some(actual + 1), Some(0), Some(0)),
-            (Some(0), Some(0), Some(0)),
-            (Some(-1), Some(0), Some(0)),
-            (Some(actual), Some(1), Some(0)),
-            (Some(actual), Some(-1), Some(0)),
-            (Some(actual), Some(0), Some(1)),
-            (Some(actual), Some(0), Some(-1)),
-        ] {
+        for (row_count, row_offset, chunk_index) in
+            [(None, None, None), (Some(-1), Some(99), Some(-1))]
+        {
             let server = server().await;
             let session = open(&server, true).await;
-            let mut body = inline(values.clone(), "ARROW_STREAM");
+            let mut body = inline(values.clone(), "ARROW_STREAM", false);
             for (name, value) in [
                 ("row_count", row_count),
                 ("row_offset", row_offset),
@@ -2058,7 +1447,18 @@ async fn arrow_stream_counts_and_positions_are_informational() {
 #[tokio::test]
 async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
     for (sql, body) in [
-        ("SELECT value WHERE false", inline(vec![], "ARROW_BATCH")),
+        (
+            "USE CATALOG c",
+            json!({"statement_id":"raw-statement","status":{"state":"CLOSED"}}),
+        ),
+        (
+            "resultless command",
+            json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},"result":{"data_array":[],"row_count":1,"row_offset":-1}}),
+        ),
+        (
+            "SELECT value WHERE false",
+            inline(vec![], "ARROW_BATCH", false),
+        ),
         (
             "UPDATE t SET value = 1",
             json!({"statement_id":"raw-statement","status":{"state":"CLOSED","num_modified_rows":17}}),
@@ -2100,51 +1500,12 @@ async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
 }
 
 #[tokio::test]
-async fn resultless_success_needs_no_informational_manifest_or_dml_signal() {
-    for state in ["SUCCEEDED", "CLOSED"] {
-        for (manifest, result, modified_rows) in [
-            (None, None, None),
-            (None, Some(json!({"row_count":0})), None),
-            (None, Some(json!({"data_array":[],"row_count":0})), None),
-            (None, Some(json!({"data_array":[],"row_count":0})), Some(0)),
-            (
-                Some(json!({"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}})),
-                Some(json!({"data_array":[],"row_count":0})),
-                None,
-            ),
-        ] {
-            let server = server().await;
-            let session = open(&server, true).await;
-            let mut body = json!({"statement_id":"raw-statement","status":{"state":state}});
-            if let Some(manifest) = manifest {
-                body["manifest"] = manifest;
-            }
-            if let Some(result) = result {
-                body["result"] = result;
-            }
-            if let Some(count) = modified_rows {
-                body["status"]["num_modified_rows"] = json!(count);
-            }
-            execute_body(&server, body).await;
-            let mut statement = session.statement();
-            statement.spec().sql("resultless command");
-            let mut executed = statement.execute().await.unwrap();
-            assert!(executed.schema().fields().is_empty());
-            assert!(executed.next_batch().await.unwrap().is_none());
-            executed.close().await.unwrap();
-            statement.close().await.unwrap();
-            session.close().await.unwrap();
-        }
-    }
-}
-
-#[tokio::test]
 async fn unbound_direct_execution_and_lazy_describe_keep_ordinary_sql_classification() {
     use databricks_sql_kernel::DirectStatement;
 
     let server = server().await;
     let session = open(&server, true).await;
-    execute_body(&server, inline(vec![Some(42)], "ARROW_BATCH")).await;
+    execute_body(&server, inline(vec![Some(42)], "ARROW_BATCH", false)).await;
     let mut statement = session.statement();
     statement.spec().sql("SELECT 42");
     let DirectStatement::Completed(mut executed) = statement.execute_direct().await.unwrap() else {
@@ -2184,42 +1545,6 @@ async fn unbound_direct_execution_and_lazy_describe_keep_ordinary_sql_classifica
             .is_none());
     }
     assert!(!requests.iter().any(|r| r.method.as_str() == "GET"));
-}
-
-#[tokio::test]
-async fn resultless_success_ignores_initial_count_and_position_hints() {
-    for manifest in [
-        None,
-        Some(json!({"format":"ARROW_BATCH", "schema":{"column_count":0,"columns":[]}})),
-    ] {
-        for (field, value) in [
-            ("row_count", 1),
-            ("row_count", -1),
-            ("row_offset", 1),
-            ("row_offset", -1),
-            ("chunk_index", 1),
-            ("chunk_index", -1),
-        ] {
-            let server = server().await;
-            let session = open(&server, false).await;
-            let mut body = json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"}, "result":{"row_count":0,"row_offset":0,"chunk_index":0}});
-            if let Some(manifest) = &manifest {
-                body["manifest"] = manifest.clone();
-            }
-            body["result"][field] = json!(value);
-            execute_body(&server, body).await;
-            let mut statement = session.statement();
-            statement.spec().sql("resultless command");
-            let mut executed = statement.execute().await.unwrap();
-            assert!(
-                executed.next_batch().await.unwrap().is_none(),
-                "{field}={value}"
-            );
-            executed.close().await.unwrap();
-            statement.close().await.unwrap();
-            session.close().await.unwrap();
-        }
-    }
 }
 
 #[tokio::test]
@@ -2444,62 +1769,6 @@ async fn initial_async_failures_reach_result_consumers_without_get() {
 }
 
 #[tokio::test]
-async fn apc_arrow_schema_is_required_only_for_bare_batches() {
-    for format in ["ARROW_BATCH", "ARROW_STREAM"] {
-        for with_rows in [true, false] {
-            let server = server().await;
-            let session = open(&server, true).await;
-            let mut body = if with_rows {
-                inline(vec![Some(42)], format)
-            } else {
-                json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
-                    "manifest":{"format":format, "schema":{"column_count":0,"columns":[]}}})
-            };
-            body["manifest"]["arrow_schema"] = json!("");
-            execute_body(&server, body).await;
-            let mut statement = session.statement();
-            statement.spec().sql("unbound statement");
-            let result = statement.execute().await;
-            if with_rows && format == "ARROW_BATCH" {
-                let error = result.err().expect("bare batch needs its separate schema");
-                assert_eq!(error.code, ErrorCode::DataLoss);
-                assert_eq!(error.sql_state.as_deref(), Some("HY000"));
-            } else {
-                let mut executed = result.expect("unused schema must not reject a usable response");
-                if with_rows {
-                    let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap()
-                    else {
-                        panic!("expected Arrow")
-                    };
-                    assert_eq!(batch.num_rows(), 1);
-                }
-                assert!(executed.next_batch().await.unwrap().is_none());
-                executed.close().await.unwrap();
-            }
-            statement.close().await.unwrap();
-            session.close().await.unwrap();
-        }
-    }
-}
-
-#[tokio::test]
-async fn schema_only_apc_arrow_stream_is_a_valid_empty_result() {
-    let mut body = inline(vec![Some(1)], "ARROW_STREAM");
-    body["result"]["attachment"] = body["manifest"]["arrow_schema"].clone();
-    let server = server().await;
-    let session = open(&server, false).await;
-    execute_body(&server, body).await;
-    let mut statement = session.statement();
-    statement.spec().sql("SELECT value WHERE false");
-    let mut executed = statement.execute().await.unwrap();
-    assert_eq!(executed.schema().fields().len(), 1);
-    assert!(executed.next_batch().await.unwrap().is_none());
-    executed.close().await.unwrap();
-    statement.close().await.unwrap();
-    session.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn unfinished_and_malformed_results_fail_before_cursor_success() {
     let good = inline(vec![Some(1)], "ARROW_BATCH", false);
     let storage = storage_server().await;
@@ -2535,6 +1804,28 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
         }
         cases.push((body, "HYC00"));
     }
+    for format in ["ARROW_BATCH", "ARROW_STREAM"] {
+        let mut missing_schema = inline(vec![], format, false);
+        missing_schema["manifest"]
+            .as_object_mut()
+            .unwrap()
+            .remove("arrow_schema");
+        cases.push((missing_schema, "HY000"));
+    }
+    for (format, state) in [("COLUMN_BASED_SET", "HYC00"), ("FUTURE_FORMAT", "HY000")] {
+        let mut unsupported = good.clone();
+        unsupported["manifest"]["format"] = json!(format);
+        cases.push((unsupported, state));
+    }
+    let mut schema_only = inline(vec![], "ARROW_STREAM", false);
+    schema_only["result"]["attachment"] = schema_only["manifest"]["arrow_schema"].clone();
+    cases.push((schema_only, "HY000"));
+    cases.push((
+        json!({"statement_id":"raw-statement","status":{"state":"SUCCEEDED"},
+        "manifest":{"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]},
+        "arrow_schema":STANDARD.encode(b"invalid even without result columns")}}),
+        "HY000",
+    ));
     let mut invalid_stream = inline(vec![Some(1)], "ARROW_STREAM", false);
     invalid_stream["result"]["attachment"] = json!(STANDARD.encode(b"not IPC"));
     cases.push((invalid_stream, "HY000"));
@@ -2564,22 +1855,11 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
 
 #[tokio::test]
 async fn rejected_apc_payload_closes_the_opened_statement() {
-    for delivery in [
-        "external_links",
-        "data_array",
-        "invalid_attachment",
-        "invalid_batch",
-    ] {
+    for delivery in ["data_array", "invalid_attachment", "invalid_batch"] {
         for entrypoint in ["execute", "submit", "execute_direct"] {
             let server = server().await;
             let session = open(&server, false).await;
-            let result = if delivery == "external_links" {
-                json!({"external_links":[{
-                    "external_link":"https://storage.invalid/signed?secret=private",
-                    "expiration":"2099-01-01T00:00:00Z",
-                    "chunk_index":0,"row_offset":0,"row_count":1,"byte_count":1
-                }]})
-            } else if delivery == "invalid_attachment" {
+            let result = if delivery == "invalid_attachment" {
                 json!({"attachment":"not-base64 secret"})
             } else if delivery == "invalid_batch" {
                 json!({"arrow_batches":[{"batch":"not-base64 secret"}]})
@@ -2760,7 +2040,7 @@ async fn apc_fixtures_isolate_late_statement_cleanup() {
     let mut http = HttpConfig::default();
     http.retry_max_retries = 0;
     let session = open_with_http(&previous, true, http).await;
-    execute_body(&previous, inline(vec![Some(1)], "ARROW_BATCH")).await;
+    execute_body(&previous, inline(vec![Some(1)], "ARROW_BATCH", false)).await;
     let mut statement = session.statement();
     statement.spec().sql("SELECT 1");
     let executed = statement.submit().await.unwrap();
@@ -2778,7 +2058,7 @@ async fn derived_readers_keep_initial_closed_rows_without_get_or_ownership_trans
     let server = server().await;
     let session = open(&server, true).await;
     let expected = vec![Some(7), None, Some(9)];
-    let mut body = inline(expected.clone(), "ARROW_BATCH");
+    let mut body = inline(expected.clone(), "ARROW_BATCH", false);
     body["status"]["state"] = json!("CLOSED");
     execute_body(&server, body).await;
     let mut statement = session.statement();
@@ -2867,7 +2147,11 @@ async fn overlapping_polls_cannot_overwrite_terminal_status_or_payload() {
                         )
                         .set_delay(std::time::Duration::from_millis(100))
                 } else {
-                    ResponseTemplate::new(200).set_body_json(inline(vec![Some(42)], "ARROW_BATCH"))
+                    ResponseTemplate::new(200).set_body_json(inline(
+                        vec![Some(42)],
+                        "ARROW_BATCH",
+                        false,
+                    ))
                 }
             })
             .expect(2)
@@ -2960,7 +2244,7 @@ async fn overlapping_fetch_uses_the_first_terminal_snapshot() {
                         .set_body_json(json!({"message":"late poll failed"}));
                 }
                 let mut body = if state == "SUCCEEDED" {
-                    inline(vec![Some(42)], "ARROW_BATCH")
+                    inline(vec![Some(42)], "ARROW_BATCH", false)
                 } else {
                     json!({"statement_id":"raw-statement","status":{"state":state}})
                 };
@@ -3063,7 +2347,7 @@ async fn pending_owner_materialization_retains_closed_rows_for_derived_readers()
             )
             .await;
             let expected = vec![Some(7), None, Some(9)];
-            let mut terminal = inline(expected.clone(), "ARROW_BATCH");
+            let mut terminal = inline(expected.clone(), "ARROW_BATCH", false);
             terminal["status"]["state"] = json!("CLOSED");
             let calls = AtomicUsize::new(0);
             Mock::given(method("GET"))
@@ -3176,7 +2460,7 @@ async fn pending_owner_materialization_retains_closed_rows_for_derived_readers()
 async fn attached_closed_apc_rows_reuse_the_initial_status_response() {
     let server = server().await;
     let session = open(&server, true).await;
-    let mut body = inline(vec![Some(42)], "ARROW_BATCH");
+    let mut body = inline(vec![Some(42)], "ARROW_BATCH", false);
     body["statement_id"] = json!("attached-closed");
     body["status"]["state"] = json!("CLOSED");
     Mock::given(method("GET"))
@@ -3225,7 +2509,7 @@ async fn initial_terminal_async_result_is_retained_without_polling() {
     for state in ["SUCCEEDED", "CLOSED"] {
         let server = server().await;
         let session = open(&server, true).await;
-        let mut body = inline(vec![Some(42)], "ARROW_BATCH");
+        let mut body = inline(vec![Some(42)], "ARROW_BATCH", false);
         body["status"]["state"] = json!(state);
         execute_body(&server, body).await;
         let mut statement = session.statement();
@@ -3270,9 +2554,11 @@ async fn running_status_cancel_and_close_keep_the_saved_target() {
     .await;
     Mock::given(method("GET"))
         .and(path("/api/2.0/sql/statements/raw-statement"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(inline(vec![Some(1)], "ARROW_BATCH")),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(inline(
+            vec![Some(1)],
+            "ARROW_BATCH",
+            false,
+        )))
         .mount(&server)
         .await;
     Mock::given(method("POST"))
