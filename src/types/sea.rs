@@ -264,6 +264,7 @@ pub struct ChunkInfo {
 }
 
 /// Result data from a chunk fetch or initial execution response.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResultData {
     #[serde(default)]

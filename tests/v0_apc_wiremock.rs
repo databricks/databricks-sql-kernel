@@ -680,7 +680,14 @@ async fn nonadvancing_apc_pages_fail_instead_of_looping() {
             body["result"]["next_chunk_index"] = json!(7);
             let mut page = body["result"].clone();
             page["next_chunk_index"] = json!(next);
-            if kind != "inline" {
+            if kind == "COLUMN_BASED_SET" {
+                let columnar = columnar(&[Some(2)]);
+                page = columnar["result"].clone();
+                page["manifest"] = columnar["manifest"].clone();
+                page["chunk_index"] = json!(7);
+                page["row_offset"] = json!(1);
+                page["next_chunk_index"] = json!(next);
+            } else if kind != "inline" {
                 let mut link = external_link(
                     &format!("{}/chunk", storage.uri()),
                     0,
@@ -696,9 +703,6 @@ async fn nonadvancing_apc_pages_fail_instead_of_looping() {
                     json!({"external_links":[link]})
                 } else if kind == "empty_external" {
                     json!({"external_links":[],"next_chunk_index":next})
-                } else if kind == "COLUMN_BASED_SET" {
-                    json!({"manifest":{"format":kind,"schema":{"column_count":0}},
-                        "columnar_data":{"columns":[{"i64_values":{"values":[2]}}]}})
                 } else {
                     json!({"manifest":{"format":kind,"schema":{"column_count":0}}})
                 };
@@ -731,15 +735,17 @@ async fn nonadvancing_apc_pages_fail_instead_of_looping() {
             })
             .await
             .unwrap_or_else(|_| panic!("continuation must not hang: {kind}, next={next}"));
-            if kind.ends_with("SET") || kind.ends_with("FORMAT") {
+            if kind == "FUTURE_FORMAT" {
                 assert_eq!(error.sql_state.as_deref(), Some("HY000"), "{error:?}");
             } else {
                 assert!(
-                    error.message.contains(if kind == "inline" {
-                        "non-monotonic"
-                    } else {
-                        "did not advance"
-                    }),
+                    error
+                        .message
+                        .contains(if kind == "inline" || kind == "COLUMN_BASED_SET" {
+                            "non-monotonic"
+                        } else {
+                            "did not advance"
+                        }),
                     "{error:?}"
                 );
             }
