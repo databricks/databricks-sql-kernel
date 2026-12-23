@@ -72,6 +72,11 @@ static void test_null_guards(void) {
   rc = kernel_session_close(NULL);
   CHECK(rc == KernelStatusCode_InvalidArgument, "session_close(NULL) → InvalidArgument");
 
+  bool is_apc = false;
+  rc = kernel_session_is_all_purpose_cluster(NULL, &is_apc);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "session_is_all_purpose_cluster(NULL) → InvalidArgument");
+
   rc = kernel_statement_close(NULL);
   CHECK(rc == KernelStatusCode_InvalidArgument, "statement_close(NULL) → InvalidArgument");
 

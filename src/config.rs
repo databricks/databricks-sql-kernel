@@ -72,6 +72,7 @@ pub struct ConnectionConfig {
     /// Warehouse ID, e.g. `abc123`. Wrappers that have an `http_path`
     /// string (`/sql/1.0/warehouses/abc123`) should use
     /// [`ConnectionConfig::from_http_path`] which parses the id out.
+    /// Empty for an APC connection; its cluster identity is stored separately.
     pub warehouse_id: String,
 
     /// Workspace organization ID for multi-tenant routing. When set,
@@ -79,6 +80,7 @@ pub struct ConnectionConfig {
     /// every request. Populated automatically from the `?o=` query
     /// parameter when constructing via
     /// [`ConnectionConfig::from_http_path`].
+    /// APC restricts its derived header to SEA; warehouse paths retain legacy scope.
     pub org_id: Option<String>,
 
     /// The effective port applied by [`ConnectionConfig::with_port`]: the
@@ -86,9 +88,37 @@ pub struct ConnectionConfig {
     /// one wins. `None` when no port was applied. Crate-internal; connection
     /// telemetry reports it as `host_info.port`.
     pub(crate) applied_port: Option<u16>,
+    /// Present only for URL-selected APC connections; never a warehouse ID.
+    pub(crate) cluster_id: Option<String>,
+}
+
+/// Resolved once when the session constructs its transport.
+#[derive(Debug, Clone)]
+pub(crate) enum ComputeTarget {
+    Warehouse(String),
+    AllPurposeCluster(String),
+}
+
+impl From<String> for ComputeTarget {
+    fn from(id: String) -> Self {
+        Self::Warehouse(id)
+    }
+}
+
+impl From<&str> for ComputeTarget {
+    fn from(id: &str) -> Self {
+        Self::Warehouse(id.to_owned())
+    }
 }
 
 impl ConnectionConfig {
+    pub(crate) fn compute_target(&self) -> ComputeTarget {
+        match &self.cluster_id {
+            Some(id) => ComputeTarget::AllPurposeCluster(id.clone()),
+            None => ComputeTarget::Warehouse(self.warehouse_id.clone()),
+        }
+    }
+
     /// Construct a connection config from the workspace host and a
     /// bare warehouse id (no `/sql/1.0/...` prefix).
     ///
@@ -104,6 +134,7 @@ impl ConnectionConfig {
             warehouse_id: warehouse_id.into(),
             org_id: None,
             applied_port: None,
+            cluster_id: None,
         }
     }
 
@@ -112,6 +143,8 @@ impl ConnectionConfig {
     ///
     /// - `/sql/1.0/warehouses/{id}` (canonical form)
     /// - `/sql/1.0/endpoints/{id}` (legacy form, equivalent on the server)
+    /// - `/sql/protocolv1/o/{org}/{cluster}` or `/o/{org}/{cluster}` for APC;
+    ///   both segments must be concrete and nonempty, with no query or fragment.
     /// - With or without leading `/`
     /// - With an optional `?o={org_id}` query parameter (multi-tenant
     ///   workspaces); the org id is captured into [`Self::org_id`].
@@ -124,17 +157,35 @@ impl ConnectionConfig {
         host: impl Into<String>,
         http_path: &str,
     ) -> crate::kernel_error::Result<Self> {
-        let warehouse_id = parse_warehouse_id(http_path).ok_or_else(|| {
-            crate::kernel_error::Error::invalid_argument().message(format!(
-                "http_path '{http_path}' does not match \
-                 /sql/1.0/warehouses/{{id}} or /sql/1.0/endpoints/{{id}}"
-            ))
-        })?;
+        let path = http_path.strip_prefix('/').unwrap_or(http_path);
+        if let Some(target) = path
+            .strip_prefix("sql/protocolv1/o/")
+            .or_else(|| path.strip_prefix("o/"))
+        {
+            let (org, cluster) = target.split_once('/').ok_or_else(invalid_compute_path)?;
+            if [org, cluster].iter().any(|part| {
+                part.is_empty()
+                    || part.eq_ignore_ascii_case("cliservice")
+                    || part.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || part.contains(['/', '?', '#', '\\'])
+            }) {
+                return Err(invalid_compute_path());
+            }
+            return Ok(Self {
+                host: normalise_host(host.into()),
+                warehouse_id: String::new(),
+                org_id: Some(org.to_owned()),
+                applied_port: None,
+                cluster_id: Some(cluster.to_owned()),
+            });
+        }
+        let warehouse_id = parse_warehouse_id(http_path).ok_or_else(invalid_compute_path)?;
         Ok(Self {
             host: normalise_host(host.into()),
             warehouse_id,
             org_id: parse_org_id(http_path),
             applied_port: None,
+            cluster_id: None,
         })
     }
 
@@ -334,6 +385,12 @@ pub(crate) fn normalise_host(host: String) -> String {
         None => format!("https://{host}"),
     };
     with_scheme.trim_end_matches('/').to_string()
+}
+
+fn invalid_compute_path() -> crate::kernel_error::Error {
+    crate::kernel_error::Error::invalid_argument()
+        .message("http_path must identify a warehouse, endpoint, or concrete org/cluster pair")
+        .with_sql_state("HY009")
 }
 
 /// Parse a warehouse id out of a JDBC-style HTTP path. Accepts the
@@ -2447,7 +2504,9 @@ mod tests {
     fn from_http_path_rejects_unrecognised_path() {
         let err = ConnectionConfig::from_http_path("h", "/other/path").unwrap_err();
         assert_eq!(err.code, crate::kernel_error::ErrorCode::InvalidArgument);
-        assert!(err.message.contains("/other/path"));
+        assert!(!err.message.contains("/other/path"));
+        assert!(err.message.contains("http_path must identify"));
+        assert_eq!(err.sql_state.as_deref(), Some("HY009"));
     }
 
     #[test]
