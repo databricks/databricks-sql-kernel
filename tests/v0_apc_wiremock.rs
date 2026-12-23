@@ -19,9 +19,8 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use databricks_sql_kernel::{
-    AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, HttpConfig, Identifier,
-    LikePattern, ResultBatch, ResultConfig, ResultStream, Session, Statement, StatementStatus,
-    TypedValue,
+    AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, HttpConfig, LikePattern,
+    ResultBatch, ResultConfig, ResultStream, Session, Statement, StatementStatus, TypedValue,
 };
 use serde_json::{json, Value};
 use std::io::Write;
@@ -193,6 +192,107 @@ fn assert_target(request: &wiremock::Request, row_offset: Option<&str>) {
         .any(|(k, v)| k == TARGET_KEY && v == "cluster-1"));
     if let Some(offset) = row_offset {
         assert!(query.iter().any(|(k, v)| k == "row_offset" && v == offset));
+    }
+}
+
+fn columnar(values: &[Option<i64>]) -> Value {
+    let mut mask = vec![0_u8; values.len().div_ceil(8)];
+    let values = values
+        .iter()
+        .enumerate()
+        .map(|(row, value)| {
+            if let Some(value) = value {
+                json!(value.to_string())
+            } else {
+                mask[row / 8] |= 1 << (row % 8);
+                json!(0)
+            }
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "statement_id":"raw-statement", "status":{"state":"CLOSED"},
+        "manifest":{"format":"COLUMN_BASED_SET", "schema":{"column_count":1,"columns":[{
+            "name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0
+        }]}},
+        "result":{"chunk_index":0,"row_offset":0,"row_count":values.len(),
+            "columnar_data":{"columns":[{"i64_values":{"values":values},"null_mask":STANDARD.encode(mask)}]}}
+    })
+}
+
+#[tokio::test]
+async fn paged_columnar_results_and_format_transitions_reuse_targeted_cursors() {
+    for first_fetch in [false, true] {
+        for (first_format, last_format) in [
+            ("COLUMN_BASED_SET", "COLUMN_BASED_SET"),
+            ("COLUMN_BASED_SET", "ARROW_BATCH"),
+            ("ARROW_BATCH", "COLUMN_BASED_SET"),
+        ] {
+            let server = server().await;
+            let session = open(&server, false).await;
+            let mut body = if first_format == "COLUMN_BASED_SET" {
+                columnar(&[Some(7), None])
+            } else {
+                inline(vec![Some(7), None], first_format, false)
+            };
+            body["result"]["next_chunk_index"] = json!(6);
+            if first_fetch {
+                let mut page = body.as_object_mut().unwrap().remove("result").unwrap();
+                page["manifest"] = body["manifest"].clone();
+                chunk_page(&server, 0, page).await;
+            }
+            let last = if last_format == "COLUMN_BASED_SET" {
+                columnar(&[Some(9)])
+            } else {
+                inline(vec![Some(9)], last_format, false)
+            };
+            let mut page = last["result"].clone();
+            page["manifest"] = last["manifest"].clone();
+            page["chunk_index"] = json!(6);
+            page["row_offset"] = json!(2);
+            chunk_page(&server, 6, page).await;
+            execute_body(&server, body).await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT value");
+            let owner = statement.submit().await.unwrap();
+            let mut stream = owner.fetch_result().await.unwrap();
+            assert_eq!(
+                values(&mut stream).await,
+                vec![Some(7), None, Some(9)],
+                "{first_format} -> {last_format}, first_fetch={first_fetch}"
+            );
+            assert!(
+                owner.fetch_result().await.is_err(),
+                "APC results remain take-once"
+            );
+            stream.close();
+            owner.close().await.unwrap();
+            finish(statement, session).await;
+            let requests = server.received_requests().await.unwrap();
+            let fetches = requests
+                .iter()
+                .filter(|r| r.method.as_str() == "GET")
+                .collect::<Vec<_>>();
+            assert_eq!(fetches.len(), 1 + usize::from(first_fetch));
+            for request in fetches {
+                assert_target(
+                    request,
+                    Some(if request.url.path().ends_with("/0") {
+                        "0"
+                    } else {
+                        "2"
+                    }),
+                );
+            }
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.method.as_str() == "POST"
+                        && r.url.path() == "/api/2.0/sql/statements")
+                    .count(),
+                1,
+                "no SQL replay"
+            );
+        }
     }
 }
 
@@ -580,7 +680,14 @@ async fn nonadvancing_apc_pages_fail_instead_of_looping() {
             body["result"]["next_chunk_index"] = json!(7);
             let mut page = body["result"].clone();
             page["next_chunk_index"] = json!(next);
-            if kind != "inline" {
+            if kind == "COLUMN_BASED_SET" {
+                let columnar = columnar(&[Some(2)]);
+                page = columnar["result"].clone();
+                page["manifest"] = columnar["manifest"].clone();
+                page["chunk_index"] = json!(7);
+                page["row_offset"] = json!(1);
+                page["next_chunk_index"] = json!(next);
+            } else if kind != "inline" {
                 let mut link = external_link(
                     &format!("{}/chunk", storage.uri()),
                     0,
@@ -628,23 +735,17 @@ async fn nonadvancing_apc_pages_fail_instead_of_looping() {
             })
             .await
             .unwrap_or_else(|_| panic!("continuation must not hang: {kind}, next={next}"));
-            if kind.ends_with("SET") || kind.ends_with("FORMAT") {
-                assert_eq!(
-                    error.sql_state.as_deref(),
-                    Some(if kind == "COLUMN_BASED_SET" {
-                        "HYC00"
-                    } else {
-                        "HY000"
-                    }),
-                    "{error:?}"
-                );
+            if kind == "FUTURE_FORMAT" {
+                assert_eq!(error.sql_state.as_deref(), Some("HY000"), "{error:?}");
             } else {
                 assert!(
-                    error.message.contains(if kind == "inline" {
-                        "non-monotonic"
-                    } else {
-                        "did not advance"
-                    }),
+                    error
+                        .message
+                        .contains(if kind == "inline" || kind == "COLUMN_BASED_SET" {
+                            "non-monotonic"
+                        } else {
+                            "did not advance"
+                        }),
                     "{error:?}"
                 );
             }
@@ -998,7 +1099,7 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
     let mut invalid_link = good.clone();
     invalid_link["result"]["next_chunk_internal_link"] = json!("/next");
     cases.push((invalid_link, "HY000"));
-    for (format, state) in [("COLUMN_BASED_SET", "HYC00"), ("FUTURE_FORMAT", "HY000")] {
+    for (format, state) in [("COLUMN_BASED_SET", "HY000"), ("FUTURE_FORMAT", "HY000")] {
         let mut unsupported = good.clone();
         unsupported["manifest"]["format"] = json!(format);
         cases.push((unsupported, state));
@@ -1087,7 +1188,7 @@ async fn rejected_apc_payload_closes_the_opened_statement() {
 }
 
 #[tokio::test]
-async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
+async fn bindings_reject_and_local_metadata_stays_local() {
     let server = server().await;
     let session = open(&server, true).await;
     for native in [false, true] {
@@ -1111,39 +1212,6 @@ async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
         }
     }
     let metadata = session.metadata();
-    let remote_calls = [
-        metadata.list_catalogs().await,
-        metadata
-            .primary_keys(None, None, Identifier::new("t").unwrap())
-            .await,
-        metadata.functions(None, None, None).await,
-        metadata.list_schemas(None, None).await,
-        metadata.list_tables(None, None, None, None).await,
-        metadata.list_columns(None, None, None, None).await,
-        metadata.procedures(None, None, None).await,
-        metadata.procedure_columns(None, None, None, None).await,
-        metadata
-            .foreign_keys(
-                None,
-                None,
-                None,
-                Some(Identifier::new("catalog").unwrap()),
-                Some(Identifier::new("schema").unwrap()),
-                Some(Identifier::new("table").unwrap()),
-            )
-            .await,
-        // Key path without a namespace lookup.
-        metadata
-            .primary_keys(
-                Some(Identifier::new("catalog").unwrap()),
-                Some(Identifier::new("schema").unwrap()),
-                Identifier::new("table").unwrap(),
-            )
-            .await,
-    ];
-    for result in remote_calls {
-        assert_eq!(result.err().unwrap().sql_state.as_deref(), Some("HYC00"));
-    }
     let mut local_types = metadata.type_info().await.unwrap();
     assert!(local_types.next_batch().await.unwrap().is_some());
     let mut local_tables = metadata.table_types().await.unwrap();

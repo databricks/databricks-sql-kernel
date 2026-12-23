@@ -149,6 +149,184 @@ fn succeeded_inline_response_body(batch: &RecordBatch) -> String {
     .to_string()
 }
 
+async fn open_apc_session(server: &MockServer) -> Session {
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/sessions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"session_id":"sess-test"})))
+        .mount(server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(server)
+        .await;
+    session_builder(server)
+        .connection(
+            ConnectionConfig::from_http_path(server.uri(), "/sql/protocolv1/o/123/cluster-1")
+                .unwrap(),
+        )
+        .open()
+        .await
+        .unwrap()
+}
+
+fn apc_metadata_response(
+    batch: &RecordBatch,
+    format: &str,
+    native: Option<bool>,
+) -> serde_json::Value {
+    let mut schema_bytes = Vec::new();
+    StreamWriter::try_new(&mut schema_bytes, &batch.schema())
+        .unwrap()
+        .finish()
+        .unwrap();
+    let schema_length = schema_bytes.len() - 8;
+    let ipc = arrow_ipc_bytes(batch);
+    let columns = batch
+        .schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(position, field)| {
+            let kind = match field.data_type() {
+                DataType::Utf8 => "STRING",
+                DataType::Int8 => "TINYINT",
+                DataType::Int16 => "SMALLINT",
+                DataType::Int32 => "INT",
+                other => panic!("unsupported metadata fixture type {other}"),
+            };
+            let type_name = if format == "COLUMN_BASED_SET" {
+                match kind {
+                    "TINYINT" => "BYTE",
+                    "SMALLINT" => "SHORT",
+                    _ => kind,
+                }
+            } else {
+                kind
+            };
+            json!({"name":field.name(),"type_name":type_name,"type_text":kind,"position":position})
+        })
+        .collect::<Vec<_>>();
+    let mut body = json!({
+        "statement_id":"stmt-test", "status":{"state":"SUCCEEDED"},
+        "manifest":{
+            "format":format, "arrow_schema":STANDARD.encode(schema_bytes),
+            "schema":{"column_count":batch.num_columns(),"columns":columns},
+            "result_compression":"NONE"
+        },
+        "result":{"chunk_index":0,"row_offset":0,"row_count":batch.num_rows()}
+    });
+    if let Some(native) = native {
+        body["manifest"]["is_native_metadata_result"] = json!(native);
+    }
+    match format {
+        "ARROW_STREAM" => body["result"]["attachment"] = json!(STANDARD.encode(ipc)),
+        "ARROW_BATCH" => {
+            body["result"]["arrow_batches"] = json!([{
+                "batch":STANDARD.encode(&ipc[schema_length..ipc.len()-8]),
+                "row_count":batch.num_rows()
+            }]);
+        }
+        "COLUMN_BASED_SET" => {
+            body["status"]["state"] = json!("CLOSED");
+            let manifest = body["manifest"].as_object_mut().unwrap();
+            manifest.remove("arrow_schema");
+            manifest.remove("result_compression");
+            let vectors = batch
+                .columns()
+                .iter()
+                .map(|array| {
+                    let arm = match array.data_type() {
+                        DataType::Utf8 => "string_values",
+                        DataType::Int8 => "byte_values",
+                        DataType::Int16 => "i16_values",
+                        DataType::Int32 => "i32_values",
+                        other => panic!("unsupported columnar metadata type {other}"),
+                    };
+                    let mut mask = vec![
+                        0_u8;
+                        if array.null_count() == 0 {
+                            1
+                        } else {
+                            array.len().div_ceil(8)
+                        }
+                    ];
+                    let values = (0..array.len())
+                        .map(|row| {
+                            if array.is_null(row) {
+                                mask[row / 8] |= 1 << (row % 8);
+                                return if array.data_type() == &DataType::Utf8 {
+                                    json!("")
+                                } else {
+                                    json!(0)
+                                };
+                            }
+                            match array.data_type() {
+                                DataType::Utf8 => json!(array.as_string::<i32>().value(row)),
+                                DataType::Int8 => json!(array
+                                    .as_primitive::<arrow_array::types::Int8Type>()
+                                    .value(row)),
+                                DataType::Int16 => json!(array
+                                    .as_primitive::<arrow_array::types::Int16Type>()
+                                    .value(row)),
+                                DataType::Int32 => json!(array
+                                    .as_primitive::<arrow_array::types::Int32Type>()
+                                    .value(row)),
+                                _ => unreachable!(),
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    json!({"null_mask":STANDARD.encode(mask), arm:{"values":values}})
+                })
+                .collect::<Vec<_>>();
+            body["result"]["columnar_data"] = json!({"columns":vectors});
+        }
+        _ => panic!("unsupported fixture format {format}"),
+    }
+    body
+}
+
+fn assert_apc_metadata_request(request: &wiremock::Request, operation: Option<&str>, native: bool) {
+    let body: serde_json::Value = request.body_json().unwrap();
+    assert_eq!(
+        body["format"],
+        if native {
+            "ARROW_STREAM"
+        } else {
+            "ARROW_BATCH"
+        }
+    );
+    assert_eq!(body["disposition"], "INLINE_OR_EXTERNAL_LINKS");
+    assert_eq!(body["session_id"], "sess-test");
+    assert_eq!(
+        body["backend_compute"]["all_purpose_cluster_compute"]["cluster_id"],
+        "cluster-1"
+    );
+    assert_eq!(request.headers.get("x-databricks-org-id").unwrap(), "123");
+    for (name, expected) in [
+        ("x-databricks-metadata-operation-type", operation),
+        (
+            "x-databricks-require-thrift-native-metadata",
+            native.then_some("true"),
+        ),
+        (
+            "x-databricks-sea-can-run-fully-sync",
+            operation.map(|_| "true"),
+        ),
+    ] {
+        assert_eq!(
+            request
+                .headers
+                .get(name)
+                .map(|value| value.to_str().unwrap()),
+            expected,
+            "{name}"
+        );
+    }
+    for absent in ["warehouse_id", "parameters", "parameter_sets"] {
+        assert!(body.get(absent).is_none(), "{absent}");
+    }
+}
+
 fn native_inline_response_body(batch: &RecordBatch) -> String {
     let mut body: serde_json::Value =
         serde_json::from_str(&succeeded_inline_response_body(batch)).unwrap();
@@ -397,6 +575,608 @@ async fn wait_for_requests(
 }
 
 // ─── Thrift-shape reshape tests ─────────────────────────────────────
+
+#[tokio::test]
+async fn apc_remote_metadata_requests_preserve_classification_and_target() {
+    for (operation, native) in [
+        ("GetCatalogs", true),
+        ("GetSchemas", true),
+        ("GetTables", true),
+        ("GetColumns", true),
+        ("GetFunctions", true),
+        ("GetPrimaryKeys", true),
+        ("GetCrossReference", true),
+        ("GetProcedures", false),
+        ("GetProcedureColumns", false),
+    ] {
+        let server = MockServer::builder().start().await;
+        let session = open_apc_session(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(failed_response_body("42000", "classified metadata request")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let metadata = session.metadata();
+        let catalog = || Some(Identifier::new("main").unwrap());
+        let schema = || Some(Identifier::new("default").unwrap());
+        let table = || Identifier::new("t").unwrap();
+        let result = match operation {
+            "GetCatalogs" => metadata.list_catalogs().await,
+            "GetSchemas" => metadata.list_schemas(catalog(), None).await,
+            "GetTables" => {
+                metadata
+                    .list_tables(Some(LikePattern::new("main").unwrap()), None, None, None)
+                    .await
+            }
+            "GetColumns" => metadata.list_columns(catalog(), None, None, None).await,
+            "GetFunctions" => metadata.functions(catalog(), None, None).await,
+            "GetPrimaryKeys" => metadata.primary_keys(catalog(), schema(), table()).await,
+            "GetCrossReference" => {
+                metadata
+                    .foreign_keys(None, None, None, catalog(), schema(), Some(table()))
+                    .await
+            }
+            "GetProcedures" => metadata.procedures(catalog(), None, None).await,
+            "GetProcedureColumns" => {
+                metadata
+                    .procedure_columns(catalog(), None, None, None)
+                    .await
+            }
+            _ => unreachable!(),
+        };
+        let error = result.err().expect("fixture returns a server error");
+        assert_eq!(
+            error.sql_state.as_deref(),
+            Some("42000"),
+            "{operation}: {error}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        let request = requests
+            .iter()
+            .find(|request| request.url.path() == "/api/2.0/sql/statements")
+            .unwrap();
+        assert_apc_metadata_request(request, Some(operation), native);
+        let body: serde_json::Value = request.body_json().unwrap();
+        assert!(body["statement"].as_str().unwrap().starts_with(if native {
+            "SHOW "
+        } else {
+            "SELECT "
+        }));
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn apc_columns_normalize_only_explicit_native_results_once() {
+    for format in ["ARROW_STREAM", "ARROW_BATCH", "COLUMN_BASED_SET"] {
+        // Submit marker, page marker, first fetch, manifest deferred to that fetch.
+        for (submit_native, page_native, first_fetch, deferred_manifest) in [
+            (Some(true), None, false, false),
+            (Some(false), None, false, false),
+            (None, None, false, false),
+            (None, Some(true), true, false),
+            (Some(true), None, true, false),
+            (Some(true), Some(false), true, false),
+            (None, None, true, false),
+            (None, Some(true), true, true),
+        ] {
+            let native = page_native.or(submit_native) == Some(true);
+            let batch = if native {
+                native_columns_batch(0)
+            } else {
+                columns_batch(
+                    vec![
+                        ("col_name", vec![Some("id")]),
+                        ("catalogName", vec![Some("main")]),
+                        ("namespace", vec![Some("default")]),
+                        ("tableName", vec![Some("t")]),
+                        ("columnType", vec![Some("INT")]),
+                        ("isNullable", vec![Some("true")]),
+                    ],
+                    vec![Some(1)],
+                )
+            };
+            let server = MockServer::builder().start().await;
+            let session = open_apc_session(&server).await;
+            let mut response = apc_metadata_response(&batch, format, submit_native);
+            if first_fetch {
+                let mut page = response.as_object_mut().unwrap().remove("result").unwrap();
+                if deferred_manifest {
+                    page["manifest"] = response
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("manifest")
+                        .unwrap();
+                    response["result"] = json!({"next_chunk_index":0});
+                } else {
+                    // A partial page manifest reuses K1's schema/codec merge.
+                    page["manifest"] = json!({
+                        "format":format, "schema":{"column_count":0,"columns":[]}
+                    });
+                }
+                if let Some(marker) = page_native {
+                    page["manifest"]["is_native_metadata_result"] = json!(marker);
+                }
+                Mock::given(method("GET"))
+                    .and(path("/api/2.0/sql/statements/stmt-test/result/chunks/0"))
+                    .and(wiremock::matchers::query_param("row_offset", "0"))
+                    .and(wiremock::matchers::query_param(
+                        "backend_compute.all_purpose_cluster_compute.cluster_id",
+                        "cluster-1",
+                    ))
+                    .and(header("x-databricks-org-id", "123"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            mount_execute(&server, response.to_string()).await;
+            let mut stream = session
+                .metadata()
+                .list_columns(Some(Identifier::new("main").unwrap()), None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(stream.schema().fields().len(), 23);
+            let batches = drain_stream(&mut stream).await;
+            assert_eq!(batches.len(), 1);
+            let batch = &batches[0];
+            assert_eq!(
+                batch
+                    .column_by_name("ORDINAL_POSITION")
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .value(0),
+                1,
+                "{format}, submit={submit_native:?}, page={page_native:?}, fetch={first_fetch}"
+            );
+            assert_eq!(
+                batch
+                    .column_by_name("DATA_TYPE")
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .value(0),
+                4
+            );
+            assert_eq!(
+                batch
+                    .column_by_name("COLUMN_NAME")
+                    .unwrap()
+                    .as_string::<i32>()
+                    .value(0),
+                "id"
+            );
+            assert!(batch.column_by_name("BUFFER_LENGTH").unwrap().is_null(0));
+            let remarks = batch.column_by_name("REMARKS").unwrap().as_string::<i32>();
+            assert_eq!(remarks.is_null(0), native);
+            if !native {
+                assert_eq!(remarks.value(0), "");
+            }
+            stream.close();
+            session.close().await.unwrap();
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.method.as_str() == "POST"
+                        && r.url.path() == "/api/2.0/sql/statements")
+                    .count(),
+                1,
+                "no SQL replay"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn apc_columnar_catalogs_use_short_masks_on_submit_or_first_fetch() {
+    for first_fetch in [false, true] {
+        let server = MockServer::builder().start().await;
+        let session = open_apc_session(&server).await;
+        let expected = (0..52)
+            .map(|index| format!("catalog_{index:02}"))
+            .collect::<Vec<_>>();
+        let batch = string_batch(vec![(
+            "TABLE_CAT",
+            expected.iter().map(|name| Some(name.as_str())).collect(),
+        )]);
+        let mut response = apc_metadata_response(&batch, "COLUMN_BASED_SET", Some(true));
+        assert_eq!(
+            response["result"]["columnar_data"]["columns"][0]["null_mask"],
+            "AA=="
+        );
+        if first_fetch {
+            let page = response.as_object_mut().unwrap().remove("result").unwrap();
+            Mock::given(method("GET"))
+                .and(path("/api/2.0/sql/statements/stmt-test/result/chunks/0"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        mount_execute(&server, response.to_string()).await;
+        let mut stream = session.metadata().list_catalogs().await.unwrap();
+        assert_eq!(col_names(&stream.schema()), ["TABLE_CAT"]);
+        let batches = drain_stream(&mut stream).await;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 52);
+        assert_eq!(batches[0].column(0).null_count(), 0);
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_string::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|value| Some(value.as_str()))
+                .collect::<Vec<_>>()
+        );
+        stream.close();
+        session.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "GET")
+                .count(),
+            usize::from(first_fetch)
+        );
+        let submits = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+            .collect::<Vec<_>>();
+        assert_eq!(submits.len(), 1, "no SQL replay");
+        assert_apc_metadata_request(submits[0], Some("GetCatalogs"), true);
+    }
+}
+
+#[tokio::test]
+async fn apc_columnar_native_tables_keep_ten_columns_and_nulls() {
+    let server = MockServer::builder().start().await;
+    let session = open_apc_session(&server).await;
+    let batch = string_batch(vec![
+        ("TABLE_CAT", vec![Some("main")]),
+        ("TABLE_SCHEM", vec![Some("default")]),
+        ("TABLE_NAME", vec![Some("t")]),
+        ("TABLE_TYPE", vec![Some("TABLE")]),
+        ("REMARKS", vec![None]),
+        ("TYPE_CAT", vec![None]),
+        ("TYPE_SCHEM", vec![None]),
+        ("TYPE_NAME", vec![None]),
+        ("SELF_REFERENCING_COL_NAME", vec![None]),
+        ("REF_GENERATION", vec![None]),
+    ]);
+    mount_execute(
+        &server,
+        apc_metadata_response(&batch, "COLUMN_BASED_SET", Some(true)).to_string(),
+    )
+    .await;
+    let mut stream = session
+        .metadata()
+        .list_tables(Some(LikePattern::new("main").unwrap()), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(col_names(&stream.schema()), col_names(&batch.schema()));
+    let batches = drain_stream(&mut stream).await;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].num_columns(), 10);
+    assert_eq!(batches[0].num_rows(), 1);
+    for (actual, expected) in batches[0].columns().iter().zip(batch.columns()) {
+        assert_eq!(actual.to_data(), expected.to_data());
+    }
+    stream.close();
+    session.close().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let submits = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+        .collect::<Vec<_>>();
+    assert_eq!(submits.len(), 1);
+    assert_apc_metadata_request(submits[0], Some("GetTables"), true);
+    assert!(!requests.iter().any(|r| r.method.as_str() == "GET"));
+}
+
+#[tokio::test]
+async fn apc_columnar_primary_keys_with_payload_free_result_are_typed_empty() {
+    for first_fetch in [false, true] {
+        let server = MockServer::builder().start().await;
+        let session = open_apc_session(&server).await;
+        let batch = RecordBatch::new_empty(Arc::new(Schema::new(vec![
+            Field::new("TABLE_CAT", DataType::Utf8, true),
+            Field::new("TABLE_SCHEM", DataType::Utf8, true),
+            Field::new("TABLE_NAME", DataType::Utf8, false),
+            Field::new("COLUMN_NAME", DataType::Utf8, false),
+            Field::new("KEY_SEQ", DataType::Int16, true),
+            Field::new("PK_NAME", DataType::Utf8, true),
+        ])));
+        let mut response = apc_metadata_response(&batch, "COLUMN_BASED_SET", Some(true));
+        // No vectors, Arrow schema, totals or next chunk. The result object
+        // itself distinguishes a complete empty result from a missing first page.
+        response["result"] = json!({});
+        if first_fetch {
+            response.as_object_mut().unwrap().remove("result");
+            Mock::given(method("GET"))
+                .and(path("/api/2.0/sql/statements/stmt-test/result/chunks/0"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        mount_execute(&server, response.to_string()).await;
+        let mut stream = session
+            .metadata()
+            .primary_keys(
+                Some(Identifier::new("main").unwrap()),
+                Some(Identifier::new("default").unwrap()),
+                Identifier::new("t").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            col_names(&stream.schema()),
+            [
+                "TABLE_CAT",
+                "TABLE_SCHEM",
+                "TABLE_NAME",
+                "COLUMN_NAME",
+                "KEY_SEQ",
+                "PK_NAME"
+            ]
+        );
+        assert_eq!(stream.schema().field(4).data_type(), &DataType::Int32);
+        assert!(drain_stream(&mut stream)
+            .await
+            .iter()
+            .all(|batch| batch.num_rows() == 0));
+        stream.close();
+        session.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "GET")
+                .count(),
+            usize::from(first_fetch)
+        );
+        let submits = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+            .collect::<Vec<_>>();
+        assert_eq!(submits.len(), 1);
+        assert_apc_metadata_request(submits[0], Some("GetPrimaryKeys"), true);
+    }
+}
+
+#[tokio::test]
+async fn apc_procedure_selects_keep_arrow_batch_reshaping() {
+    let server = MockServer::builder().start().await;
+    let session = open_apc_session(&server).await;
+    let procedures = string_batch(vec![
+        ("routine_catalog", vec![Some("main")]),
+        ("routine_schema", vec![Some("default")]),
+        ("routine_name", vec![Some("sp_report")]),
+        ("comment", vec![Some("report")]),
+        ("specific_name", vec![Some("sp_report")]),
+    ]);
+    let parameters = string_batch(vec![
+        ("specific_catalog", vec![Some("main"); 2]),
+        ("specific_schema", vec![Some("default"); 2]),
+        ("specific_name", vec![Some("sp_report"); 2]),
+        ("parameter_name", vec![Some("amount"), None]),
+        ("parameter_mode", vec![Some("IN"), Some("OUT")]),
+        ("is_result", vec![Some("NO"), Some("YES")]),
+        ("data_type", vec![Some("DECIMAL(10,2)"), Some("INT")]),
+        ("numeric_precision", vec![Some("10"), None]),
+        ("numeric_scale", vec![Some("2"), None]),
+        ("character_octet_length", vec![None, None]),
+        ("ordinal_position", vec![Some("0"), Some("1")]),
+        ("comment", vec![None, None]),
+    ]);
+    for (operation, batch) in [
+        ("GetProcedures", procedures),
+        ("GetProcedureColumns", parameters),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .and(header("x-databricks-metadata-operation-type", operation))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(apc_metadata_response(
+                    &batch,
+                    "ARROW_BATCH",
+                    None,
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let metadata = session.metadata();
+        let catalog = Some(Identifier::new("main").unwrap());
+        let mut stream = if operation == "GetProcedures" {
+            metadata.procedures(catalog, None, None).await.unwrap()
+        } else {
+            metadata
+                .procedure_columns(catalog, None, None, None)
+                .await
+                .unwrap()
+        };
+        let batches = drain_stream(&mut stream).await;
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(
+            batch
+                .column_by_name("PROCEDURE_NAME")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "sp_report"
+        );
+        if operation == "GetProcedures" {
+            assert_eq!(batch.num_columns(), 9);
+            assert!(batch.column_by_name("RESERVED1").unwrap().is_null(0));
+            assert_eq!(
+                batch
+                    .column_by_name("PROCEDURE_TYPE")
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Int16Type>()
+                    .value(0),
+                1
+            );
+        } else {
+            assert_eq!(batch.num_columns(), 20);
+            assert_eq!(
+                batch
+                    .column_by_name("COLUMN_TYPE")
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Int16Type>()
+                    .values()
+                    .as_ref(),
+                &[1, 5]
+            );
+            assert_eq!(
+                batch
+                    .column_by_name("SCALE")
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Int16Type>()
+                    .value(0),
+                2
+            );
+            assert_eq!(
+                batch
+                    .column_by_name("ORDINAL_POSITION")
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values()
+                    .as_ref(),
+                &[0, 1]
+            );
+            assert!(batch.column_by_name("COLUMN_NAME").unwrap().is_null(1));
+        }
+        stream.close();
+    }
+    session.close().await.unwrap();
+    for request in server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+    {
+        let operation = request
+            .headers
+            .get("x-databricks-metadata-operation-type")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_apc_metadata_request(request, Some(operation), false);
+    }
+}
+
+#[tokio::test]
+async fn apc_namespace_selects_remain_ordinary_arrow_batch_sql() {
+    for keys in [false, true] {
+        let server = MockServer::builder().start().await;
+        let session = open_apc_session(&server).await;
+        let (sql, namespace) = if keys {
+            (
+                "SELECT CURRENT_CATALOG(), CURRENT_SCHEMA()",
+                string_batch(vec![
+                    ("current_catalog()", vec![Some("main")]),
+                    ("current_schema()", vec![Some("default")]),
+                ]),
+            )
+        } else {
+            (
+                "SELECT CURRENT_CATALOG()",
+                string_batch(vec![("current_catalog()", vec![Some("main")])]),
+            )
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .and(body_partial_json(json!({"statement":sql})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(apc_metadata_response(
+                    &namespace,
+                    "ARROW_BATCH",
+                    None,
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (operation, batch, expected_sql) = if keys {
+            (
+                "GetPrimaryKeys",
+                string_batch(vec![
+                    ("catalogName", vec![Some("main")]),
+                    ("namespace", vec![Some("default")]),
+                    ("tableName", vec![Some("t")]),
+                    ("col_name", vec![Some("id")]),
+                    ("keySeq", vec![Some("1")]),
+                    ("constraintName", vec![Some("pk_t")]),
+                    ("constraintType", vec![Some("PRIMARY")]),
+                ]),
+                "SHOW KEYS IN CATALOG `main` IN SCHEMA `default` IN TABLE `t`",
+            )
+        } else {
+            (
+                "GetFunctions",
+                functions_batch("main"),
+                "SHOW FUNCTIONS IN CATALOG `main`",
+            )
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .and(header("x-databricks-metadata-operation-type", operation))
+            .and(body_string_contains(expected_sql))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(apc_metadata_response(
+                    &batch,
+                    "ARROW_STREAM",
+                    Some(false),
+                )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let metadata = session.metadata();
+        let mut stream = if keys {
+            metadata
+                .primary_keys(None, None, Identifier::new("t").unwrap())
+                .await
+                .unwrap()
+        } else {
+            metadata.functions(None, None, None).await.unwrap()
+        };
+        let batches = drain_stream(&mut stream).await;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0]
+                .column_by_name(if keys { "PK_NAME" } else { "FUNCTION_NAME" })
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            if keys { "pk_t" } else { "answer" }
+        );
+        stream.close();
+        session.close().await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let posts = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/2.0/sql/statements")
+            .collect::<Vec<_>>();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(
+            posts[0].body_json::<serde_json::Value>().unwrap()["statement"],
+            sql
+        );
+        assert_apc_metadata_request(posts[0], None, false);
+        assert_apc_metadata_request(posts[1], Some(operation), true);
+    }
+}
 
 #[tokio::test]
 async fn native_catalogs_header_and_result_bypass_show_reshape() {

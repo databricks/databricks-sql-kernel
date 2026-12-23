@@ -20,6 +20,7 @@
 //! - `InlineArrowProvider`: Handles inline Arrow data embedded in responses
 
 pub mod cloudfetch;
+pub(crate) mod columnar;
 pub mod inline;
 pub mod post_processor;
 #[cfg(test)]
@@ -115,15 +116,18 @@ impl ResultReaderFactory {
     /// to the wrapped reader's schema. Both sites share the same helper,
     /// so the metadata-attachment behaviour is consistent across the
     /// two surfaces.
+    ///
+    /// Return the merged manifest too: metadata shaping needs the native-result
+    /// marker even when it arrives only with the first targeted fetch.
     pub(crate) async fn create_reader(
         &self,
         statement_id: &str,
         response: &ExecuteResponse,
         session_attribution: SessionAttribution,
-    ) -> Result<Box<dyn ResultReader + Send>> {
+    ) -> Result<(Box<dyn ResultReader + Send>, Option<ResultManifest>)> {
         let transport = self.transport()?;
         let fetched = if transport.is_all_purpose_cluster() {
-            let schema = Self::apc_arrow_schema(response.manifest.as_ref())?;
+            let schema = Self::apc_result_schema(response.manifest.as_ref())?;
             let has_payload = response
                 .result
                 .as_ref()
@@ -146,7 +150,7 @@ impl ResultReaderFactory {
                         .apc_result_page(statement_id, chunk_index, 0, session_attribution)
                         .await?;
                     merge_page_manifest(&mut manifest, page_manifest);
-                    Self::apc_arrow_schema(manifest.as_ref())?;
+                    Self::apc_result_schema(manifest.as_ref())?;
                     check_next_chunk_index(chunk_index, data.inline_next_chunk_index)?;
                     if !data.has_payload() {
                         if let Some(next) = data.inline_next_chunk_index {
@@ -169,14 +173,13 @@ impl ResultReaderFactory {
         };
         let response = fetched.as_ref().unwrap_or(response);
         let inner = self.create_inner_reader(statement_id, response, session_attribution)?;
-        Ok(Box::new(
-            ResultPostProcessor::new(
-                inner,
-                response.manifest.as_ref(),
-                self.post_process_options.clone(),
-            )
-            .await?,
-        ))
+        let reader = ResultPostProcessor::new(
+            inner,
+            response.manifest.as_ref(),
+            self.post_process_options.clone(),
+        )
+        .await?;
+        Ok((Box::new(reader), response.manifest.clone()))
     }
 
     /// Pick the right concrete reader for `response`: CloudFetch,
@@ -234,7 +237,7 @@ impl ResultReaderFactory {
         // ever changes.
         let is_apc = self.transport()?.is_all_purpose_cluster();
         let apc_schema = if is_apc {
-            Self::apc_arrow_schema(response.manifest.as_ref())?
+            Self::apc_result_schema(response.manifest.as_ref())?
         } else {
             None
         };
@@ -526,20 +529,20 @@ impl ResultReaderFactory {
 
     fn check_apc_format(manifest: &ResultManifest) -> Result<()> {
         match manifest.format.as_str() {
-            "ARROW_BATCH" | "ARROW_STREAM" => Ok(()),
-            "COLUMN_BASED_SET" => Err(Error::not_implemented()
-                .message("APC COLUMN_BASED_SET results are not supported")
-                .with_sql_state("HYC00")),
+            "ARROW_BATCH" | "ARROW_STREAM" | "COLUMN_BASED_SET" => Ok(()),
             _ => Err(malformed_result("unknown APC result format")),
         }
     }
 
-    /// APC requires a physical schema for Arrow results, not deprecated totals.
-    fn apc_arrow_schema(manifest: Option<&ResultManifest>) -> Result<Option<SchemaRef>> {
+    /// Arrow uses the physical IPC schema; columnar vectors use the logical schema.
+    fn apc_result_schema(manifest: Option<&ResultManifest>) -> Result<Option<SchemaRef>> {
         let Some(manifest) = manifest else {
             return Ok(None);
         };
         Self::check_apc_format(manifest)?;
+        if manifest.format == "COLUMN_BASED_SET" {
+            return columnar::schema(manifest).map(Some);
+        }
         let Some(bytes) = manifest.arrow_schema.as_deref() else {
             if !manifest.schema.columns.is_empty() || manifest.schema.column_count > 0 {
                 return Err(malformed_result(
@@ -841,6 +844,9 @@ fn merge_page_manifest(retained: &mut Option<ResultManifest>, page: Option<Resul
         }
         page.arrow_schema = page.arrow_schema.or(previous.arrow_schema);
         page.result_compression = page.result_compression.or(previous.result_compression);
+        page.is_native_metadata_result = page
+            .is_native_metadata_result
+            .or(previous.is_native_metadata_result);
     }
     *retained = Some(page);
 }
@@ -2406,6 +2412,7 @@ mod tests {
                 // continuation is missing.
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(0),
@@ -2449,6 +2456,7 @@ mod tests {
                 // `total_chunk_count`, the guard erroneously fired.
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),
@@ -2483,6 +2491,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 // Critical: row_count missing on an
@@ -2518,6 +2527,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: None,
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),
@@ -2566,6 +2576,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(0),
@@ -2624,6 +2635,7 @@ mod tests {
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
                 inline_arrow_batches: None,
+                columnar_data: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),
