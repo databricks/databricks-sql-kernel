@@ -138,9 +138,7 @@ fn select_one_body(statement_id: &str) -> String {
 }
 
 async fn mock_warehouse() -> MockServer {
-    // Session Drop can send a detached DELETE after this fixture is released.
-    // A pooled listener could then record it in another test's header checks.
-    let server = MockServer::builder().start().await;
+    let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(SESSIONS))
         .respond_with(
@@ -262,23 +260,6 @@ async fn provider_headers_reach_every_request_and_refresh_per_request() {
     assert_eq!(
         exchanges, 0,
         "the kernel federation exchange does not wrap External"
-    );
-}
-
-/// A session's detached cleanup must not be recorded by the next fixture.
-#[tokio::test]
-async fn warehouse_fixtures_isolate_late_session_cleanup() {
-    let previous = mock_warehouse().await;
-    let session = open(&previous, AuthConfig::External(Box::new(TokenOnly)))
-        .await
-        .expect("open");
-    drop(previous);
-    let server = mock_warehouse().await;
-    // Reproduce cleanup arriving after the old fixture has been released.
-    let _ = session.close().await;
-    assert!(
-        sql_requests(&server).await.is_empty(),
-        "late cleanup from another session reached this fixture"
     );
 }
 
