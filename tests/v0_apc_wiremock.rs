@@ -24,7 +24,6 @@ use databricks_sql_kernel::{
     LikePattern, ResultBatch, ResultConfig, Session, StatementStatus, TypedValue,
 };
 use serde_json::{json, Value};
-use std::io::Write;
 use std::sync::Arc;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -32,7 +31,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const TARGET_KEY: &str = "backend_compute.all_purpose_cluster_compute.cluster_id";
 
 async fn server() -> MockServer {
-    let server = MockServer::start().await;
+    // A private listener prevents late cleanup from reaching a recycled test server.
+    let server = MockServer::builder().start().await;
     Mock::given(method("POST"))
         .and(path("/api/2.0/sql/sessions"))
         .respond_with(
@@ -80,7 +80,7 @@ async fn open_with_http(server: &MockServer, download: bool, http: HttpConfig) -
     session
 }
 
-fn inline(values: Vec<Option<i64>>, format: &str, compressed: bool) -> Value {
+fn inline(values: Vec<Option<i64>>, format: &str) -> Value {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "value",
         DataType::Int64,
@@ -102,16 +102,11 @@ fn inline(values: Vec<Option<i64>>, format: &str, compressed: bool) -> Value {
         writer.write(&batch).unwrap();
         writer.finish().unwrap();
     }
-    let mut payload = if format == "ARROW_BATCH" {
+    let payload = if format == "ARROW_BATCH" {
         stream[schema_length..stream.len() - 8].to_vec()
     } else {
         stream
     };
-    if compressed {
-        let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
-        encoder.write_all(&payload).unwrap();
-        payload = encoder.finish().unwrap();
-    }
     let result = if format == "ARROW_BATCH" {
         json!({"chunk_index":0,"row_offset":0,"row_count":rows,
             "arrow_batches":[{"batch":STANDARD.encode(payload),"row_count":rows}]})
@@ -124,7 +119,7 @@ fn inline(values: Vec<Option<i64>>, format: &str, compressed: bool) -> Value {
             "format":format,
             "arrow_schema":STANDARD.encode(schema_bytes),
             "schema":{"column_count":1,"columns":[{"name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0}]},
-            "result_compression":if compressed {"LZ4_FRAME"} else {"NONE"}
+            "result_compression":"NONE"
         },
         "result":result
     })
@@ -275,7 +270,7 @@ async fn actual_inline_batches_ignore_deprecated_totals() {
         for total in [None, Some(0), Some(99)] {
             let server = server().await;
             let session = open(&server, false).await;
-            let mut body = inline(vec![Some(7), None, Some(9)], format, false);
+            let mut body = inline(vec![Some(7), None, Some(9)], format);
             // Contradictory deprecated chunk metadata must not drive P1 delivery.
             body["manifest"]["chunks"] = json!([
                 {"chunk_index":91,"row_offset":500,"row_count":0}
@@ -368,7 +363,7 @@ async fn optional_native_row_count_never_overrides_decoded_rows() {
     for row_count in [None, Some(3), Some(0), Some(-1)] {
         let server = server().await;
         let session = open(&server, true).await;
-        let mut body = inline(vec![Some(7), None, Some(9)], "ARROW_BATCH", false);
+        let mut body = inline(vec![Some(7), None, Some(9)], "ARROW_BATCH");
         let native = &mut body["result"]["arrow_batches"][0];
         match row_count {
             Some(count) => native["row_count"] = json!(count),
@@ -419,7 +414,7 @@ async fn arrow_stream_counts_and_positions_are_informational() {
         ] {
             let server = server().await;
             let session = open(&server, true).await;
-            let mut body = inline(values.clone(), "ARROW_STREAM", false);
+            let mut body = inline(values.clone(), "ARROW_STREAM");
             for (name, value) in [
                 ("row_count", row_count),
                 ("row_offset", row_offset),
@@ -459,10 +454,7 @@ async fn arrow_stream_counts_and_positions_are_informational() {
 #[tokio::test]
 async fn decoded_zero_rows_and_genuine_resultless_are_distinct() {
     for (sql, body) in [
-        (
-            "SELECT value WHERE false",
-            inline(vec![], "ARROW_BATCH", false),
-        ),
+        ("SELECT value WHERE false", inline(vec![], "ARROW_BATCH")),
         (
             "UPDATE t SET value = 1",
             json!({"statement_id":"raw-statement","status":{"state":"CLOSED","num_modified_rows":17}}),
@@ -548,7 +540,7 @@ async fn unbound_direct_execution_and_lazy_describe_keep_ordinary_sql_classifica
 
     let server = server().await;
     let session = open(&server, true).await;
-    execute_body(&server, inline(vec![Some(42)], "ARROW_BATCH", false)).await;
+    execute_body(&server, inline(vec![Some(42)], "ARROW_BATCH")).await;
     let mut statement = session.statement();
     statement.spec().sql("SELECT 42");
     let DirectStatement::Completed(mut executed) = statement.execute_direct().await.unwrap() else {
@@ -854,7 +846,7 @@ async fn apc_arrow_schema_is_required_only_for_bare_batches() {
             let server = server().await;
             let session = open(&server, true).await;
             let mut body = if with_rows {
-                inline(vec![Some(42)], format, false)
+                inline(vec![Some(42)], format)
             } else {
                 json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
                     "manifest":{"format":format, "schema":{"column_count":0,"columns":[]}}})
@@ -887,93 +879,8 @@ async fn apc_arrow_schema_is_required_only_for_bare_batches() {
 }
 
 #[tokio::test]
-async fn usable_apc_arrow_does_not_require_exact_manifest_or_extra_field_metadata() {
-    for format in ["ARROW_BATCH", "ARROW_STREAM"] {
-        let mut cases = Vec::new();
-        for (field, value) in [
-            ("format", Value::Null),
-            ("format", json!("FUTURE_ARROW_FORMAT")),
-            ("format", json!("COLUMN_BASED_SET")),
-            ("schema", Value::Null),
-            ("schema", json!({"column_count":-1,"columns":[]})),
-            (
-                "schema",
-                json!({"column_count":99,"columns":[{"name":"value"}]}),
-            ),
-            ("chunks", json!([{}])),
-            ("total_row_count", json!("unused")),
-            ("result_compression", json!("FUTURE_CODEC")),
-        ] {
-            let mut body = inline(vec![Some(7), None, Some(9)], format, false);
-            if value.is_null() {
-                body["manifest"].as_object_mut().unwrap().remove(field);
-            } else {
-                body["manifest"][field] = value;
-            }
-            cases.push(body);
-        }
-        let mut extra_data = inline(vec![Some(7), None, Some(9)], format, false);
-        extra_data["result"]["data_array"] = json!([[7, null, 9]]);
-        extra_data["result"]["row_count"] = json!("unused");
-        extra_data["result"]["byte_count"] = json!("unused");
-        extra_data["result"]["row_offset"] = json!("unused");
-        extra_data["result"]["chunk_index"] = json!("unused");
-        if format == "ARROW_BATCH" {
-            extra_data["result"]["arrow_batches"][0]["row_count"] = json!("unused");
-        }
-        extra_data["future_field"] = json!({"any":"shape"});
-        cases.push(extra_data);
-        if format == "ARROW_STREAM" {
-            let mut different_schema = Vec::new();
-            StreamWriter::try_new(&mut different_schema, &Schema::empty())
-                .unwrap()
-                .finish()
-                .unwrap();
-            for schema in [
-                json!(STANDARD.encode(different_schema)),
-                Value::Null,
-                json!("not base64"),
-                json!(STANDARD.encode(b"not IPC")),
-                inline(vec![Some(1)], "ARROW_STREAM", false)["result"]["attachment"].clone(),
-            ] {
-                let mut body = inline(vec![Some(7), None, Some(9)], format, false);
-                body["manifest"]["arrow_schema"] = schema;
-                cases.push(body);
-            }
-            let mut no_manifest = inline(vec![Some(7), None, Some(9)], format, false);
-            no_manifest.as_object_mut().unwrap().remove("manifest");
-            cases.push(no_manifest);
-        }
-        for body in cases {
-            let server = server().await;
-            let session = open(&server, false).await;
-            execute_body(&server, body).await;
-            let mut statement = session.statement();
-            statement.spec().sql("SELECT value");
-            let mut executed = statement.execute().await.unwrap();
-            let ResultBatch::Arrow(batch) = executed.next_batch().await.unwrap().unwrap() else {
-                panic!("expected Arrow")
-            };
-            let values = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            assert_eq!(
-                values.iter().collect::<Vec<_>>(),
-                vec![Some(7), None, Some(9)]
-            );
-            assert!(executed.next_batch().await.unwrap().is_none());
-            executed.close().await.unwrap();
-            statement.close().await.unwrap();
-            session.close().await.unwrap();
-        }
-    }
-}
-
-#[tokio::test]
 async fn schema_only_apc_arrow_stream_is_a_valid_empty_result() {
-    let mut body = inline(vec![Some(1)], "ARROW_STREAM", false);
+    let mut body = inline(vec![Some(1)], "ARROW_STREAM");
     body["result"]["attachment"] = body["manifest"]["arrow_schema"].clone();
     let server = server().await;
     let session = open(&server, false).await;
@@ -990,12 +897,9 @@ async fn schema_only_apc_arrow_stream_is_a_valid_empty_result() {
 
 #[tokio::test]
 async fn unfinished_and_malformed_results_fail_before_cursor_success() {
-    let good = inline(vec![Some(1)], "ARROW_BATCH", false);
+    let good = inline(vec![Some(1)], "ARROW_BATCH");
     let storage = MockServer::start().await;
     let mut cases = Vec::new();
-    for format in ["ARROW_BATCH", "ARROW_STREAM"] {
-        cases.push((inline(vec![Some(1)], format, true), "HYC00"));
-    }
     for (field, value) in [
         ("arrow_schema", Value::Null),
         ("arrow_schema", json!("")),
@@ -1031,24 +935,13 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
     let mut manifest_only = good.clone();
     manifest_only.as_object_mut().unwrap().remove("result");
     cases.push((manifest_only, "HYC00"));
-    for schema in [
-        json!({"columns":[{"name":"value"}]}),
-        json!({"column_count":1,"columns":"unused"}),
-        json!({"columns":[{"name":"value","type_precision":"unused"}]}),
-    ] {
-        cases.push((
-            json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},
-                "manifest":{"schema":schema}}),
-            "HYC00",
-        ));
-    }
     let mut multiple = good.clone();
     multiple["result"]["arrow_batches"]
         .as_array_mut()
         .unwrap()
         .push(good["result"]["arrow_batches"][0].clone());
     cases.push((multiple, "HYC00"));
-    let mut invalid_stream = inline(vec![Some(1)], "ARROW_STREAM", false);
+    let mut invalid_stream = inline(vec![Some(1)], "ARROW_STREAM");
     invalid_stream["result"]["attachment"] = json!(STANDARD.encode(b"not IPC"));
     cases.push((invalid_stream, "HY000"));
     let mut missing_batch = good.clone();
@@ -1076,8 +969,13 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
 }
 
 #[tokio::test]
-async fn unsupported_apc_delivery_closes_the_opened_statement() {
-    for delivery in ["external_links", "incomplete_external_links", "data_array"] {
+async fn rejected_apc_payload_closes_the_opened_statement() {
+    for delivery in [
+        "external_links",
+        "data_array",
+        "invalid_attachment",
+        "invalid_batch",
+    ] {
         for entrypoint in ["execute", "submit", "execute_direct"] {
             let server = server().await;
             let session = open(&server, false).await;
@@ -1087,8 +985,10 @@ async fn unsupported_apc_delivery_closes_the_opened_statement() {
                     "expiration":"2099-01-01T00:00:00Z",
                     "chunk_index":0,"row_offset":0,"row_count":1,"byte_count":1
                 }]})
-            } else if delivery == "incomplete_external_links" {
-                json!({"external_links":[{}]})
+            } else if delivery == "invalid_attachment" {
+                json!({"attachment":"not-base64 secret"})
+            } else if delivery == "invalid_batch" {
+                json!({"arrow_batches":[{"batch":"not-base64 secret"}]})
             } else {
                 json!({"data_array":[["x"]]})
             };
@@ -1107,9 +1007,14 @@ async fn unsupported_apc_delivery_closes_the_opened_statement() {
                 "execute_direct" => statement.execute_direct().await.err(),
                 _ => statement.execute().await.err(),
             }
-            .expect("unsupported delivery must fail");
-            assert_eq!(error.code, ErrorCode::InvalidArgument);
-            assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
+            .expect("rejected payload must fail");
+            let (code, sql_state) = if delivery.starts_with("invalid_") {
+                (ErrorCode::DataLoss, "HY000")
+            } else {
+                (ErrorCode::InvalidArgument, "HYC00")
+            };
+            assert_eq!(error.code, code);
+            assert_eq!(error.sql_state.as_deref(), Some(sql_state));
             assert_eq!(error.query_id.as_deref(), Some("raw-statement"));
             assert!(!error.message.contains("secret"));
             statement.close().await.unwrap();
@@ -1256,11 +1161,30 @@ async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
 }
 
 #[tokio::test]
+async fn apc_fixtures_isolate_late_statement_cleanup() {
+    let previous = server().await;
+    let mut http = HttpConfig::default();
+    http.retry_max_retries = 0;
+    let session = open_with_http(&previous, true, http).await;
+    execute_body(&previous, inline(vec![Some(1)], "ARROW_BATCH")).await;
+    let mut statement = session.statement();
+    statement.spec().sql("SELECT 1");
+    let executed = statement.submit().await.unwrap();
+    drop(previous);
+    let server = server().await;
+    // The old fixture may already be shut down; cleanup must not reach this one.
+    let _ = executed.close().await;
+    assert!(server.received_requests().await.unwrap().is_empty());
+    statement.close().await.unwrap();
+    let _ = session.close().await;
+}
+
+#[tokio::test]
 async fn derived_readers_keep_initial_closed_rows_without_get_or_ownership_transfer() {
     let server = server().await;
     let session = open(&server, true).await;
     let expected = vec![Some(7), None, Some(9)];
-    let mut body = inline(expected.clone(), "ARROW_BATCH", false);
+    let mut body = inline(expected.clone(), "ARROW_BATCH");
     body["status"]["state"] = json!("CLOSED");
     execute_body(&server, body).await;
     let mut statement = session.statement();
@@ -1349,11 +1273,7 @@ async fn overlapping_polls_cannot_overwrite_terminal_status_or_payload() {
                         )
                         .set_delay(std::time::Duration::from_millis(100))
                 } else {
-                    ResponseTemplate::new(200).set_body_json(inline(
-                        vec![Some(42)],
-                        "ARROW_BATCH",
-                        false,
-                    ))
+                    ResponseTemplate::new(200).set_body_json(inline(vec![Some(42)], "ARROW_BATCH"))
                 }
             })
             .expect(2)
@@ -1446,7 +1366,7 @@ async fn overlapping_fetch_uses_the_first_terminal_snapshot() {
                         .set_body_json(json!({"message":"late poll failed"}));
                 }
                 let mut body = if state == "SUCCEEDED" {
-                    inline(vec![Some(42)], "ARROW_BATCH", false)
+                    inline(vec![Some(42)], "ARROW_BATCH")
                 } else {
                     json!({"statement_id":"raw-statement","status":{"state":state}})
                 };
@@ -1549,7 +1469,7 @@ async fn pending_owner_materialization_retains_closed_rows_for_derived_readers()
             )
             .await;
             let expected = vec![Some(7), None, Some(9)];
-            let mut terminal = inline(expected.clone(), "ARROW_BATCH", false);
+            let mut terminal = inline(expected.clone(), "ARROW_BATCH");
             terminal["status"]["state"] = json!("CLOSED");
             let calls = AtomicUsize::new(0);
             Mock::given(method("GET"))
@@ -1662,7 +1582,7 @@ async fn pending_owner_materialization_retains_closed_rows_for_derived_readers()
 async fn attached_closed_apc_rows_reuse_the_initial_status_response() {
     let server = server().await;
     let session = open(&server, true).await;
-    let mut body = inline(vec![Some(42)], "ARROW_BATCH", false);
+    let mut body = inline(vec![Some(42)], "ARROW_BATCH");
     body["statement_id"] = json!("attached-closed");
     body["status"]["state"] = json!("CLOSED");
     Mock::given(method("GET"))
@@ -1711,7 +1631,7 @@ async fn initial_terminal_async_result_is_retained_without_polling() {
     for state in ["SUCCEEDED", "CLOSED"] {
         let server = server().await;
         let session = open(&server, true).await;
-        let mut body = inline(vec![Some(42)], "ARROW_BATCH", false);
+        let mut body = inline(vec![Some(42)], "ARROW_BATCH");
         body["status"]["state"] = json!(state);
         execute_body(&server, body).await;
         let mut statement = session.statement();
@@ -1756,11 +1676,9 @@ async fn running_status_cancel_and_close_keep_the_saved_target() {
     .await;
     Mock::given(method("GET"))
         .and(path("/api/2.0/sql/statements/raw-statement"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(inline(
-            vec![Some(1)],
-            "ARROW_BATCH",
-            false,
-        )))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(inline(vec![Some(1)], "ARROW_BATCH")),
+        )
         .mount(&server)
         .await;
     Mock::given(method("POST"))

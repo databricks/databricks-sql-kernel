@@ -13,7 +13,7 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 - URL-selected all-purpose cluster SEA sessions with unbound execution and one
   uncompressed inline Arrow batch or a genuine resultless command. APC continuation,
-  multiple/compressed batches, external results, bound parameters, native arrays,
+  multiple batches, external results, bound parameters, native arrays,
   and remote catalogs fail explicitly.
   Deprecated APC totals never hide or truncate decoded rows.
 - `Session::is_all_purpose_cluster` reports the frozen target kind after session
@@ -37,6 +37,10 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
+- **Breaking (Rust wire types):** `ResultData` gains `arrow_batches`,
+  `CreateSessionRequest` and `ExecuteStatementRequest` gain `backend_compute`,
+  and `CreateSessionResponse` gains `negotiated_protocol_version`. The new fields
+  are optional; existing field types are unchanged.
 - Federation exchange now occurs on the first authenticated request rather than
   during preflight. Synchronous federation returns an error rather than skipping
   exchange when a current-thread runtime cannot drive it; use async headers there.
@@ -59,8 +63,6 @@ changes go in their respective binding's NEXT_CHANGELOG.
   resultless commands. SQL size limits are enforced by the server.
 - Overlapping APC async status polls preserve terminal status and inline results;
   materializing retained results avoids an extra payload copy.
-- Feature-flag cache keys retain the APC workspace org ID without adding its
-  SEA-only routing header to connector-service requests.
 
 - Metadata calls close their server statements when they fail after the
   statement starts or when they are abandoned, including wildcard fan-out

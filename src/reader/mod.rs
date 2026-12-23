@@ -478,8 +478,9 @@ impl ResultReaderFactory {
             ));
         }
         // Use the actual payload shape, not the informational format label.
-        let decoded = if let Some(bytes) = attachment {
-            cloudfetch::arrow_parser::parse_arrow_batch(&[], bytes)
+        let (schema, batches) = if let Some(bytes) = attachment {
+            cloudfetch::arrow_parser::parse_arrow_ipc_with_schema(bytes, CompressionCodec::None)
+                .map_err(|error| malformed(&format!("invalid APC Arrow stream: {error}")))
         } else {
             let schema = manifest
                 .and_then(|manifest| manifest.arrow_schema.as_deref())
@@ -490,17 +491,7 @@ impl ResultReaderFactory {
                 .filter(|bytes| !bytes.is_empty())
                 .ok_or_else(|| malformed("APC Arrow batch is missing batch bytes"))?;
             cloudfetch::arrow_parser::parse_arrow_batch(schema, bytes)
-        };
-        let (schema, batches) = decoded.map_err(|error| {
-            if manifest
-                .and_then(|manifest| manifest.result_compression.as_deref())
-                .is_some_and(|codec| codec != "NONE")
-            {
-                unsupported("APC compressed inline Arrow is not supported")
-            } else {
-                error
-            }
-        })?;
+        }?;
         if batches.len() > 1 {
             return Err(unsupported(
                 "APC multiple inline Arrow batches are not supported",

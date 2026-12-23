@@ -71,9 +71,9 @@ warehouse behavior. No enablement setter is required.
 
 This first increment supports unbound SQL, one actual uncompressed inline Arrow
 batch (including a zero-row batch), and genuine resultless commands. Continuation,
-multiple/compressed inline batches, external or manifest-only Arrow results,
-scalar bindings, native arrays, and remote catalogs return `HYC00`. Unparseable
-Arrow payloads, or a missing physical schema needed by a bare batch, return
+multiple inline batches, external or manifest-only Arrow results, scalar bindings,
+native arrays, and remote catalogs return `HYC00`. Unparseable Arrow payloads
+(including unsupported compression), or a missing physical schema needed by a bare batch, return
 `DataLoss` with `HY000`. Self-contained streams use their embedded schema.
 Informational format labels, logical metadata, counts, and initial positions do
 not override usable Arrow data. Resultless commands need no manifest or explicit
@@ -93,11 +93,6 @@ readers can read initially delivered rows even when the server reports `CLOSED`.
 Each reader has independent cursor/consumption state and never owns server
 cleanup. Closing the owner or reusing its statement invalidates derived readers.
 Warehouse response buffering remains take-once; this adds no APC paging support.
-
-The APC-derived org header is added only to SEA requests, not authentication,
-storage, telemetry, or connector-service requests. Required signed-storage
-headers are left intact. Existing warehouse `?o=` org-header behavior on those
-other request categories is preserved for compatibility.
 
 ## Community and support
 

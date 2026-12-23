@@ -34,11 +34,11 @@ use crate::statement::timeout::{
 };
 use crate::telemetry::{ExecutionResultFormat, StatementTelemetry};
 use crate::types::cloudfetch::CloudFetchLink;
-use crate::types::sea::apc::{self, AllPurposeClusterCompute, BackendCompute};
 use crate::types::sea::{
-    CompressionCodec, CreateSessionRequest, CreateSessionResponse, ExecuteParams,
-    ExecuteStatementRequest, GetChunksResponse, SessionExecutionMode, SessionVersion,
-    StatementExecutionResponse, StatementParameterSet, StatementState,
+    AllPurposeClusterCompute, BackendCompute, CompressionCodec, CreateSessionRequest,
+    CreateSessionResponse, ExecuteParams, ExecuteStatementRequest, GetChunksResponse,
+    SessionExecutionMode, SessionVersion, StatementExecutionResponse, StatementParameterSet,
+    StatementState,
 };
 use async_trait::async_trait;
 use reqwest::Method;
@@ -181,8 +181,6 @@ impl Drop for InflightPostGuard<'_> {
 struct BatchRequest<'a> {
     #[serde(flatten)]
     statement: ExecuteStatementRequest,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    backend_compute: Option<BackendCompute>,
     #[serde(skip_serializing_if = "slice_is_empty")]
     parameter_sets: &'a [StatementParameterSet],
 }
@@ -519,7 +517,7 @@ impl SeaRestTransport {
             next_chunk_internal_link: result.next_chunk_internal_link,
             external_links,
             inline_arrow_data: result.attachment,
-            inline_arrow_batches: None,
+            inline_arrow_batches: result.arrow_batches,
             inline_chunk_index: result.chunk_index,
             inline_row_offset: result.row_offset,
             inline_row_count: result.row_count,
@@ -528,13 +526,26 @@ impl SeaRestTransport {
     }
 
     fn parse_response(body: &[u8], apc: bool, phase: &str) -> Result<ExecuteResponse> {
+        let response: StatementExecutionResponse = serde_json::from_slice(body).map_err(|e| {
+            if apc {
+                let mut error = Error::data_loss()
+                    .message(format!("malformed APC {phase} response"))
+                    .with_sql_state("HY000");
+                // Payload decoding (e.g. invalid base64) must not lose an opened ID.
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+                    if let Some(id) = value["statement_id"].as_str().filter(|id| !id.is_empty()) {
+                        error = error.with_query_id(id);
+                    }
+                }
+                error
+            } else {
+                Error::data_loss().message(format!(
+                    "Failed to parse {phase} response: {e} - body: {}",
+                    String::from_utf8_lossy(body)
+                ))
+            }
+        })?;
         if apc {
-            let response: apc::StatementExecutionResponse =
-                serde_json::from_slice(body).map_err(|_| {
-                    Error::data_loss()
-                        .message(format!("malformed APC {phase} response"))
-                        .with_sql_state("HY000")
-                })?;
             if phase == "execute"
                 && response.statement_id.is_empty()
                 && !matches!(
@@ -546,58 +557,36 @@ impl SeaRestTransport {
                     .message(format!("APC {phase} response is missing statement_id"))
                     .with_sql_state("HY000"));
             }
-            let result = response
-                .result
-                .map(|result| {
-                    if result.external_links.as_ref().is_some_and(|links| {
-                        !links.is_null() && links.as_array().is_none_or(|links| !links.is_empty())
-                    }) {
-                        return Err(Error::not_implemented()
-                            .message("APC external delivery is not supported")
-                            .with_sql_state("HYC00"));
-                    }
-                    let has_arrow = result.attachment.is_some()
-                        || result
-                            .arrow_batches
-                            .as_ref()
-                            .is_some_and(|batches| !batches.is_empty());
-                    if !has_arrow
-                        && result.data_array.as_ref().is_some_and(|data| {
-                            !data.is_null() && data.as_array().is_none_or(|rows| !rows.is_empty())
-                        })
-                    {
-                        return Err(Error::not_implemented()
-                            .message("APC JSON results are not supported")
-                            .with_sql_state("HYC00"));
-                    }
-                    Ok::<_, Error>(ExecuteResultData {
-                        next_chunk_internal_link: result.next_chunk_internal_link,
-                        external_links: None,
-                        inline_arrow_data: result.attachment,
-                        inline_arrow_batches: result.arrow_batches,
-                        inline_chunk_index: None,
-                        inline_row_offset: None,
-                        inline_row_count: None,
-                        inline_next_chunk_index: result.next_chunk_index,
-                    })
-                })
-                .transpose()
-                .map_err(|error| error.with_query_id(&response.statement_id))?;
-            Ok(ExecuteResponse {
-                statement_id: response.statement_id,
-                status: response.status,
-                manifest: response.manifest.map(|manifest| manifest.0),
-                result,
-            })
-        } else {
-            let response = serde_json::from_slice(body).map_err(|e| {
-                Error::data_loss().message(format!(
-                    "Failed to parse {phase} response: {e} - body: {}",
-                    String::from_utf8_lossy(body)
-                ))
-            })?;
-            Self::convert_response(response)
+            if let Some(result) = &response.result {
+                let unsupported = if result
+                    .external_links
+                    .as_ref()
+                    .is_some_and(|links| !links.is_empty())
+                {
+                    Some("APC external delivery is not supported")
+                } else if result.attachment.is_none()
+                    && result
+                        .arrow_batches
+                        .as_ref()
+                        .is_none_or(|batches| batches.is_empty())
+                    && result
+                        .data_array
+                        .as_ref()
+                        .is_some_and(|rows| !rows.is_empty())
+                {
+                    Some("APC JSON results are not supported")
+                } else {
+                    None
+                };
+                if let Some(message) = unsupported {
+                    return Err(Error::not_implemented()
+                        .message(message)
+                        .with_sql_state("HYC00")
+                        .with_query_id(&response.statement_id));
+                }
+            }
         }
+        Self::convert_response(response)
     }
 
     /// Fetch and decode a statement status without materialising any result data.
@@ -952,6 +941,7 @@ impl SeaRestTransport {
         };
         let request_body = ExecuteStatementRequest {
             warehouse_id,
+            backend_compute: self.backend_compute(),
             statement: sql.to_string(),
             session_id,
             session_version: self.current_session_version(),
@@ -1008,7 +998,6 @@ impl SeaRestTransport {
 
         let request_body = BatchRequest {
             statement: request_body,
-            backend_compute: self.backend_compute(),
             parameter_sets: &params.parameter_sets,
         };
         builder
@@ -1642,21 +1631,23 @@ impl Transport for SeaRestTransport {
             .inner()
             .request(Method::POST, &url)
             .header("Content-Type", "application/json");
-        let builder = if let Some(backend_compute) = self.backend_compute() {
-            builder.json(&apc::CreateSessionRequest {
-                backend_compute,
-                catalog: catalog.map(str::to_owned),
-                schema: schema.map(str::to_owned),
-                session_confs: session_config,
-            })
+        let request_body = CreateSessionRequest {
+            warehouse_id: None,
+            backend_compute: self.backend_compute(),
+            catalog: catalog.map(str::to_owned),
+            schema: schema.map(str::to_owned),
+            session_confs: session_config,
+            execution_mode: SessionExecutionMode::Fast,
+        };
+        let builder = if self.is_all_purpose_cluster() {
+            // APC must not request FAST. Keep the existing public execution_mode type.
+            let mut body = serde_json::to_value(&request_body).map_err(|e| {
+                Error::invalid_argument().message(format!("Failed to build session request: {e}"))
+            })?;
+            body.as_object_mut().unwrap().remove("execution_mode");
+            builder.json(&body)
         } else {
-            builder.json(&CreateSessionRequest {
-                warehouse_id: None,
-                catalog: catalog.map(str::to_owned),
-                schema: schema.map(str::to_owned),
-                session_confs: session_config,
-                execution_mode: SessionExecutionMode::Fast,
-            })
+            builder.json(&request_body)
         };
         let request = builder.build().map_err(|e| {
             Error::invalid_argument().message(format!("Failed to build request: {e}"))
@@ -1676,29 +1667,27 @@ impl Transport for SeaRestTransport {
             .await
             .map_err(|e| Error::network_error().message(format!("Failed to read response: {e}")))?;
 
-        let session_response: CreateSessionResponse = if self.is_all_purpose_cluster() {
-            let response: apc::CreateSessionResponse =
-                serde_json::from_str(&body).map_err(|_| {
-                    Error::data_loss()
-                        .message("malformed APC session response")
-                        .with_sql_state("HY000")
-                })?;
-            if response.session.session_id.is_empty() {
+        let session_response: CreateSessionResponse = serde_json::from_str(&body).map_err(|e| {
+            if self.is_all_purpose_cluster() {
+                Error::data_loss()
+                    .message("malformed APC session response")
+                    .with_sql_state("HY000")
+            } else {
+                Error::data_loss().message(format!(
+                    "Failed to parse session response: {e} - body: {body}"
+                ))
+            }
+        })?;
+        if self.is_all_purpose_cluster() {
+            if session_response.session_id.is_empty() {
                 return Err(Error::data_loss()
                     .message("APC session response is missing session_id")
                     .with_sql_state("HY000"));
             }
             let _ = self
                 .negotiated_protocol_version
-                .set(response.negotiated_protocol_version);
-            response.session
-        } else {
-            serde_json::from_str(&body).map_err(|e| {
-                Error::data_loss().message(format!(
-                    "Failed to parse session response: {e} - body: {body}"
-                ))
-            })?
-        };
+                .set(session_response.negotiated_protocol_version);
+        }
         let route = if self.is_all_purpose_cluster() {
             SessionRoute::Standard {
                 session_url: self.target_query(format!(
@@ -3050,6 +3039,7 @@ mod tests {
             external_links: None,
             data_array: None,
             attachment: None,
+            arrow_batches: None,
         };
 
         let converted = SeaRestTransport::convert_result_data(result).unwrap();
@@ -3070,6 +3060,7 @@ mod tests {
             external_links: None,
             data_array: None,
             attachment: Some(test_data.clone()),
+            arrow_batches: None,
         };
 
         let converted = SeaRestTransport::convert_result_data(result).unwrap();

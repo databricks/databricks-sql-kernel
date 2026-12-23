@@ -179,7 +179,7 @@ impl FeatureFlagResolver {
         cache: Arc<FeatureFlagCache>,
     ) -> Self {
         let host = canonical_host(host.into());
-        let workspace_key = WorkspaceKey::new(&host, http_client.org_id().map(str::to_owned));
+        let workspace_key = WorkspaceKey::new(&host, http_client.config().org_id.clone());
         Self {
             host,
             identity,
@@ -543,113 +543,6 @@ mod tests {
             canonical_host("https://workspace.example.com/old?o=42".to_string()),
             "https://workspace.example.com"
         );
-    }
-
-    #[tokio::test]
-    async fn apc_org_header_is_not_added_to_connector_requests() {
-        for sea_only in [true, false] {
-            let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .respond_with(ResponseTemplate::new(200))
-                .mount(&server)
-                .await;
-            let target = if sea_only {
-                crate::config::ComputeTarget::AllPurposeCluster("cluster-1".into())
-            } else {
-                crate::config::ComputeTarget::Warehouse("wh".into())
-            };
-            let client = Arc::new(
-                DatabricksHttpClient::new(
-                    HttpClientConfig {
-                        org_id: Some("123".into()),
-                        ..HttpClientConfig::default()
-                    },
-                    HashMap::new(),
-                )
-                .unwrap()
-                .scope_org_id_to_target(&target),
-            );
-            client.set_auth_provider(Arc::new(PersonalAccessToken::new("test-token")));
-            let resolver = FeatureFlagResolver::with_cache(
-                server.uri(),
-                client,
-                ClientIdentity::new(ClientType::Odbc, "1.2.3"),
-                Arc::new(FeatureFlagCache::default()),
-            );
-            resolver
-                .authenticated_request()
-                .await
-                .unwrap()
-                .send()
-                .await
-                .unwrap();
-            let requests = server.received_requests().await.unwrap();
-            assert_eq!(requests.len(), 1);
-            let request = &requests[0];
-            assert_eq!(request.headers["authorization"], "Bearer test-token");
-            assert_eq!(
-                request
-                    .headers
-                    .get("x-databricks-org-id")
-                    .map(|v| v.to_str().unwrap()),
-                if sea_only { None } else { Some("123") }
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn apc_feature_flag_cache_keeps_workspace_org_identity() {
-        let cache = Arc::new(FeatureFlagCache::default());
-        let mut keys = Vec::new();
-        for org in [Some("123"), Some("456"), None] {
-            let client = Arc::new(
-                DatabricksHttpClient::new(
-                    HttpClientConfig {
-                        org_id: org.map(str::to_owned),
-                        ..HttpClientConfig::default()
-                    },
-                    HashMap::new(),
-                )
-                .unwrap()
-                .scope_org_id_to_target(
-                    &crate::config::ComputeTarget::AllPurposeCluster("cluster-1".into()),
-                ),
-            );
-            let resolver = FeatureFlagResolver::with_cache(
-                "https://workspace.example.com",
-                client.clone(),
-                ClientIdentity::new(ClientType::Odbc, "1.2.3"),
-                cache.clone(),
-            );
-            assert!(client.config().org_id.is_none(), "header stays SEA-only");
-            assert_eq!(
-                resolver.workspace_key,
-                WorkspaceKey::new("https://workspace.example.com", org.map(str::to_owned))
-            );
-            assert!(matches!(
-                cache.lookup(&resolver.workspace_key).await,
-                CacheLookup::Missing
-            ));
-            cache
-                .load(resolver.workspace_key.clone(), async {
-                    Ok::<_, Error>((
-                        FeatureFlagValues::from_entries([(
-                            "workspace".into(),
-                            org.unwrap_or("none").into(),
-                        )]),
-                        Duration::from_secs(60),
-                    ))
-                })
-                .await
-                .unwrap();
-            keys.push(resolver.workspace_key);
-        }
-        for (key, expected) in keys.iter().zip(["123", "456", "none"]) {
-            assert_eq!(
-                cache.current(key).await.unwrap().get("workspace"),
-                Some(expected)
-            );
-        }
     }
 
     #[test]

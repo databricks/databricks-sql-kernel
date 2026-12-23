@@ -607,18 +607,17 @@ impl ExecutedAsyncStatement {
         }
     }
 
-    fn cached_status(&self) -> Result<StatementStatus> {
-        let status = self
-            .latest_status
-            .lock()
-            .map_err(|_| Error::internal().message("statement status lock poisoned"))?
-            .clone();
-        Ok(StatementStatus::from_sea_response(&ExecuteResponse {
+    fn cached_response(&self) -> ExecuteResponse {
+        ExecuteResponse {
             statement_id: self.statement_id.clone(),
-            status,
+            status: self
+                .latest_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             manifest: None,
             result: None,
-        }))
+        }
     }
 
     fn clear_pending_result(&self) {
@@ -724,17 +723,7 @@ impl ExecutedAsyncStatement {
             if self.session.transport().is_all_purpose_cluster()
                 && self.terminal_observed.load(Ordering::Acquire)
             {
-                let status = self
-                    .latest_status
-                    .lock()
-                    .map_err(|_| Error::internal().message("statement status lock poisoned"))?
-                    .clone();
-                let response = ExecuteResponse {
-                    statement_id: self.statement_id.clone(),
-                    status,
-                    manifest: None,
-                    result: None,
-                };
+                let response = self.cached_response();
                 let status = StatementStatus::from_sea_response(&response);
                 self.finalize_status_error_telemetry(&status, &response.status);
                 return Ok(status);
@@ -800,11 +789,14 @@ impl ExecutedAsyncStatement {
             let response = Arc::new(response);
             self.record_latest_status(response.status.clone(), Some(Arc::clone(&response)));
             // A delayed APC non-terminal response may have lost to a terminal poll.
-            let status = if self.session.transport().is_all_purpose_cluster() {
-                self.cached_status()?
+            let cached;
+            let accepted = if self.session.transport().is_all_purpose_cluster() {
+                cached = self.cached_response();
+                &cached
             } else {
-                StatementStatus::from_sea_response(&response)
+                response.as_ref()
             };
+            let status = StatementStatus::from_sea_response(accepted);
             if enforce_deadline
                 && matches!(status, StatementStatus::Pending | StatementStatus::Running)
                 && self
@@ -813,7 +805,7 @@ impl ExecutedAsyncStatement {
             {
                 return Err(self.expire_client_query_timeout());
             }
-            self.finalize_status_error_telemetry(&status, &response.status);
+            self.finalize_status_error_telemetry(&status, &accepted.status);
             Ok(status)
         }
         .instrument(span)
@@ -833,17 +825,7 @@ impl ExecutedAsyncStatement {
         {
             return Ok(());
         }
-        let status = self
-            .latest_status
-            .lock()
-            .map_err(|_| Error::internal().message("statement status lock poisoned"))?
-            .clone();
-        let response = ExecuteResponse {
-            statement_id: self.statement_id.clone(),
-            status,
-            manifest: None,
-            result: None,
-        };
+        let response = self.cached_response();
         match StatementStatus::from_sea_response(&response) {
             StatementStatus::Failed(error) => Err(error),
             StatementStatus::Cancelled => Err(self.cancelled_error(&response.status)),
@@ -957,11 +939,14 @@ impl ExecutedAsyncStatement {
                     .record_poll(status_started.elapsed());
                 let response = Arc::new(response);
                 self.record_latest_status(response.status.clone(), Some(Arc::clone(&response)));
-                let status = if self.session.transport().is_all_purpose_cluster() {
-                    self.cached_status()?
+                let cached;
+                let accepted = if self.session.transport().is_all_purpose_cluster() {
+                    cached = self.cached_response();
+                    &cached
                 } else {
-                    StatementStatus::from_sea_response(&response)
+                    response.as_ref()
                 };
+                let status = StatementStatus::from_sea_response(accepted);
                 match status {
                     StatementStatus::Succeeded | StatementStatus::Closed => {
                         if let Some(g) = cancel_guard.take() {
@@ -990,7 +975,7 @@ impl ExecutedAsyncStatement {
                         // (not invalid_state) so the connector maps it to
                         // OperationalError, not ProgrammingError — see the
                         // sync arm in client/sea.rs for the rationale.
-                        let error = self.cancelled_error(&response.status);
+                        let error = self.cancelled_error(&accepted.status);
                         return Err(error);
                     }
                     StatementStatus::Pending | StatementStatus::Running => {
@@ -1130,10 +1115,7 @@ impl ExecutedAsyncStatement {
                 .map_err(|_| Error::internal().message("statement result lock poisoned"))?;
             if pending.is_none() {
                 self.check_owner_available()?;
-                *self
-                    .latest_status
-                    .lock()
-                    .map_err(|_| Error::internal().message("statement status lock poisoned"))? =
+                *self.latest_status.lock().unwrap_or_else(|e| e.into_inner()) =
                     response.status.clone();
                 *pending = Some(Arc::clone(&response));
             }
@@ -1727,6 +1709,11 @@ mod tests {
             let mut statement = session.statement();
             statement.spec().sql("SELECT missing_column");
             let executed = statement.submit().await.unwrap();
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = executed.latest_status.lock().unwrap();
+                panic!("poison the cached terminal status");
+            }))
+            .is_err());
             for _ in 0..2 {
                 let status = executed.status().await.unwrap();
                 assert!(matches!(
