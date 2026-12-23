@@ -221,8 +221,8 @@ impl ConsumerState {
 }
 
 impl InlineStreamingProvider {
-    /// Decode one APC page. Attachments are complete streams; native batches
-    /// need the physical manifest schema prefixed before IPC decoding.
+    /// Decode one APC page. Columnar vectors use the logical manifest schema;
+    /// Arrow attachments are complete streams and native batches need a schema prefix.
     pub(crate) fn decode_page(
         manifest: &crate::types::sea::ResultManifest,
         data: &crate::client::transport::ExecuteResultData,
@@ -231,7 +231,7 @@ impl InlineStreamingProvider {
         cursor_schema: Option<&SchemaRef>,
     ) -> Result<DecodedInlineChunk> {
         use crate::reader::{malformed_result, ResultReaderFactory};
-        let physical = ResultReaderFactory::apc_arrow_schema(Some(manifest))?
+        let physical = ResultReaderFactory::apc_result_schema(Some(manifest))?
             .ok_or_else(|| malformed_result("APC Arrow result is missing manifest.arrow_schema"))?;
         let schema = cursor_schema.unwrap_or(&physical);
         if !physical
@@ -245,7 +245,19 @@ impl InlineStreamingProvider {
             ));
         }
         let compression = CompressionCodec::from_manifest(manifest.result_compression.as_deref());
-        let (mut batches, row_count) = if let Some(bytes) = data.inline_arrow_data.as_deref() {
+        let (mut batches, row_count) = if manifest.format == "COLUMN_BASED_SET" {
+            if let Some(columnar) = &data.columnar_data {
+                let batch = crate::reader::columnar::decode(columnar, schema.clone())?;
+                let rows = batch.num_rows() as i64;
+                (vec![batch], rows)
+            } else if !data.has_payload() {
+                (Vec::new(), 0)
+            } else {
+                return Err(malformed_result(
+                    "APC columnar page is missing columnar_data",
+                ));
+            }
+        } else if let Some(bytes) = data.inline_arrow_data.as_deref() {
             let batches = parse_arrow_ipc(bytes, compression)
                 .map_err(|_| malformed_result("invalid APC Arrow attachment"))?;
             let rows = batches.iter().map(|batch| batch.num_rows() as i64).sum();
