@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! K1 APC behavior through public Rust entry points. These fixtures prove
-//! client routing and fail-closed behavior, not deployed ODBC admission.
+//! Public Rust APC routing and fail-closed fixtures, not live ODBC admission proof.
 
 use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
@@ -33,12 +32,12 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const TARGET_KEY: &str = "backend_compute.all_purpose_cluster_compute.cluster_id";
 
 async fn storage_server() -> MockServer {
-    // Pooled SEA listeners can receive delayed cleanup after being reused as storage.
+    // Isolate storage listeners from delayed SEA cleanup.
     MockServer::builder().start().await
 }
 
 async fn server() -> MockServer {
-    // A private listener prevents late cleanup from reaching a recycled test server.
+    // Isolate late cleanup from other tests.
     let server = MockServer::builder().start().await;
     Mock::given(method("POST"))
         .and(path("/api/2.0/sql/sessions"))
@@ -84,10 +83,7 @@ async fn open_with_results(
         })
         .result(results)
         .http(http)
-        .session_conf(std::collections::HashMap::from([(
-            "TIMEZONE".into(),
-            "UTC".into(),
-        )]))
+        .session_conf([("TIMEZONE".into(), "UTC".into())].into())
         .open()
         .await
         .unwrap();
@@ -211,10 +207,7 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
             DataType::Int64,
             true,
         )
-        .with_metadata(std::collections::HashMap::from([(
-            "wire-only".into(),
-            "metadata".into(),
-        )]))]));
+        .with_metadata([("wire-only".into(), "metadata".into())].into())]));
         let mut first = inline_with_schema(
             vec![Some(7), None],
             "ARROW_BATCH",
@@ -236,7 +229,7 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
             terminal.as_object_mut().unwrap().remove("result");
             let mut page = first["result"].clone();
             page["manifest"] = first["manifest"].clone();
-            // Logical columns may arrive only with the first targeted page.
+            // The first fetch may supply logical columns.
             terminal["manifest"]["schema"] = json!({"column_count":1});
             chunk_page(&server, 0, page).await;
         }
@@ -245,7 +238,7 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
         zero["result"]["chunk_index"] = json!(7);
         zero["result"]["row_offset"] = json!(3);
         zero["result"]["next_chunk_index"] = json!(13);
-        // A page can update its format without repeating the codec or schemas.
+        // Format changes need not repeat schemas or codec.
         zero["result"]["manifest"] = json!({"format":zero["manifest"]["format"],
                 "schema":{"column_count":1}});
         Mock::given(method("GET"))
@@ -286,13 +279,13 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
         finish(statement, session).await;
         let requests = server.received_requests().await.unwrap();
         assert_eq!(
-                requests
-                    .iter()
-                    .filter(|r| r.method.as_str() == "POST"
-                        && r.url.path() == "/api/2.0/sql/statements")
-                    .count(),
-                1
-            );
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "POST"
+                    && r.url.path() == "/api/2.0/sql/statements")
+                .count(),
+            1
+        );
         for request in requests.iter().filter(|r| r.method.as_str() == "POST") {
             let body = request.body_json::<Value>().unwrap();
             assert_eq!(
@@ -346,10 +339,7 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                     DataType::Int64,
                     true,
                 )
-                .with_metadata(std::collections::HashMap::from([(
-                    "wire".into(),
-                    index.to_string(),
-                )]))])),
+                .with_metadata([("wire".into(), index.to_string())].into())])),
             );
             let bytes = STANDARD
                 .decode(stream["result"]["attachment"].as_str().unwrap())
@@ -391,6 +381,10 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                 chunk_page(&server, index, page).await;
             }
         }
+        let final_page = json!({
+            "manifest": {"format": "ARROW_BATCH", "schema": body["manifest"]["schema"].clone()},
+            "external_links": [links[2].clone()]
+        });
         execute_body(&server, body).await;
         let continuation = if compressed {
             json!({"next_chunk_internal_link":"/api/2.0/sql/statements/raw-statement/result/chunks/13"})
@@ -400,7 +394,7 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
         for (index, page) in [(7, continuation), (21, json!({"external_links":[]}))] {
             chunk_page(&server, index, page).await;
         }
-        chunk_page(&server, 13, json!({"manifest":{"format":"ARROW_BATCH","schema":{"column_count":1,"columns":[{"name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0}]}},"external_links":[links[2].clone()]})).await;
+        chunk_page(&server, 13, final_page).await;
         let mut statement = session.statement();
         statement.spec().sql("SELECT external_values");
         let mut executed = statement.execute().await.unwrap();
@@ -417,13 +411,13 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
         finish(statement, session).await;
         let requests = server.received_requests().await.unwrap();
         assert_eq!(
-                requests
-                    .iter()
-                    .filter(|r| r.method.as_str() == "POST"
-                        && r.url.path() == "/api/2.0/sql/statements")
-                    .count(),
-                1
-            );
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "POST"
+                    && r.url.path() == "/api/2.0/sql/statements")
+                .count(),
+            1
+        );
         for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
             assert_target(
                 request,
@@ -751,7 +745,7 @@ fn target_paths_are_strict_and_errors_do_not_echo_input() {
 
 #[tokio::test]
 async fn ambiguous_apc_configuration_is_rejected_before_network_access() {
-    // Keep the no-network assertion independent of delayed cleanup in other tests.
+    // Isolate late cleanup from the no-network assertion.
     let server = MockServer::builder().start().await;
     for change in [0, 1, 2] {
         let mut connection =
@@ -1131,7 +1125,7 @@ async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
                 Some(Identifier::new("table").unwrap()),
             )
             .await,
-        // Also cover the key path that does not need a namespace lookup.
+        // Key path without a namespace lookup.
         metadata
             .primary_keys(
                 Some(Identifier::new("catalog").unwrap()),
@@ -1176,6 +1170,7 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
         (true, false, "concurrent"),
         (true, false, "dml"),
         (true, false, "decode"),
+        (true, true, "decode"),
     ] {
         let server = server().await;
         let session = open(&server, false).await;
@@ -1191,7 +1186,7 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
         }
         if !closed {
             let page = terminal.as_object_mut().unwrap().remove("result").unwrap();
-            // Live APC chunk reads are forward-only; a second request would return zero rows.
+            // APC chunks are forward-only; forbid an empty second read.
             chunk_page(&server, 0, page).await;
         }
         if pending {
@@ -1230,7 +1225,7 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
         });
         let owner = statement.submit().await.unwrap();
         let early = owner.reader().unwrap();
-        if mode != "concurrent" {
+        if mode != "concurrent" && !(mode == "decode" && closed) {
             assert!(matches!(
                 owner.status().await.unwrap(),
                 StatementStatus::Succeeded | StatementStatus::Closed
@@ -1252,7 +1247,9 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
         };
         assert_eq!(owner.num_modified_rows(), (mode == "dml").then_some(42));
         if mode == "decode" {
-            assert_eq!(result.err().unwrap().sql_state.as_deref(), Some("HY000"));
+            let error = result.err().unwrap();
+            assert_eq!(error.code, ErrorCode::DataLoss);
+            assert_eq!(error.sql_state.as_deref(), Some("HY000"));
         } else {
             let mut stream = result.unwrap();
             assert_eq!(values(&mut stream).await, vec![Some(42)]);
@@ -1273,10 +1270,12 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
             );
             assert!(error.message.contains("APC result was already read"));
         }
-        assert!(matches!(
-            owner.status().await.unwrap(),
-            StatementStatus::Succeeded | StatementStatus::Closed
-        ));
+        if !(mode == "decode" && closed) {
+            assert!(matches!(
+                owner.status().await.unwrap(),
+                StatementStatus::Succeeded | StatementStatus::Closed
+            ));
+        }
         owner.close().await.unwrap();
         assert_eq!(
             late.fetch_result().await.err().unwrap().code,

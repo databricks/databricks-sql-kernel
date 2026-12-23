@@ -702,6 +702,15 @@ impl ExecutedAsyncStatement {
         Ok(())
     }
 
+    // Called under the APC gate: a malformed response may already have consumed rows.
+    fn record_apc_response_error(&self, error: &Error) {
+        if self.session.transport().is_all_purpose_cluster()
+            && error.code == crate::ErrorCode::DataLoss
+        {
+            self.apc_result_read.store(true, Ordering::Release);
+        }
+    }
+
     fn apc_already_read_error(&self) -> Error {
         Error::invalid_state()
             .message("APC result was already read; results are take-once across the owner and its readers")
@@ -719,12 +728,13 @@ impl ExecutedAsyncStatement {
     /// readers or attached handles to release their saved payload.
     pub async fn status(&self) -> Result<StatementStatus> {
         let span = self.session.log_span().clone();
+        let _gate = self.lock_apc_result().await;
         let result = async {
-            let _gate = self.lock_apc_result().await;
             self.check_read_validity()?;
             if let Some(status) = self.apc_terminal_status() {
                 return Ok(status);
             }
+            self.check_apc_result_unread()?;
             if !self.session.transport().is_all_purpose_cluster() {
                 self.clear_pending_result();
             }
@@ -810,6 +820,7 @@ impl ExecutedAsyncStatement {
         .instrument(span)
         .await;
         if let Err(error) = &result {
+            self.record_apc_response_error(error);
             self.clear_pending_result();
             self.statement_telemetry.finalize(Some(error));
         }
@@ -835,8 +846,8 @@ impl ExecutedAsyncStatement {
     /// server-side cancel; attached read-only handles do not cancel.
     pub async fn await_result(&self) -> Result<ResultStream> {
         let span = self.session.log_span().clone();
+        let mut gate = self.lock_apc_result().await;
         let result = async {
-            let mut gate = self.lock_apc_result().await;
             self.check_read_validity()?;
             self.check_apc_result_unread()?;
             if let Some(response) = self.take_pending_result() {
@@ -886,6 +897,7 @@ impl ExecutedAsyncStatement {
                         return self.materialise_result(response).await;
                     }
                 }
+                self.check_apc_result_unread()?;
                 // The client deadline governs only the pre-terminal
                 // window. Once this handle has observed a terminal state
                 // (here or via a prior `status()` / initial-submit
@@ -1006,6 +1018,7 @@ impl ExecutedAsyncStatement {
         .instrument(span)
         .await;
         if let Err(error) = &result {
+            self.record_apc_response_error(error);
             self.clear_pending_result();
             self.statement_telemetry.finalize(Some(error));
         }
@@ -1020,8 +1033,8 @@ impl ExecutedAsyncStatement {
     /// when the caller has already confirmed completion themselves.
     pub async fn fetch_result(&self) -> Result<ResultStream> {
         let span = self.session.log_span().clone();
+        let _gate = self.lock_apc_result().await;
         let result = async {
-            let _gate = self.lock_apc_result().await;
             self.check_read_validity()?;
             self.check_apc_result_unread()?;
             let response = match self.take_pending_result() {
@@ -1054,6 +1067,7 @@ impl ExecutedAsyncStatement {
         .instrument(span)
         .await;
         if let Err(error) = &result {
+            self.record_apc_response_error(error);
             self.clear_pending_result();
             self.statement_telemetry.finalize(Some(error));
         }
@@ -1532,9 +1546,18 @@ mod tests {
                 )
                 .mount(&server)
                 .await;
-            Mock::given(method("POST")).and(path("/api/2.0/sql/statements"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"statement_id":"terminal-error", "status":{"state":state, "sql_state":"42000", "error":{"message":"server failure"}}})))
-                .mount(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "statement_id": "terminal-error",
+                    "status": {
+                        "state": state,
+                        "sql_state": "42000",
+                        "error": {"message": "server failure"}
+                    }
+                })))
+                .mount(&server)
+                .await;
             Mock::given(method("DELETE"))
                 .respond_with(ResponseTemplate::new(200))
                 .mount(&server)
