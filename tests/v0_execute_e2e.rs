@@ -587,36 +587,39 @@ async fn execute_direct_running_handle_is_cancellable() {
     session.close().await.expect("session close");
 }
 
-/// Running arm driven to a SUCCESSFUL terminal result via `await_result` (no
-/// cancel) — proves the slow-query poll-to-terminal path returns rows.
+/// A live direct execution returns the full result regardless of whether the
+/// warehouse finishes inside its inline wait. The Running -> await_result path
+/// is forced deterministically in v0_execute_wiremock instead of depending on
+/// warehouse speed or scan size.
 #[tokio::test]
 #[ignore]
-async fn execute_direct_running_await_result_completes() {
+async fn execute_direct_result_completes() {
     let session = live_session().await;
     let mut stmt = session.statement();
-    // Must reliably exceed the server's inline wait (the SEA default for an
-    // OMITTED `wait_timeout`, observed well under the 50s SEA max) so
-    // `execute_direct` returns `Running`, yet still finish in bounded time since
-    // `await_result` drives it to completion below. range(100e9) (~90s of scan on
-    // the test warehouse) clears the inline-wait ceiling with comfortable margin
-    // — the prior ~35s range(40e9) sat right at the boundary and flaked.
     stmt.spec()
-        .sql("SELECT count(*) AS c FROM range(100000000000) WHERE id % 7 = 3 AND rand() < 0.9999");
-    match stmt
-        .execute_direct()
-        .await
-        .expect("execute_direct slow query")
-    {
+        .sql("SELECT count(*) AS c FROM range(100000) WHERE id % 7 = 3");
+    let mut outcome = stmt.execute_direct().await.expect("execute_direct count");
+    let mut awaited_stream;
+    let stream = match &mut outcome {
+        DirectStatement::Completed(exec) => exec.result_stream_mut(),
         DirectStatement::Running(async_stmt) => {
-            let mut stream = async_stmt
+            awaited_stream = async_stmt
                 .await_result()
                 .await
                 .expect("await_result to terminal");
-            assert_eq!(drain_rows(&mut stream).await, 1, "count(*) returns one row");
+            &mut awaited_stream
         }
-        DirectStatement::Completed(_) => {
-            panic!("a 200B-row scan must exceed the inline wait and be Running")
-        }
+    };
+    assert!(stream.next_batch().await.unwrap().is_some());
+    let row = stream
+        .next_row_in_batch()
+        .expect("count(*) returns one row");
+    assert_eq!(row.get_i64(0).unwrap(), Some(14_286));
+    assert!(stream.next_row_in_batch().is_none());
+    assert!(stream.next_batch().await.unwrap().is_none());
+    match outcome {
+        DirectStatement::Completed(exec) => exec.close().await.expect("close"),
+        DirectStatement::Running(async_stmt) => async_stmt.close().await.expect("close"),
     }
     session.close().await.expect("session close");
 }

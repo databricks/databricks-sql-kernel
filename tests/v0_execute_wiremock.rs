@@ -1912,6 +1912,49 @@ async fn execute_running_then_succeeded_polls_status() {
 }
 
 #[tokio::test]
+async fn execute_direct_running_await_result_completes() {
+    let server = MockServer::start().await;
+    mount_create_session(&server).await;
+    mount_delete_session(&server).await;
+    mount_close_any_statement(&server).await;
+
+    mount_execute(&server, running_body("stmt-direct-poll")).await;
+    let batch = int64_batch("n", vec![42]);
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/stmt-direct-poll"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(succeeded_inline_body("stmt-direct-poll", &batch)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let session = open_session(&server).await;
+    let mut stmt = session.statement();
+    stmt.spec().sql("SELECT 42 AS n");
+    let DirectStatement::Running(async_stmt) = stmt.execute_direct().await.unwrap() else {
+        panic!("a RUNNING response must return a pollable handle");
+    };
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method.as_str() != "GET"),
+        "execute_direct must return without polling"
+    );
+
+    let mut stream = async_stmt.await_result().await.expect("await_result");
+    let batches = drain(&mut stream).await;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].columns(), batch.columns());
+    async_stmt.close().await.expect("close");
+    session.close().await.expect("session close");
+}
+
+#[tokio::test]
 async fn execute_failed_propagates_sql_state() {
     let server = MockServer::start().await;
     mount_create_session(&server).await;
