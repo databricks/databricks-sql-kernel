@@ -14,16 +14,21 @@ changes go in their respective binding's NEXT_CHANGELOG.
 - URL-selected all-purpose cluster SEA sessions with unbound direct/prepared/async
   execution and complete Arrow delivery through the shared SEA readers: multiple
   compressed inline batches, Arrow stream attachments, external IPC streams,
-  targeted continuation/first fetch, true zero-row batches, and resultless commands.
-  Deprecated APC totals never hide or truncate decoded rows. Arrow results require
-  a physical manifest schema; malformed data/unknown formats return `HY000`.
+  targeted continuation/first fetch, schema-preserving empty results, and resultless
+  commands. Payload-free pages without continuation are EOF, not a reason to fetch
+  again. Deprecated APC totals never hide or truncate rows. Results with columns
+  require a physical manifest schema; malformed data/unknown formats return `HY000`.
   Bound parameters, native arrays, remote catalogs, and `COLUMN_BASED_SET` remain
   unsupported (`HYC00`). K2 adds binding exposure, K3 Arrow catalogs, K4 columnar
   decoding, and K5 negotiated scalar/native-array support.
-- APC async handles retain the first terminal response for independent readers,
-  including initially delivered `CLOSED` rows, without cloning its payload.
-  Inline payload windows include the consumer, queue, and fetch/decode in flight;
-  existing CloudFetch download, compression, retry, and refresh policy is retained.
+- APC async results are take-once across the owner and all derived readers,
+  including initially delivered `CLOSED` rows. A second read fails locally through
+  `Error::invalid_state()` ("APC result was already read"), rather than returning
+  empty rows from a forward-only cursor. Warehouse reader behavior is unchanged.
+  Inline windows include the consumer, queue, and fetch/decode in flight; existing
+  CloudFetch download, compression, retry, and refresh policies apply.
+  A live run on `834a2ae` found the zero-row and second-reader issues; this head
+  has not been run live yet.
 - `Session::is_all_purpose_cluster` reports the frozen target kind after session
   open without a server request. Existing result interfaces and warehouse routing
   are unchanged.
@@ -65,9 +70,6 @@ changes go in their respective binding's NEXT_CHANGELOG.
 ### Updated
 
 ### Fixed
-
-- CloudFetch rejects stale scheduler claims when a late link page repopulates an
-  already-consumed chunk, preventing duplicate successful storage downloads.
 
 - Metadata calls close their server statements when they fail after the
   statement starts or when they are abandoned, including wildcard fan-out

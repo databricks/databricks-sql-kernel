@@ -390,8 +390,7 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
         params: &ExecutionParams,
     ) -> Result<ExecuteResponse>;
 
-    /// Materialise a reader from an observed terminal response, borrowing the
-    /// snapshot so retained inline Arrow payloads do not need to be cloned.
+    /// Materialise a reader from an observed terminal response.
     ///
     /// Returns:
     /// - `Ok(Some(ExecuteResult))` when the server reports
@@ -406,7 +405,7 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
     /// `await_result` poll loop.
     async fn completed_result(
         &self,
-        response: &ExecuteResponse,
+        response: ExecuteResponse,
         session_attribution: SessionAttribution,
     ) -> Result<Option<ExecuteResult>>;
 

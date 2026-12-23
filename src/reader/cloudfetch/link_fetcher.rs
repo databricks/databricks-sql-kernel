@@ -878,7 +878,7 @@ impl SeaChunkLinkFetcher {
                 )
                 .await;
         }
-        let (manifest, data) = self
+        let (_, data) = self
             .client
             .apc_result_page(
                 &self.statement_id,
@@ -887,7 +887,6 @@ impl SeaChunkLinkFetcher {
                 self.session_attribution,
             )
             .await?;
-        crate::reader::ResultReaderFactory::apc_arrow_schema(manifest.as_ref())?;
         if data.inline_arrow_data.is_some()
             || data
                 .inline_arrow_batches
@@ -898,15 +897,10 @@ impl SeaChunkLinkFetcher {
                 .message("APC external continuation returned inline payload")
                 .with_sql_state("HY000"));
         }
-        let links = data
-            .external_links
-            .filter(|links| !links.is_empty())
-            .ok_or_else(|| {
-                Error::data_loss()
-                    .message("APC external continuation is missing external links")
-                    .with_sql_state("HY000")
-            })?;
-        let last = links.last().expect("nonempty external links");
+        let links = data.external_links.unwrap_or_default();
+        let Some(last) = links.last() else {
+            return Ok(ChunkLinkFetchResult::end_of_stream());
+        };
         Ok(ChunkLinkFetchResult {
             has_more: last.next_chunk_index.is_some(),
             next_chunk_index: last.next_chunk_index,
@@ -1339,7 +1333,7 @@ mod tests {
 
         async fn completed_result(
             &self,
-            _response: &crate::client::ExecuteResponse,
+            _response: crate::client::ExecuteResponse,
             _session_attribution: crate::client::SessionAttribution,
         ) -> Result<Option<ExecuteResult>> {
             unimplemented!("completed_result not used by the link-fetcher mock")

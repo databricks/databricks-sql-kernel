@@ -72,19 +72,20 @@ warehouse behavior. No enablement setter is required.
 K1 supports unbound direct, prepared, and async SQL with complete Arrow delivery:
 multiple/compressed inline `ARROW_BATCH` batches, `ARROW_STREAM` attachments,
 paging, and external complete IPC streams. It reuses the warehouse SEA reader
-classes. A terminal manifest without data starts with a targeted
-chunk-zero/row-offset-zero fetch. Inline offsets advance by the page's batch row
-counts; external offsets use the final link's `row_offset + row_count` and its
-continuation. Deprecated APC manifest totals and chunk lists never establish
-emptiness, truncate results, or drive paging. SQL row limits remain independent.
+classes. A terminal response with columns but no `result`, or a payload-free
+continuation, starts with a targeted chunk-zero/row-offset-zero fetch. A `result`
+object with no payload and no continuation is complete, including zero-row
+SELECTs; no decoded zero-row batch or later fetch is required. Empty pages keep
+the manifest's column names and Arrow types. The same empty shape ends fetched
+pages. Inline offsets advance by batch row counts; external offsets and
+continuation come from the final link. Deprecated APC totals and chunk lists do
+not establish emptiness, truncate results, or drive paging.
 
-Arrow results require valid, nonempty `manifest.arrow_schema` bytes, including
-true zero-row results, which must contain a decoded zero-row batch. Attachments
+Results with columns require valid `manifest.arrow_schema` bytes. Attachments
 and external payloads are complete IPC streams; only bare `arrow_batches` need a
-schema prefix. Missing/malformed schemas, inconsistent physical value types,
-missing result payloads, and unknown formats fail with `DataLoss`/`HY000`.
-Genuine resultless commands need no synthetic Arrow schema or explicit
-modified-row count. SQL size limits are enforced by the server.
+schema prefix. Missing/malformed schemas, incompatible physical values, and
+unknown formats fail with `DataLoss`/`HY000`. Genuine resultless commands need no
+synthetic schema or modified-row count. SQL size limits are server-enforced.
 
 Bound parameters, native arrays, remote catalogs, and `COLUMN_BASED_SET` return
 `HYC00` at their unfinished boundary; APC native batching remains ineligible.
@@ -95,34 +96,31 @@ Local metadata remains available. Follow-up packages add:
 - **K4:** `COLUMN_BASED_SET` vector/null-mask decoding.
 - **K5:** Negotiated V8 scalar bindings and eligible V10 native parameter arrays.
 
-Client-visible ODBC behavior requires a matching driver consumer and server
-admission for its real identity. No live APC validation has been run for this
-change; wire fixtures do not establish deployed support or the R17 polling proof.
+A live run on `834a2ae` found the zero-row failure and that APC inline results
+are forward-only, making independent readers impossible. This head has not been
+run live yet. Client-visible ODBC support still requires a matching consumer and
+server admission; wire fixtures are not deployed-support or R17 polling proof.
 
 After opening a session, Rust consumers can call
 `Session::is_all_purpose_cluster` to read the frozen target kind without I/O.
 
-Open APC async handles retain one shared immutable terminal response so derived
-readers can read initially delivered rows even when the server reports `CLOSED`.
-Each reader has independent cursor/consumption state and never owns server
-cleanup. Closing the owner or reusing its statement invalidates derived readers.
-Warehouse response buffering remains take-once. Each APC reader has its own
-continuation cursor and bounded payload window. Inline defaults to four chunks;
-standalone CloudFetch defaults to 16. ODBC supplies its own `MaxChunksInMemory`
-policy (default 32, ceiling 256), not the standalone default. CloudFetch retains
-its existing download/concurrency, retry, expiration-refresh, and compression
-policies. Disabling downloads rejects unexpected external links before storage
-access. APC target/org routing stays on SEA requests, not signed storage URLs or
-headers. CloudFetch retains link metadata for fetched pages. Supported Arrow
-formats choose stream or bare-batch decoding per page. Changes between inline
-and external delivery within one cursor fail explicitly rather than losing rows.
+APC async results are **take-once across the owner and all derived readers**.
+`status()` may precede the one result read, including for initially delivered
+`CLOSED` rows. The response is moved into that reader, not retained for replay.
+A second `fetch_result()` or `await_result()` fails locally via
+`Error::invalid_state()` with "APC result was already read"; it never rereads a
+forward-only cursor and silently returns zero rows. Readers never own server
+cleanup; closing the owner or reusing its statement invalidates them. Warehouse
+reader behavior is unchanged.
 
-Payload windows count the active chunk, queued chunks, and fetch/decode work in
-flight; they do not bound chunk bytes or RSS. The shared async terminal snapshot
-can retain initial-response bytes alongside independently decoded reader windows.
-Materialization borrows that snapshot without cloning its payload. Continuation
-does not retain raw inline pages after decoding. No whole-result or RSS bound is
-promised.
+Inline defaults to four buffered chunks; standalone CloudFetch defaults to 16.
+ODBC supplies `MaxChunksInMemory` (default 32, ceiling 256). Payload windows count
+the active chunk, queue, and fetch/decode in flight, not bytes or RSS. Raw inline
+pages are released after decoding; CloudFetch retains fetched link metadata.
+Existing download/concurrency, retry, refresh, and compression policies apply.
+Disabling downloads rejects external links before storage access. APC target/org
+routing stays on SEA requests, never signed storage URLs or headers. Switching
+between inline and external delivery within one cursor fails explicitly.
 
 ## Community and support
 

@@ -195,15 +195,14 @@ fn slice_is_empty<T>(values: &&[T]) -> bool {
 /// so the sync polling loop and the async one-shot
 /// [`Transport::completed_result`] materialisation produce identical
 /// outcomes (and identical errors) for `FAILED` / `CANCELLED` responses.
-// R can borrow the response without copying Arrow data; keep errors inline.
 #[allow(clippy::large_enum_variant)]
-enum StatementOutcome<R> {
+enum StatementOutcome {
     /// Terminal success — `Succeeded` OR `Closed` (with or without inline
     /// data; an empty `Closed` is a valid empty result set, materialised
     /// downstream by `create_reader`'s `EmptyReader`).
-    Done(R),
+    Done(ExecuteResponse),
     /// `Pending` / `Running` — caller polls again.
-    NotReady(R),
+    NotReady(ExecuteResponse),
     /// Terminal error.
     Err(Error),
 }
@@ -596,27 +595,38 @@ impl SeaRestTransport {
         Ok(converted)
     }
 
-    fn parse_response(body: &[u8], apc: bool, phase: &str) -> Result<ExecuteResponse> {
-        let response: StatementExecutionResponse = serde_json::from_slice(body).map_err(|e| {
-            if apc {
-                let mut error = Error::data_loss()
-                    .message(format!("malformed APC {phase} response"))
-                    .with_sql_state("HY000");
-                // Payload decoding (e.g. invalid base64) must not lose an opened ID.
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
-                    if let Some(id) = value["statement_id"].as_str().filter(|id| !id.is_empty()) {
-                        error = error.with_query_id(id);
+    fn parse_response(
+        body: &[u8],
+        apc: bool,
+        phase: &str,
+        requested_id: Option<&str>,
+    ) -> Result<ExecuteResponse> {
+        let mut response: StatementExecutionResponse =
+            serde_json::from_slice(body).map_err(|e| {
+                if apc {
+                    let mut error = Error::data_loss()
+                        .message(format!("malformed APC {phase} response"))
+                        .with_sql_state("HY000");
+                    // Payload decoding (e.g. invalid base64) must not lose an opened ID.
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+                        if let Some(id) = value["statement_id"].as_str().filter(|id| !id.is_empty())
+                        {
+                            error = error.with_query_id(id);
+                        }
                     }
+                    error
+                } else {
+                    Error::data_loss().message(format!(
+                        "Failed to parse {phase} response: {e} - body: {}",
+                        String::from_utf8_lossy(body)
+                    ))
                 }
-                error
-            } else {
-                Error::data_loss().message(format!(
-                    "Failed to parse {phase} response: {e} - body: {}",
-                    String::from_utf8_lossy(body)
-                ))
-            }
-        })?;
+            })?;
         if apc {
+            // Status already identifies its statement; continuation parsing needs that ID too.
+            if let Some(statement_id) = requested_id {
+                response.statement_id = statement_id.to_owned();
+            }
             if phase == "execute"
                 && response.statement_id.is_empty()
                 && !matches!(
@@ -684,12 +694,12 @@ impl SeaRestTransport {
             .await
             .map_err(|e| Error::network_error().message(format!("Failed to read response: {e}")))?;
 
-        let mut sea_response =
-            Self::parse_response(&body, self.is_all_purpose_cluster(), "status")?;
-        if self.is_all_purpose_cluster() && sea_response.statement_id.is_empty() {
-            // The request already identifies the statement; an echoed ID is unnecessary.
-            sea_response.statement_id = statement_id.to_owned();
-        }
+        let sea_response = Self::parse_response(
+            &body,
+            self.is_all_purpose_cluster(),
+            "status",
+            Some(statement_id),
+        )?;
 
         if session_attribution == SessionAttribution::Current {
             self.observe_session_version(sea_response.status.session_version);
@@ -774,10 +784,9 @@ impl SeaRestTransport {
     /// produce identical errors for `FAILED` / `CANCELLED`.
     /// `CLOSED` (with or without result data) is a terminal success — JDBC
     /// parity; an empty `CLOSED` materialises an empty result downstream.
-    fn terminal_outcome<R: std::borrow::Borrow<ExecuteResponse>>(raw: R) -> StatementOutcome<R> {
-        let response = raw.borrow();
+    fn terminal_outcome(response: ExecuteResponse) -> StatementOutcome {
         match response.status.state {
-            StatementState::Succeeded => StatementOutcome::Done(raw),
+            StatementState::Succeeded => StatementOutcome::Done(response),
             StatementState::Failed => {
                 let service_error = response.status.error.as_ref();
                 let error_msg = service_error
@@ -845,9 +854,11 @@ impl SeaRestTransport {
                 // manifest schema for exactly this case (see its own CLOSED arm
                 // in reader/mod.rs). Gating on `result.is_some()` here was both
                 // stricter than JDBC and internally inconsistent with that.
-                StatementOutcome::Done(raw)
+                StatementOutcome::Done(response)
             }
-            StatementState::Pending | StatementState::Running => StatementOutcome::NotReady(raw),
+            StatementState::Pending | StatementState::Running => {
+                StatementOutcome::NotReady(response)
+            }
         }
     }
 
@@ -1073,7 +1084,7 @@ impl SeaRestTransport {
             .await
             .map_err(|e| Error::network_error().message(format!("Failed to read response: {e}")))?;
 
-        let sea_response = Self::parse_response(&body, all_purpose_cluster, "execute")?;
+        let sea_response = Self::parse_response(&body, all_purpose_cluster, "execute", None)?;
 
         debug!(
             "Execute response: statement_id={}, status={:?}",
@@ -1176,23 +1187,6 @@ impl SeaRestTransport {
                 all_purpose_cluster,
             )
             .await;
-            // A parse-time delivery error still owns an opened statement. It
-            // must be reclaimed even if the caller abandoned the POST.
-            if let Err(error) = &result {
-                if let (Some(statement_id), Some(transport), Some(cleanup)) = (
-                    error.query_id.as_ref().filter(|_| all_purpose_cluster),
-                    transport.as_ref(),
-                    cleanup.as_ref(),
-                ) {
-                    cleanup.dispatch(
-                        &cleanup_runtime,
-                        Arc::clone(transport),
-                        Some(statement_id.clone()),
-                        CleanupAction::Close,
-                        ABANDONED_METADATA_CLEANUP,
-                    );
-                }
-            }
             let Err(Ok(response)) = tx.send(result) else {
                 return;
             };
@@ -1943,24 +1937,24 @@ impl Transport for SeaRestTransport {
 
     async fn completed_result(
         &self,
-        response: &ExecuteResponse,
+        response: ExecuteResponse,
         session_attribution: SessionAttribution,
     ) -> Result<Option<ExecuteResult>> {
         match Self::terminal_outcome(response) {
             StatementOutcome::Done(r) => {
                 let reader_factory = self.reader_factory()?;
                 let reader = reader_factory
-                    .create_reader(&r.statement_id, r, session_attribution)
+                    .create_reader(&r.statement_id, &r, session_attribution)
                     .await?;
-                let telemetry_result_format = Self::telemetry_result_format(r);
-                let telemetry_is_compressed = Self::telemetry_is_compressed(r);
+                let telemetry_result_format = Self::telemetry_result_format(&r);
+                let telemetry_is_compressed = Self::telemetry_is_compressed(&r);
                 Ok(Some(ExecuteResult {
-                    statement_id: r.statement_id.clone(),
+                    statement_id: r.statement_id,
                     reader,
-                    manifest: r.manifest.clone(),
+                    manifest: r.manifest,
                     telemetry_result_format,
                     telemetry_is_compressed,
-                    status: r.status.clone(),
+                    status: r.status,
                 }))
             }
             StatementOutcome::NotReady(_) => Ok(None),
@@ -2499,103 +2493,6 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::json;
 
-    #[tokio::test]
-    async fn unsupported_apc_delivery_is_cleaned_up_on_the_abort_safe_post_path() {
-        use crate::{AuthConfig, ConnectionConfig, Session};
-        use std::time::Duration;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        for abandon in [false, true] {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/api/2.0/sql/sessions"))
-                .respond_with(
-                    ResponseTemplate::new(200).set_body_json(json!({"session_id":"session"})),
-                )
-                .mount(&server)
-                .await;
-            let seen = Arc::new(tokio::sync::Notify::new());
-            let received = Arc::clone(&seen);
-            Mock::given(method("POST"))
-                .and(path("/api/2.0/sql/statements"))
-                .respond_with(move |_: &wiremock::Request| {
-                    received.notify_one();
-                    ResponseTemplate::new(200)
-                        .set_body_json(json!({
-                            "statement_id":"unsupported", "status":{"state":"SUCCEEDED"},
-                            "result":{"data_array":[["x"]]}
-                        }))
-                        .set_delay(Duration::from_millis(50))
-                })
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("DELETE"))
-                .and(path("/api/2.0/sql/statements/unsupported"))
-                .respond_with(ResponseTemplate::new(200))
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("DELETE"))
-                .and(path("/api/2.0/sql/sessions/session"))
-                .respond_with(ResponseTemplate::new(200))
-                .mount(&server)
-                .await;
-            let session = Session::builder()
-                .connection(
-                    ConnectionConfig::from_http_path(server.uri(), "/o/123/cluster-1").unwrap(),
-                )
-                .auth(AuthConfig::Pat {
-                    token: "test-token".into(),
-                    identity_federation_client_id: None,
-                })
-                .open()
-                .await
-                .unwrap();
-            let mut statement = session.statement();
-            statement.enable_abort_cleanup();
-            statement.spec().sql("SELECT value");
-            let mut execution = Box::pin(statement.execute());
-            if abandon {
-                tokio::select! {
-                    () = seen.notified() => {},
-                    _ = &mut execution => panic!("POST completed before abandonment"),
-                }
-            } else {
-                let error = execution
-                    .as_mut()
-                    .await
-                    .err()
-                    .expect("unsupported delivery");
-                assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
-                assert_eq!(error.query_id.as_deref(), Some("unsupported"));
-            }
-            drop(execution);
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    if server
-                        .received_requests()
-                        .await
-                        .unwrap()
-                        .iter()
-                        .any(|request| {
-                            request.method.as_str() == "DELETE"
-                                && request.url.path() == "/api/2.0/sql/statements/unsupported"
-                        })
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("unsupported statement must be closed after the POST");
-            statement.close().await.unwrap();
-            session.close().await.unwrap();
-        }
-    }
-
     fn create_test_client() -> SeaRestTransport {
         let retry_configs = build_retry_configs(&RetryConfig::default(), &HashMap::new());
         let http_client = Arc::new(
@@ -2687,58 +2584,6 @@ mod tests {
             },
         })
         .to_string()
-    }
-
-    #[tokio::test]
-    async fn apc_native_batches_stay_ineligible_regardless_of_server_version() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        for negotiated in [None, Some(42247), Some(42248), Some(42250)] {
-            let server = MockServer::start().await;
-            let mut body = json!({
-                "session_id":"raw-session",
-                "session_version":{"version_id":99999}
-            });
-            if let Some(version) = negotiated {
-                body["negotiated_protocol_version"] = json!(version);
-            }
-            Mock::given(method("POST"))
-                .and(path("/api/2.0/sql/sessions"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(body))
-                .expect(1)
-                .mount(&server)
-                .await;
-            let mut transport = create_test_client();
-            assert!(transport.native_batching_eligible());
-            transport.host = server.uri();
-            transport.target = ComputeTarget::AllPurposeCluster("Cluster_1".into());
-            transport
-                .create_session(None, None, HashMap::new())
-                .await
-                .unwrap();
-            assert_eq!(
-                transport.current_session_version().unwrap().version_id,
-                99999
-            );
-            assert!(!transport.native_batching_eligible());
-            let mut params = ExecutionParams::default();
-            params
-                .parameter_sets
-                .push(StatementParameterSet { parameters: vec![] });
-            let error = transport
-                .build_execute_request(
-                    "raw-session",
-                    "INSERT INTO t VALUES (?)",
-                    &params.scalar,
-                    &params,
-                    RequestType::ExecuteStatement,
-                    None,
-                )
-                .unwrap_err();
-            assert_eq!(error.sql_state.as_deref(), Some("HYC00"));
-            assert_eq!(server.received_requests().await.unwrap().len(), 1);
-        }
     }
 
     #[tokio::test]

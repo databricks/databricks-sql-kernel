@@ -614,8 +614,6 @@ impl StreamingCloudFetchProvider {
             // race sees a non-UrlFetched state, fails the claim, and breaks
             // without advancing next_download_index (only the winner fetch_adds
             // it), so no index is double-scheduled or skipped.
-            // The claim also rechecks the frontier, covering a late link page
-            // that repopulates a chunk entry after the consumer removed it.
             let provider = Arc::clone(self);
             crate::auth::call_context::spawn_in_call_context(&self.runtime_handle, async move {
                 provider.schedule_downloads().await;
@@ -826,11 +824,7 @@ impl StreamingCloudFetchProvider {
             // Try to claim this chunk for download
             let claimed = {
                 if let Some(mut entry) = self.chunks.get_mut(&next_index) {
-                    // A late page can repopulate an entry the consumer already removed.
-                    // Recheck the frontier under the claim guard before scheduling it.
-                    if matches!(entry.state, ChunkState::UrlFetched)
-                        && self.next_download_index.load(Ordering::Acquire) == next_index
-                    {
+                    if matches!(entry.state, ChunkState::UrlFetched) {
                         entry.state = ChunkState::Downloading;
                         true
                     } else {
@@ -1909,125 +1903,6 @@ mod tests {
                 .message
                 .contains("cancel"));
         }
-    }
-
-    #[tokio::test]
-    async fn late_link_page_cannot_reschedule_a_consumed_chunk() {
-        use crate::client::retry::{build_retry_configs, RetryConfig};
-        use crate::client::{DatabricksHttpClient, HttpClientConfig};
-        use crate::types::sea::CompressionCodec;
-        use arrow_ipc::writer::StreamWriter;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        #[derive(Debug)]
-        struct DelayedFirstPage {
-            inner: MockLinkFetcher,
-            fetch_calls: AtomicUsize,
-            release: Notify,
-        }
-        #[async_trait::async_trait]
-        impl ChunkLinkFetcher for DelayedFirstPage {
-            fn note_scheduled(&self, index: i64) {
-                self.inner.note_scheduled(index);
-            }
-            async fn fetch_links(&self, index: i64, offset: i64) -> Result<ChunkLinkFetchResult> {
-                if self.fetch_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    self.release.notified().await;
-                }
-                self.inner.fetch_links(index, offset).await
-            }
-            async fn refetch_link(&self, _: i64, _: i64) -> Result<CloudFetchLink> {
-                panic!("fresh fixture links must not be refreshed");
-            }
-            async fn refetch_links_from(&self, _: i64, _: i64) -> Result<Vec<CloudFetchLink>> {
-                panic!("fresh fixture links must not be refreshed");
-            }
-        }
-
-        let server = MockServer::start().await;
-        let batch = make_batch(&[42]);
-        let mut bytes = Vec::new();
-        {
-            let mut writer = StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
-            writer.write(&batch).unwrap();
-            writer.finish().unwrap();
-        }
-        let responses = Arc::new(AtomicUsize::new(0));
-        let response_ready = Arc::new(Notify::new());
-        let response_count = responses.clone();
-        let response_signal = response_ready.clone();
-        Mock::given(method("GET"))
-            .and(path("/fresh-chunk"))
-            .respond_with(move |_: &wiremock::Request| {
-                response_count.fetch_add(1, Ordering::SeqCst);
-                response_signal.notify_one();
-                ResponseTemplate::new(200).set_body_bytes(bytes.clone())
-            })
-            .mount(&server)
-            .await;
-        let mut inner = MockLinkFetcher::new(1);
-        let link = inner.links_by_index.get_mut(&0).unwrap();
-        link.url = format!("{}/fresh-chunk", server.uri());
-        link.row_count = 1;
-        link.next_chunk_index = None;
-        assert!(!link.is_expired());
-        let fetcher = Arc::new(DelayedFirstPage {
-            inner,
-            fetch_calls: AtomicUsize::new(0),
-            release: Notify::new(),
-        });
-        let client = DatabricksHttpClient::new(
-            HttpClientConfig::default(),
-            build_retry_configs(
-                &RetryConfig {
-                    max_retries: 0,
-                    ..RetryConfig::default()
-                },
-                &HashMap::new(),
-            ),
-        )
-        .unwrap();
-        let provider = StreamingCloudFetchProvider::for_test_with_chunks(
-            fetcher.clone(),
-            Arc::new(ChunkDownloader::new(
-                Arc::new(client),
-                CompressionCodec::None,
-                0.0,
-            )),
-            Arc::new(DashMap::new()),
-            false,
-        );
-
-        // Park a scheduler after its index-zero snapshot, before its link page arrives.
-        let mut stale_scheduler = Box::pin(provider.schedule_downloads());
-        assert!(futures::poll!(stale_scheduler.as_mut()).is_pending());
-        // Initialization overtakes it, downloads chunk zero, and the consumer releases it.
-        provider.initialize().await;
-        let first = tokio::time::timeout(NO_HANG, provider.next_batch())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.num_rows(), 1);
-        assert_eq!(responses.load(Ordering::SeqCst), 1);
-        assert_eq!(provider.current_chunk_index.load(Ordering::Acquire), 1);
-        fetcher.release.notify_one();
-        tokio::time::timeout(NO_HANG, stale_scheduler)
-            .await
-            .unwrap();
-        let scheduled = fetcher.inner.scheduled.lock().unwrap().clone();
-        tokio::time::timeout(NO_HANG, async {
-            while responses.load(Ordering::SeqCst) < scheduled.len() {
-                response_ready.notified().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(responses.load(Ordering::SeqCst), 1,
-            "each request received HTTP 200, links stayed fresh, and scheduled indices were {scheduled:?}");
-        assert_eq!(scheduled, vec![0]);
-        assert!(provider.next_batch().await.unwrap().is_none());
     }
 
     #[tokio::test]

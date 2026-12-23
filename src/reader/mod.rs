@@ -131,7 +131,8 @@ impl ResultReaderFactory {
             let has_continuation = response.result.as_ref().is_some_and(|data| {
                 data.inline_next_chunk_index.is_some() || data.next_chunk_internal_link.is_some()
             });
-            if !has_payload && (has_continuation || schema.is_some_and(|s| !s.fields().is_empty()))
+            if (response.result.is_none() && schema.is_some_and(|s| !s.fields().is_empty()))
+                || (!has_payload && has_continuation)
             {
                 // Terminal status can precede the first payload. Fetch it once,
                 // on the retained statement and target, never by re-executing SQL.
@@ -238,16 +239,16 @@ impl ResultReaderFactory {
         }
 
         if is_apc
-            && apc_schema
-                .as_ref()
-                .is_none_or(|schema| schema.fields().is_empty())
-            && response
-                .result
-                .as_ref()
-                .is_none_or(|data| !data.has_payload() && data.inline_next_chunk_index.is_none())
+            && response.result.as_ref().is_none_or(|data| {
+                !data.has_payload()
+                    && data.inline_next_chunk_index.is_none()
+                    && data.next_chunk_internal_link.is_none()
+            })
         {
-            // Genuine resultless commands need no synthetic Arrow schema.
-            return Ok(Box::new(EmptyReader::new(Arc::new(Schema::empty()))));
+            // A terminal empty page is EOF, including schema-bearing zero-row SELECTs.
+            return Ok(Box::new(EmptyReader::new(
+                apc_schema.unwrap_or_else(|| Arc::new(Schema::empty())),
+            )));
         }
 
         // Check result data for CloudFetch or inline results
@@ -874,13 +875,7 @@ impl inline::InlineChunkSource for AttributedInlineChunkSource {
         let chunk = self
             .get_inline_chunk(statement_id, chunk_index, row_offset)
             .await?;
-        Ok(inline::DecodedInlineChunk {
-            batches: cloudfetch::parse_arrow_ipc(&chunk.bytes, compression)?,
-            chunk_index: chunk.chunk_index,
-            row_offset: chunk.row_offset,
-            row_count: chunk.row_count,
-            next_chunk_index: chunk.next_chunk_index,
-        })
+        inline::DecodedInlineChunk::decode(chunk, compression)
     }
 }
 
@@ -2189,7 +2184,7 @@ mod tests {
         }
         async fn completed_result(
             &self,
-            _: &ExecuteResponse,
+            _: ExecuteResponse,
             _: crate::client::SessionAttribution,
         ) -> Result<Option<ExecuteResult>> {
             unreachable!()

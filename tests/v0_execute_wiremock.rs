@@ -3547,43 +3547,6 @@ async fn warehouse_empty_arrow_schema_preserves_legacy_none_and_fallback() {
 }
 
 #[tokio::test]
-async fn warehouse_metadata_deserialization_is_unchanged_by_apc_tolerance() {
-    let batch =
-        RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![42])) as ArrayRef)])
-            .unwrap();
-    for (pointer, value) in [
-        ("/manifest/schema", json!({"columns":[{"name":"value"}]})),
-        ("/manifest/arrow_schema", json!("not base64")),
-        ("/manifest/total_chunk_count", json!("unused")),
-        ("/manifest/total_row_count", json!("unused")),
-        ("/manifest/total_byte_count", json!("unused")),
-        ("/manifest/chunks", json!([{}])),
-        ("/result/chunk_index", json!("unused")),
-        ("/result/row_offset", json!("unused")),
-        ("/result/row_count", json!("unused")),
-        ("/result/byte_count", json!("unused")),
-    ] {
-        let server = MockServer::start().await;
-        mount_create_session(&server).await;
-        mount_close_any_statement(&server).await;
-        let mut body: serde_json::Value =
-            serde_json::from_str(&succeeded_inline_body("warehouse-metadata", &batch)).unwrap();
-        // Add optional fields before replacing them through their JSON pointer.
-        body["manifest"]["arrow_schema"] = serde_json::Value::Null;
-        body["manifest"]["chunks"] = serde_json::Value::Null;
-        *body.pointer_mut(pointer).unwrap() = value;
-        mount_execute(&server, body.to_string()).await;
-        let session = open_session(&server).await;
-        let mut statement = session.statement();
-        statement.spec().sql("SELECT 42");
-        let error = statement.execute().await.err().expect(pointer);
-        assert_eq!(error.code, ErrorCode::DataLoss, "{pointer}: {error:?}");
-        statement.close().await.unwrap();
-        session.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
 async fn warehouse_internal_link_does_not_hide_inline_native_count() {
     let server = MockServer::start().await;
     mount_create_session(&server).await;

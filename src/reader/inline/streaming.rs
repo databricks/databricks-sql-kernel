@@ -99,13 +99,7 @@ pub(crate) trait InlineChunkSource: Send + Sync + std::fmt::Debug {
         let chunk = self
             .get_inline_chunk(statement_id, chunk_index, row_offset)
             .await?;
-        Ok(DecodedInlineChunk {
-            batches: parse_arrow_ipc(&chunk.bytes, compression)?,
-            chunk_index: chunk.chunk_index,
-            row_offset: chunk.row_offset,
-            row_count: chunk.row_count,
-            next_chunk_index: chunk.next_chunk_index,
-        })
+        DecodedInlineChunk::decode(chunk, compression)
     }
 }
 
@@ -115,6 +109,21 @@ pub(crate) struct DecodedInlineChunk {
     pub row_offset: i64,
     pub row_count: i64,
     pub next_chunk_index: Option<i64>,
+}
+
+impl DecodedInlineChunk {
+    pub(crate) fn decode(
+        chunk: InlineChunkFetchResult,
+        compression: CompressionCodec,
+    ) -> Result<Self> {
+        Ok(Self {
+            batches: parse_arrow_ipc(&chunk.bytes, compression)?,
+            chunk_index: chunk.chunk_index,
+            row_offset: chunk.row_offset,
+            row_count: chunk.row_count,
+            next_chunk_index: chunk.next_chunk_index,
+        })
+    }
 }
 
 /// One pre-decoded inline-Arrow chunk sitting in the rolling window.
@@ -265,12 +274,13 @@ impl InlineStreamingProvider {
                 batches.extend(decoded);
             }
             (batches, rows)
+        } else if !data.has_payload() {
+            (Vec::new(), 0)
         } else {
-            return Err(malformed_result("APC page is missing its result payload"));
+            return Err(malformed_result(
+                "APC inline continuation returned external links",
+            ));
         };
-        if batches.is_empty() {
-            return Err(malformed_result("APC Arrow result has no record batch"));
-        }
         for batch in &mut batches {
             // Positional names/metadata may differ, but physical values must
             // fit the manifest schema consumed by the shared post-processor.

@@ -481,21 +481,6 @@ fn build_connection_params(
     }
 }
 
-#[test]
-fn apc_connection_telemetry_uses_the_cluster_path_not_a_warehouse_placeholder() {
-    let connection =
-        ConnectionConfig::from_http_path("example.invalid", "/o/123/cluster-1").unwrap();
-    let parameters = build_connection_params(
-        &connection,
-        &AuthConfig::Pat {
-            token: "test-token".into(),
-            identity_federation_client_id: None,
-        },
-        &crate::config::TlsConfig::default(),
-    );
-    assert_eq!(parameters.http_path.as_deref(), Some("/o/123/cluster-1"));
-}
-
 fn auth_type(auth: &AuthConfig) -> String {
     match auth {
         AuthConfig::Pat { .. } => "pat",
@@ -548,6 +533,21 @@ fn duration_millis(duration: Duration) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apc_connection_telemetry_uses_the_cluster_path_not_a_warehouse_placeholder() {
+        let connection =
+            ConnectionConfig::from_http_path("example.invalid", "/o/123/cluster-1").unwrap();
+        let parameters = build_connection_params(
+            &connection,
+            &AuthConfig::Pat {
+                token: "test-token".into(),
+                identity_federation_client_id: None,
+            },
+            &crate::config::TlsConfig::default(),
+        );
+        assert_eq!(parameters.http_path.as_deref(), Some("/o/123/cluster-1"));
+    }
 
     #[test]
     fn connection_params_report_the_configured_revocation_values() {
