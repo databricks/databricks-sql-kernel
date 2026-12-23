@@ -518,6 +518,7 @@ pub struct CreateSessionRequest {
 }
 
 /// Response from session creation.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateSessionResponse {
     pub session_id: String,

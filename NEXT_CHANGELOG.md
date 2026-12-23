@@ -43,8 +43,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 - **Breaking (Rust wire types):** `ResultData` gains optional `arrow_batches`
   (`NativeArrowBatch` elements); `CreateSessionRequest` and
-  `ExecuteStatementRequest` gain optional `backend_compute`. Existing field types
-  are unchanged.
+  `ExecuteStatementRequest` gain optional `backend_compute`;
+  `CreateSessionResponse` gains optional `negotiated_protocol_version` and is now
+  `#[non_exhaustive]`. Existing field types are unchanged.
 - Federation exchange now occurs on the first authenticated request rather than
   during preflight. Synchronous federation returns an error rather than skipping
   exchange when a current-thread runtime cannot drive it; use async headers there.

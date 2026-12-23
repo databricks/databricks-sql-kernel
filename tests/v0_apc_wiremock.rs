@@ -2167,7 +2167,7 @@ fn c_abi_capability_matches_dispatch_and_is_a_local_session_scoped_read() {
     use databricks_sql_kernel::c_abi::session::*;
     use databricks_sql_kernel::c_abi::statement::*;
     use databricks_sql_kernel::c_abi::KernelStatusCode;
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
     for (version, apc, expected) in [
@@ -2289,6 +2289,10 @@ fn c_abi_capability_matches_dispatch_and_is_a_local_session_scoped_read() {
             } else {
                 assert_eq!(status, KernelStatusCode::InvalidArgument);
                 assert!(executed.is_null());
+                assert!(kernel_get_last_error(error.as_mut_ptr()));
+                let sql_state = error.assume_init_ref().sql_state;
+                assert!(!sql_state.is_null());
+                assert_eq!(CStr::from_ptr(sql_state).to_str().unwrap(), "HYC00");
             }
             assert_eq!(
                 runtime.block_on(statement_bodies(&server)).len(),
