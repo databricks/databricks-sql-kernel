@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-23 -->
 
 ## Public API and bindings
 - L-0001 (4×, #250 #184 #372): Preserve public Rust compatibility: non-exhaustive structs need external builders, public enums need fallback arms, and breaking 1.x type changes require a major release.
@@ -15,6 +15,8 @@
 - L-0010 (1×, #389): Represent unspecified versus explicit opt-out separately, such as Option<bool>, so feature flags cannot silently re-enable an explicit false.
 - L-0011 (1×, #389): Confirm connector-service flag names are provisioned for every kernel driver-family endpoint before relying on them; absent flags otherwise make a precedence tier inert.
 - L-0012 (3×, #380 #432): Derived readers/cancellers and async getters must track owner close, drop and re-submit. Test owner invalidation with the parent session alive; server CLOSED can look like an empty success.
+- L-0181 (1×, #535): ADBC native commit/rollback return InvalidState while autocommit is on, even if transactions are unsupported; check the adbc_driver_manager DBAPI wrapper before keeping no-op success.
+- L-0182 (1×, #562): A feature-gated #[global_allocator] or other process-global setting in a crate that also emits a cdylib applies to every artifact; Cargo features can't target one crate type, so document unsupported artifacts.
 
 ## Authentication and secrets
 - L-0013 (1×, #241): Hand-write redacted Debug for every type that transitively contains tokens, secrets or JWTs; test that distinctive secret values never appear.
@@ -49,6 +51,7 @@
 - L-0040 (2×, #401): Parse large responses from bytes and borrow attachments instead of UTF-8/string/Vec copies. Test escaped JSON too, since it exercises the owned deserializer path.
 - L-0041 (1×, #380): SEA DELETE /api/2.0/sql/sessions/{id} requires warehouse_id in the query; omitting it returns 400 and leaks the session until idle expiry.
 - L-0042 (1×, #436): Enforce explicit CloudFetch opt-out on response paths too; reject external links consistently on first and continuation pages when the server violates the disabled capability.
+- L-0180 (1×, #535): Cache server session state only after server confirmation, and never skip an explicit state-change request because the cache matches; an earlier failed call may have applied server-side.
 
 ## Async lifecycle and FFI
 - L-0043 (4×, #261 #299 #300): Provide best-effort Drop cleanup as well as explicit close. Recover poisoned cleanup locks and retain identifiers after failed close RPCs so idempotent cleanup can retry.
@@ -72,6 +75,9 @@
 - L-0061 (1×, #466): Coalesce requests without holding locks across network calls: key attempts, share same-key errors/results, recheck after different-key waits, and detach work from individual waiter cancellation.
 - L-0062 (1×, #431): A non-consuming peek buffers errors as well as data for the next read. Test one-shot-error-then-EOF; optional enrichment must not silently turn server success into execution failure.
 - L-0063 (1×, #451): Cached terminal ExecuteResponse payloads must be complete and take-once. Clear on error, close, Drop, owner release, timeout and fresh status polls; document how terminal observations retain inline results.
+- L-0176 (1×, #554): Route best-effort abandonment cleanup through the session's bounded cleanup manager, never raw detached spawns; Drop guards draining a oneshot call rx.close() before try_recv so late senders clean up.
+- L-0177 (1×, #554): Keep a server-resource close guard armed across every await between the RPC returning and the owning handle existing; disarm only where another path already closes the resource.
+- L-0178 (1×, #554): Close-of-pending must make cancel's locked Pending→Cancelled transition before aborting; map server ErrorCode::Cancelled to the Cancelled status kind consistently across async APIs.
 
 ## Arrow results and metadata
 - L-0064 (2×, #301 #373): Empty catalog/pattern semantics vary by metadata operation; test short-circuit ordering and avoid turning an empty request into catalog=None (all catalogs). GetFunctions accepts meaningful empty catalogs.
@@ -94,6 +100,7 @@
 - L-0079 (1×, #278): A custom tracing Layer must walk event_scope to include span fields; event.record alone differs from fmt::layer and loses query/statement context.
 - L-0080 (1×, #278): Document every first-call-wins initialization success/no-op case, including OFF, so callers do not mistake successful skips for an installed sink.
 - L-0081 (1×, #287): Validate a sub-feature tuning knob only when that sub-feature is enabled; an unused invalid value must not disable an entire parent feature.
+- L-0179 (1×, #554): Before moving validation out of a telemetry-guarded scope, check whether that error must emit telemetry; telemetry Drop guards check std::thread::panicking() so panics are not recorded as cancellations.
 
 ## Verification and CI
 - L-0082 (2×, #184 #314): README Rust blocks are untested unless included as crate docs; verify external imports/builders explicitly. Public rustdoc must not link to private anchors.
@@ -109,6 +116,8 @@
 - L-0092 (2×, #333 #429): Keep required checks always present. Compute path changes from BASE...HEAD with full history and include standalone workspaces plus their root path dependencies.
 - L-0093 (1×, #429): repository_dispatch 204 only acknowledges delivery. Sender-owned checks need cancellation/failure completion and stale-check expiry; list check runs with filter: all.
 - L-0094 (2×, #411 #412 #473): Regenerate dependency pins on the normal toolchain with a healthy registry. Inspect every lockfile for unrelated downgrades/checksum drift and validate locked builds.
+- L-0183 (1×, #535): Put live ADBC coverage in a linked databricks-driver-test companion PR per adbc/tests/README.md and cite it in the PR description, instead of duplicate ignored live tests in the crate.
+- L-0184 (1×, #562): Add unreleased change entries to the matching crate or binding NEXT_CHANGELOG.md, never CHANGELOG.md, and include user-facing usage caveats in the entry.
 
 ## Review follow-up [phase=review,followup]
 - L-0095 (1×, #257): Before claiming a review finding is already fixed or a symbol exists, reread HEAD and cite its current lines; remembered or partial source reads waste review rounds.
