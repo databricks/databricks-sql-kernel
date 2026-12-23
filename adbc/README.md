@@ -79,6 +79,8 @@ Transaction control is opt-in through
 autocommit under the default policy returns `NotImplemented`; `commit()` and
 `rollback()` with autocommit enabled (the initial state) return `InvalidState`
 under either policy.
+Connection cancellation does not interrupt `commit()`, `rollback()`, or changes
+to autocommit.
 
 Partitioned execution, statistics, and progress reporting are not currently
 implemented.
