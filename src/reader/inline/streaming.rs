@@ -617,10 +617,7 @@ impl PrefetchTask {
             // Equal or less means the server emitted a self-loop
             // (a server bug). Surface as a hard error sticky on
             // the channel; do not synthesise our way past it.
-            if let Some(next) = fetch_result
-                .next_chunk_index
-                .filter(|_| self.permits.is_none())
-            {
+            if let Some(next) = fetch_result.next_chunk_index {
                 if next <= fetch_result.chunk_index {
                     let err = Error::data_loss().message(format!(
                         "Server returned non-monotonic next_chunk_index: \

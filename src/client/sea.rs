@@ -1187,6 +1187,22 @@ impl SeaRestTransport {
                 all_purpose_cluster,
             )
             .await;
+            // A decode error can still identify an opened statement, even after abandonment.
+            if let Err(error) = &result {
+                if let (Some(statement_id), Some(transport), Some(cleanup)) = (
+                    error.query_id.as_ref().filter(|_| all_purpose_cluster),
+                    transport.as_ref(),
+                    cleanup.as_ref(),
+                ) {
+                    cleanup.dispatch(
+                        &cleanup_runtime,
+                        Arc::clone(transport),
+                        Some(statement_id.clone()),
+                        CleanupAction::Close,
+                        ABANDONED_METADATA_CLEANUP,
+                    );
+                }
+            }
             let Err(Ok(response)) = tx.send(result) else {
                 return;
             };
@@ -2492,6 +2508,61 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn abandoned_apc_post_decode_failure_closes_statement() {
+        use crate::{AuthConfig, ConnectionConfig, Session};
+        use std::time::Duration;
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        let seen = Arc::new(tokio::sync::Notify::new());
+        let closed = Arc::new(tokio::sync::Notify::new());
+        let (received, deleted) = (Arc::clone(&seen), Arc::clone(&closed));
+        Mock::given(any())
+            .respond_with(move |request: &wiremock::Request| {
+                if request.url.path() == "/api/2.0/sql/statements" {
+                    received.notify_one();
+                    return ResponseTemplate::new(200)
+                        .set_body_json(json!({
+                            "statement_id":"malformed", "status":{"state":"SUCCEEDED"},
+                            "result":{"attachment":"not base64"}
+                        }))
+                        .set_delay(Duration::from_millis(50));
+                }
+                if request.method.as_str() == "DELETE"
+                    && request.url.path() == "/api/2.0/sql/statements/malformed"
+                {
+                    deleted.notify_one();
+                }
+                ResponseTemplate::new(200).set_body_json(json!({"session_id":"session"}))
+            })
+            .mount(&server)
+            .await;
+        let session = Session::builder()
+            .connection(ConnectionConfig::from_http_path(server.uri(), "/o/123/cluster-1").unwrap())
+            .auth(AuthConfig::Pat {
+                token: "test-token".into(),
+                identity_federation_client_id: None,
+            })
+            .open()
+            .await
+            .unwrap();
+        let mut statement = session.statement();
+        statement.enable_abort_cleanup();
+        statement.spec().sql("SELECT value");
+        let mut execution = Box::pin(statement.execute());
+        tokio::select! {
+            () = seen.notified() => {},
+            _ = &mut execution => panic!("POST completed before abandonment"),
+        }
+        drop(execution);
+        tokio::time::timeout(Duration::from_secs(2), closed.notified())
+            .await
+            .expect("abandoned statement must be closed after decode failure");
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
 
     fn create_test_client() -> SeaRestTransport {
         let retry_configs = build_retry_configs(&RetryConfig::default(), &HashMap::new());

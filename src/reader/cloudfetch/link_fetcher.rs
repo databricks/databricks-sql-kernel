@@ -899,7 +899,12 @@ impl SeaChunkLinkFetcher {
         }
         let links = data.external_links.unwrap_or_default();
         let Some(last) = links.last() else {
-            return Ok(ChunkLinkFetchResult::end_of_stream());
+            return Ok(ChunkLinkFetchResult {
+                has_more: data.inline_next_chunk_index.is_some(),
+                next_chunk_index: data.inline_next_chunk_index,
+                next_row_offset: Some(row_offset),
+                links,
+            });
         };
         Ok(ChunkLinkFetchResult {
             has_more: last.next_chunk_index.is_some(),
@@ -911,6 +916,34 @@ impl SeaChunkLinkFetcher {
 
     async fn fetch_page_from_server(&self, chunk_index: i64, row_offset: i64) -> Result<bool> {
         let result = self.result_links(chunk_index, row_offset).await?;
+        let (eos, mut next) = if let Some(last) = result.links.last() {
+            let cont = decode_continuation(last, self.total_chunk_count_hint);
+            (
+                cont.eos,
+                if self.is_apc {
+                    cont.next_fetch_index
+                } else {
+                    cont.next_fetch_index
+                        .max(last.chunk_index.saturating_add(1))
+                },
+            )
+        } else {
+            (
+                !result.has_more,
+                result
+                    .next_chunk_index
+                    .unwrap_or_else(|| chunk_index.saturating_add(1)),
+            )
+        };
+        if !self.is_apc || result.links.is_empty() {
+            next = next.max(self.next_server_fetch_index.load(Ordering::Acquire));
+        }
+        // Reject before caching; publish links before advancing the shared cursor or EOF.
+        if !eos && next <= chunk_index {
+            return Err(Error::invalid_state().message(format!(
+                "Link page did not advance past chunk {chunk_index}"
+            )));
+        }
         for link in &result.links {
             let position = if self.is_apc {
                 self.links.len() as i64
@@ -921,24 +954,12 @@ impl SeaChunkLinkFetcher {
         }
         if let Some(last_link) = result.links.last() {
             self.apply_continuation(last_link, "page fetch");
-            if !self.is_apc
-                && !self.all_links_fetched.load(Ordering::Acquire)
-                && self.next_server_fetch_index.load(Ordering::Acquire) <= chunk_index
-            {
-                return Err(Error::invalid_state().message(format!(
-                    "Link page did not advance past chunk {chunk_index}"
-                )));
-            }
-        } else if !result.has_more {
+        } else if eos {
             self.all_links_fetched.store(true, Ordering::Release);
         } else {
-            // Retrying here could loop forever on a non-advancing continuation.
-            let advance_to = result
-                .next_chunk_index
-                .unwrap_or_else(|| chunk_index.saturating_add(1));
             self.next_server_fetch_index
-                .fetch_max(advance_to, Ordering::Release);
-            self.warn_empty_with_has_more("page fetch", chunk_index, advance_to);
+                .fetch_max(next, Ordering::Release);
+            self.warn_empty_with_has_more("page fetch", chunk_index, next);
         }
         Ok(!result.links.is_empty())
     }

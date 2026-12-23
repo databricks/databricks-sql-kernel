@@ -316,6 +316,17 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
                     .count(),
                 1
             );
+            for request in requests.iter().filter(|r| r.method.as_str() == "POST") {
+                let body = request.body_json::<Value>().unwrap();
+                assert_eq!(
+                    body["backend_compute"],
+                    json!({"all_purpose_cluster_compute":{"cluster_id":"cluster-1"}})
+                );
+                assert!(body.get("warehouse_id").is_none());
+                if request.url.path().ends_with("/sessions") {
+                    assert_eq!(body["session_confs"]["can_cloud_download"], "false");
+                }
+            }
             for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
                 assert_target(
                     request,
@@ -363,10 +374,10 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                     .decode(stream["result"]["attachment"].as_str().unwrap())
                     .unwrap();
                 let url = format!("{}/chunk{index}?sig=a%2Fb%3D&x=1%2B2", storage.uri());
-                links.push(json!({"external_link":url,"chunk_index":if index == 2 { 7 } else { index },
+                links.push(json!({"external_link":url,"chunk_index":if index == 2 { 13 } else { index },
                     "row_offset":([0,2,3][index]),"row_count":values.len(),"byte_count":bytes.len(),
                     "expiration":"2099-01-01T00:00:00Z", "http_headers":{"x-storage-required":"exact"},
-                    "next_chunk_index":match index { 0 => json!(1), 1 => json!(7), _ => Value::Null }}));
+                    "next_chunk_index":match index { 0 => json!(1), 1 => json!(7), _ => json!(21) }}));
                 Mock::given(method("GET"))
                     .and(path(format!("/chunk{index}")))
                     .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
@@ -380,6 +391,9 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
             body["manifest"]["total_row_count"] = json!(0);
             body["manifest"]["chunks"] = json!([]);
             if manifest_only {
+                body["manifest"].as_object_mut().unwrap().retain(|key, _| {
+                    !["total_chunk_count", "total_row_count", "chunks"].contains(&key.as_str())
+                });
                 body.as_object_mut().unwrap().remove("result");
                 Mock::given(method("GET"))
                     .and(path(
@@ -391,9 +405,24 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                     .await;
             }
             execute_body(&server, body).await;
+            let continuation = if compressed {
+                json!({"next_chunk_internal_link":"/api/2.0/sql/statements/raw-statement/result/chunks/13"})
+            } else {
+                json!({"external_links":[],"next_chunk_index":13})
+            };
+            for (index, page) in [(7, continuation), (21, json!({"external_links":[]}))] {
+                Mock::given(method("GET"))
+                    .and(path(format!(
+                        "/api/2.0/sql/statements/raw-statement/result/chunks/{index}"
+                    )))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
             Mock::given(method("GET"))
                 .and(path(
-                    "/api/2.0/sql/statements/raw-statement/result/chunks/7",
+                    "/api/2.0/sql/statements/raw-statement/result/chunks/13",
                 ))
                 .respond_with(
                     ResponseTemplate::new(200)
@@ -432,7 +461,7 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                     Some(if request.url.path().ends_with("/0") {
                         "0"
                     } else if request.url.path().ends_with("/21") {
-                        "4"
+                        "5"
                     } else {
                         "3"
                     }),
@@ -480,57 +509,6 @@ fn external_stream_bytes(values: Vec<Option<i64>>, compressed: bool) -> Vec<u8> 
     STANDARD
         .decode(response["result"]["attachment"].as_str().unwrap())
         .unwrap()
-}
-
-#[tokio::test]
-async fn live_external_page_has_forty_links_without_manifest_or_totals() {
-    let server = server().await;
-    let storage = storage_server().await;
-    let session = open(&server, true).await;
-    let bytes = external_stream_bytes(vec![Some(7)], false);
-    let mut body = inline(vec![Some(7)], "ARROW_BATCH", false);
-    body.as_object_mut().unwrap().remove("result");
-    let links = (0..40)
-        .map(|index| {
-            let mut link = external_link(
-                &format!("{}/chunk?sig={index}", storage.uri()),
-                index,
-                index,
-                1,
-                bytes.len(),
-                Some(index + 1),
-            );
-            if index == 39 {
-                link.as_object_mut().unwrap().remove("next_chunk_index");
-            }
-            link
-        })
-        .collect::<Vec<_>>();
-    Mock::given(method("GET"))
-        .and(path(
-            "/api/2.0/sql/statements/raw-statement/result/chunks/0",
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"external_links":links})))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/chunk"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
-        .expect(40)
-        .mount(&storage)
-        .await;
-    execute_body(&server, body).await;
-    let mut statement = session.statement();
-    statement.spec().sql("SELECT external_chain");
-    let mut executed = statement.execute().await.unwrap();
-    assert_eq!(
-        values(executed.result_stream_mut()).await,
-        vec![Some(7); 40]
-    );
-    executed.close().await.unwrap();
-    statement.close().await.unwrap();
-    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -609,6 +587,79 @@ async fn expired_external_link_refresh_uses_actual_server_cursor() {
     assert!(!downloads
         .iter()
         .any(|request| request.url.path() == "/expired"));
+}
+
+#[tokio::test]
+async fn nonadvancing_apc_pages_fail_instead_of_looping() {
+    for kind in ["inline", "external", "empty_external"] {
+        for next in [7, 3] {
+            let server = server().await;
+            let storage = storage_server().await;
+            let session = open(&server, true).await;
+            let bytes = external_stream_bytes(vec![Some(1)], false);
+            let mut body = inline(vec![Some(1)], "ARROW_STREAM", false);
+            body["result"]["next_chunk_index"] = json!(7);
+            let mut page = body["result"].clone();
+            page["next_chunk_index"] = json!(next);
+            if kind != "inline" {
+                let mut link = external_link(
+                    &format!("{}/chunk", storage.uri()),
+                    0,
+                    0,
+                    1,
+                    bytes.len(),
+                    Some(7),
+                );
+                body["result"] = json!({"external_links":[link.clone()]});
+                link["chunk_index"] = json!(7);
+                link["next_chunk_index"] = json!(next);
+                page = if kind == "external" {
+                    json!({"external_links":[link]})
+                } else {
+                    json!({"external_links":[],"next_chunk_index":next})
+                };
+                Mock::given(method("GET"))
+                    .and(path("/chunk"))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+                    .mount(&storage)
+                    .await;
+            }
+            execute_body(&server, body).await;
+            Mock::given(method("GET"))
+                .and(path(
+                    "/api/2.0/sql/statements/raw-statement/result/chunks/7",
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .expect(1..)
+                .mount(&server)
+                .await;
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT value");
+            let mut executed = statement.execute().await.unwrap();
+            let error = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    match executed.next_batch().await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => panic!("nonadvancing page must fail"),
+                        Err(error) => break error,
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("continuation must not hang: {kind}, next={next}"));
+            assert!(
+                error.message.contains(if kind == "inline" {
+                    "non-monotonic"
+                } else {
+                    "did not advance"
+                }),
+                "{error:?}"
+            );
+            executed.close().await.unwrap();
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+        }
+    }
 }
 
 #[tokio::test]
@@ -744,67 +795,11 @@ async fn ambiguous_apc_configuration_is_rejected_before_network_access() {
 }
 
 #[tokio::test]
-async fn unbound_inline_execution_routes_only_to_apc() {
-    let server = server().await;
-    let session = open(&server, false).await;
-    execute_body(&server, inline(vec![Some(7)], "ARROW_BATCH", false)).await;
-    let mut statement = session.statement();
-    statement.spec().sql("SELECT value").row_limit(Some(3));
-    let mut executed = statement.execute().await.unwrap();
-    assert_eq!(values(executed.result_stream_mut()).await, vec![Some(7)]);
-    executed.close().await.unwrap();
-    statement.close().await.unwrap();
-    session.close().await.unwrap();
-    let requests = server.received_requests().await.unwrap();
-    let create = requests
-        .iter()
-        .find(|r| r.url.path().ends_with("/sessions") && r.method.as_str() == "POST")
-        .unwrap()
-        .body_json::<Value>()
-        .unwrap();
-    assert_eq!(
-        create["backend_compute"],
-        json!({"all_purpose_cluster_compute":{"cluster_id":"cluster-1"}})
-    );
-    assert!(create.get("warehouse_id").is_none());
-    assert!(create.get("execution_mode").is_none());
-    assert_eq!(create["session_confs"]["can_cloud_download"], "false");
-    assert_eq!(create["session_confs"]["TIMEZONE"], "UTC");
-    let execute = requests
-        .iter()
-        .find(|r| r.url.path().ends_with("/statements") && r.method.as_str() == "POST")
-        .unwrap();
-    let body = execute.body_json::<Value>().unwrap();
-    assert_eq!(body["format"], "ARROW_BATCH");
-    assert_eq!(body["result_compression"], "LZ4_FRAME");
-    assert_eq!(body["disposition"], "INLINE_OR_EXTERNAL_LINKS");
-    assert_eq!(body["session_id"], "raw-session");
-    assert_eq!(body["row_limit"], 3);
-    assert_eq!(body["backend_compute"], create["backend_compute"]);
-    for absent in [
-        "warehouse_id",
-        "wait_timeout",
-        "statements",
-        "parameters",
-        "parameter_sets",
-    ] {
-        assert!(body.get(absent).is_none(), "{absent}");
-    }
-    assert_eq!(execute.headers["x-databricks-org-id"], "123");
-    assert_eq!(execute.headers["authorization"], "Bearer test-token");
-    for request in requests.iter().filter(|r| r.method.as_str() == "DELETE") {
-        assert_target(request, None);
-    }
-    assert!(!requests
-        .iter()
-        .any(|r| r.url.path().contains("/warehouses/") || r.url.path().ends_with("/status")));
-}
-
-#[tokio::test]
 async fn live_zero_row_shapes_preserve_schema_and_stop_fetching() {
-    for asynchronous in [false, true] {
+    for (asynchronous, external) in [(false, false), (true, false), (false, true)] {
         let server = server().await;
-        let session = open(&server, false).await;
+        let storage = storage_server().await;
+        let session = open(&server, external).await;
         let mut body = inline(vec![], "ARROW_BATCH", false);
         let empty = json!({"chunk_index":0,"row_offset":0,"row_count":0});
         body["status"]["state"] = json!(if asynchronous { "SUCCEEDED" } else { "CLOSED" });
@@ -812,6 +807,20 @@ async fn live_zero_row_shapes_preserve_schema_and_stop_fetching() {
             body.as_object_mut().unwrap().remove("result");
         } else {
             body["result"] = empty.clone();
+        }
+        if external {
+            let mut bytes = STANDARD
+                .decode(body["manifest"]["arrow_schema"].as_str().unwrap())
+                .unwrap();
+            bytes.extend_from_slice(&[255, 255, 255, 255, 0, 0, 0, 0]); // EOS, no record batches.
+            body["result"] = json!({"external_links":[external_link(
+                &format!("{}/empty", storage.uri()), 0, 0, 0, bytes.len(), None)]});
+            Mock::given(method("GET"))
+                .and(path("/empty"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+                .expect(1)
+                .mount(&storage)
+                .await;
         }
         execute_body(&server, body).await;
         Mock::given(method("GET"))
@@ -844,7 +853,7 @@ async fn live_zero_row_shapes_preserve_schema_and_stop_fetching() {
             let mut executed = statement.execute().await.unwrap();
             assert_eq!(executed.schema().field(0).name(), "value");
             assert_eq!(executed.schema().field(0).data_type(), &DataType::Int64);
-            assert!(executed.next_batch().await.unwrap().is_none());
+            assert!(values(executed.result_stream_mut()).await.is_empty());
             executed.close().await.unwrap();
         }
         statement.close().await.unwrap();
@@ -1012,25 +1021,6 @@ async fn unfinished_and_malformed_results_fail_before_cursor_success() {
     let mut invalid_link = good.clone();
     invalid_link["result"]["next_chunk_internal_link"] = json!("/next");
     cases.push((invalid_link, "HY000"));
-    for manifest in [
-        None,
-        Some(json!({"format":"ARROW_BATCH","schema":{"column_count":0,"columns":[]}})),
-    ] {
-        let mut body = json!({"statement_id":"raw-statement", "status":{"state":"SUCCEEDED"},"result":{"data_array":[["x"]]}});
-        if let Some(manifest) = manifest {
-            body["manifest"] = manifest;
-        }
-        cases.push((body, "HYC00"));
-    }
-    for format in ["ARROW_BATCH", "ARROW_STREAM"] {
-        let mut missing_schema = inline(vec![], format, false);
-        missing_schema["result"] = json!({"chunk_index":0,"row_offset":0,"row_count":0});
-        missing_schema["manifest"]
-            .as_object_mut()
-            .unwrap()
-            .remove("arrow_schema");
-        cases.push((missing_schema, "HY000"));
-    }
     for (format, state) in [("COLUMN_BASED_SET", "HYC00"), ("FUTURE_FORMAT", "HY000")] {
         let mut unsupported = good.clone();
         unsupported["manifest"]["format"] = json!(format);

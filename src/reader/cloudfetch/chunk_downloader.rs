@@ -167,9 +167,7 @@ impl ChunkDownloader {
         })?;
         if let Some(ref schema) = self.apc_schema {
             if batches.is_empty() {
-                return Err(Error::data_loss()
-                    .message("APC external Arrow result has no record batch")
-                    .with_sql_state("HY000"));
+                batches.push(RecordBatch::new_empty(schema.clone()));
             }
             for batch in &mut batches {
                 // Names and metadata are not a physical value-type contract.
