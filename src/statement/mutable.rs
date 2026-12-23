@@ -912,14 +912,25 @@ impl Statement {
         &self,
         wait_timeout_secs: Option<&str>,
     ) -> Result<(String, ExecutionParams)> {
+        // Binary has no typed SEA representation. Inspect every set before the
+        // shared conversion so APC callers receive the capability SQLSTATE.
+        // The transport checks negotiation and all converted/raw wire types.
         if self.session.transport().is_all_purpose_cluster()
-            && (!self.spec.positional_params.is_empty()
-                || !self.spec.named_params.is_empty()
-                || !self.spec.raw_params.is_empty()
-                || !self.spec.parameter_sets.is_empty())
+            && self
+                .spec
+                .positional_params
+                .iter()
+                .chain(self.spec.named_params.values())
+                .chain(
+                    self.spec
+                        .parameter_sets
+                        .iter()
+                        .flat_map(|set| set.positional.iter().chain(set.named.values())),
+                )
+                .any(|value| matches!(value, TypedValue::Binary(_)))
         {
             return Err(Error::not_implemented()
-                .message("APC bound parameters and native arrays are not supported")
+                .message("APC binary parameters are not supported")
                 .with_sql_state("HYC00"));
         }
         build_execute_params(&self.spec, wait_timeout_secs)

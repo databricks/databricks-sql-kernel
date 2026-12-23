@@ -58,6 +58,8 @@ const SEA_SYNC_METADATA_HEADER: &str = "x-databricks-sea-can-run-fully-sync";
 const REALTIME_SESSION_HEADER: &str = "x-databricks-rt-session";
 /// DBSQL omits session versions, while server-issued FAST versions start at 1.
 const NO_SESSION_VERSION: i64 = 0;
+const APC_SCALAR_PARAMETERS_PROTOCOL_VERSION: i64 = 42248; // V8
+const APC_NATIVE_PARAMETER_SETS_PROTOCOL_VERSION: i64 = 42250; // V10
 
 /// Identifies the Thrift metadata operation represented by a SEA SQL
 /// statement. The server uses this together with
@@ -276,6 +278,8 @@ pub(crate) struct SeaRestTransport {
     config: TransportConfig,
     session_route: OnceLock<SessionRoute>,
     session_version: AtomicI64,
+    /// CreateSession negotiation only; the independent FAST counter grants no capability.
+    negotiated_protocol_version: OnceLock<Option<i64>>,
     reader_factory: OnceLock<ResultReaderFactory>,
     runtime_handle: OnceLock<RuntimeHandle>,
     statement_cleanup: OnceLock<StatementCleanupManager>,
@@ -319,6 +323,7 @@ impl SeaRestTransport {
             config,
             session_route: OnceLock::new(),
             session_version: AtomicI64::new(NO_SESSION_VERSION),
+            negotiated_protocol_version: OnceLock::new(),
             reader_factory: OnceLock::new(),
             runtime_handle: OnceLock::new(),
             statement_cleanup: OnceLock::new(),
@@ -362,10 +367,15 @@ impl SeaRestTransport {
         }
     }
 
-    /// The existing warehouse path is unchanged. APC native batching is not
-    /// implemented, even when the session negotiates V10 or a caller opts in.
-    fn native_batching_eligible(&self) -> bool {
+    /// Warehouse bindings are unchanged; missing APC negotiation grants nothing.
+    fn supports_parameters(&self, required_version: i64) -> bool {
         !self.is_all_purpose_cluster()
+            || self
+                .negotiated_protocol_version
+                .get()
+                .copied()
+                .flatten()
+                .is_some_and(|version| version >= required_version)
     }
 
     fn backend_compute(&self) -> Option<BackendCompute> {
@@ -971,9 +981,11 @@ impl SeaRestTransport {
         request_type: RequestType,
         metadata_operation: Option<MetadataOperation>,
     ) -> Result<reqwest::Request> {
-        if !params.parameter_sets.is_empty() && !self.native_batching_eligible() {
+        if !params.parameter_sets.is_empty() && !self.supports_native_parameter_sets() {
             return Err(Error::not_implemented()
-                .message("APC native parameter arrays are not supported")
+                .message(
+                    "APC native parameter sets require negotiated protocol version V10 or later",
+                )
                 .with_sql_state("HYC00"));
         }
         if self.is_all_purpose_cluster() {
@@ -982,9 +994,40 @@ impl SeaRestTransport {
                     .message("APC remote catalogs are not supported")
                     .with_sql_state("HYC00"));
             }
-            if !scalar.parameters.is_empty() || !params.parameter_sets.is_empty() {
+            if !scalar.parameters.is_empty()
+                && !self.supports_parameters(APC_SCALAR_PARAMETERS_PROTOCOL_VERSION)
+            {
                 return Err(Error::not_implemented()
-                    .message("APC bound parameters and native arrays are not supported")
+                    .message("APC bound parameters require negotiated protocol version V8 or later")
+                    .with_sql_state("HYC00"));
+            }
+            if scalar
+                .parameters
+                .iter()
+                .chain(params.parameter_sets.iter().flat_map(|set| &set.parameters))
+                .any(|parameter| {
+                    let base = parameter
+                        .param_type
+                        .trim_start()
+                        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '('))
+                        .next()
+                        .unwrap_or("");
+                    [
+                        "BINARY",
+                        "VARBINARY",
+                        "ARRAY",
+                        "MAP",
+                        "STRUCT",
+                        "VARIANT",
+                        "GEOGRAPHY",
+                        "GEOMETRY",
+                    ]
+                    .iter()
+                    .any(|unsupported| base.eq_ignore_ascii_case(unsupported))
+                })
+            {
+                return Err(Error::not_implemented()
+                    .message("APC binary and complex parameters are not supported")
                     .with_sql_state("HYC00"));
             }
         }
@@ -1676,6 +1719,10 @@ impl Transport for SeaRestTransport {
         matches!(self.target, ComputeTarget::AllPurposeCluster(_))
     }
 
+    fn supports_native_parameter_sets(&self) -> bool {
+        self.supports_parameters(APC_NATIVE_PARAMETER_SETS_PROTOCOL_VERSION)
+    }
+
     async fn create_session(
         &self,
         catalog: Option<&str>,
@@ -1774,6 +1821,9 @@ impl Transport for SeaRestTransport {
         self.session_route.set(route).map_err(|_| {
             Error::invalid_state().message("SQL transport already created a session")
         })?;
+        let _ = self
+            .negotiated_protocol_version
+            .set(session_response.negotiated_protocol_version);
         self.observe_session_version(session_response.session_version);
 
         debug!("Created session: {}", session_response.session_id);
@@ -2579,6 +2629,33 @@ mod tests {
             "warehouse-123",
             TransportConfig::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn apc_parameter_support_ignores_fast_session_version_updates() {
+        for negotiated in [None, Some(42247), Some(42248), Some(42249), Some(42250)] {
+            let mut transport = create_test_client();
+            assert!(transport.supports_native_parameter_sets());
+            transport.target = ComputeTarget::AllPurposeCluster("cluster-1".into());
+            assert!(!transport.supports_native_parameter_sets());
+            transport
+                .negotiated_protocol_version
+                .set(negotiated)
+                .unwrap();
+            for counter in [1, 42250, 99999] {
+                transport.observe_session_version(Some(SessionVersion {
+                    version_id: counter,
+                }));
+                assert_eq!(
+                    transport.supports_parameters(APC_SCALAR_PARAMETERS_PROTOCOL_VERSION),
+                    negotiated.is_some_and(|version| version >= 42248)
+                );
+                assert_eq!(
+                    transport.supports_native_parameter_sets(),
+                    negotiated.is_some_and(|version| version >= 42250)
+                );
+            }
+        }
     }
 
     fn create_ready_test_client_against(
