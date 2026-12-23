@@ -291,7 +291,7 @@ pub struct ResultData {
     #[serde(default)]
     pub arrow_batches: Option<Vec<NativeArrowBatch>>,
     #[serde(default)]
-    pub(crate) columnar_data: Option<crate::reader::columnar::ColumnarData>,
+    pub columnar_data: Option<serde_json::Value>,
 }
 
 /// One bare Arrow IPC record-batch message; the schema lives in the manifest.
@@ -305,7 +305,7 @@ pub struct NativeArrowBatch {
 ///
 /// Decodes from the JSON string in place (borrowed when it has no escapes)
 /// rather than first copying a multi-MB attachment into an owned `String`.
-fn deserialize_base64_attachment<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+pub(crate) fn deserialize_base64_attachment<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
 where
     D: Deserializer<'de>,
 {

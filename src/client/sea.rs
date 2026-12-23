@@ -518,7 +518,11 @@ impl SeaRestTransport {
             external_links,
             inline_arrow_data: result.attachment,
             inline_arrow_batches: result.arrow_batches,
-            columnar_data: result.columnar_data,
+            columnar_data: result
+                .columnar_data
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| Error::data_loss().message("malformed columnar result").with_sql_state("HY000"))?,
             inline_chunk_index: result.chunk_index,
             inline_row_offset: result.row_offset,
             inline_row_count: result.row_count,
@@ -566,7 +570,11 @@ impl SeaRestTransport {
             external_links,
             inline_arrow_data: result.attachment,
             inline_arrow_batches: result.arrow_batches,
-            columnar_data: result.columnar_data,
+            columnar_data: result
+                .columnar_data
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| Error::data_loss().message("malformed columnar result").with_sql_state("HY000"))?,
             inline_chunk_index: None,
             inline_row_offset: None,
             inline_row_count: None,

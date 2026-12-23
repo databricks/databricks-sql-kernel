@@ -20,7 +20,6 @@
 //! - `InlineArrowProvider`: Handles inline Arrow data embedded in responses
 
 mod apc;
-mod apc_external;
 pub mod cloudfetch;
 pub(crate) mod columnar;
 pub mod inline;

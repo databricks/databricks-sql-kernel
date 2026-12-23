@@ -324,13 +324,15 @@ impl ResultReaderFactory {
                     .as_ref()
                     .ok_or_else(|| malformed("APC external result is missing its manifest"))?,
             )?;
-            let fetcher = Arc::new(super::apc_external::ApcExternalFetcher::new(
+            let fetcher = Arc::new(SeaChunkLinkFetcherHandle::new(SeaChunkLinkFetcher::new(
                 self.transport()?,
-                statement_id.to_string(),
+                statement_id,
+                links,
+                None,
+                self.config.link_prefetch_window as i64,
+                self.runtime_handle.clone(),
                 session_attribution,
-                links.clone(),
-                codec,
-            )?);
+            )));
             let downloader = Arc::new(
                 ChunkDownloader::new(
                     self.http_client.clone(),

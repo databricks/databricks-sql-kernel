@@ -36,7 +36,7 @@ pub(crate) struct ColumnarData {
 struct ColumnVector {
     #[serde(
         default,
-        deserialize_with = "crate::types::sea::deserialize_base64_schema"
+        deserialize_with = "crate::types::sea::deserialize_base64_attachment"
     )]
     null_mask: Option<Vec<u8>>,
     #[serde(flatten)]
