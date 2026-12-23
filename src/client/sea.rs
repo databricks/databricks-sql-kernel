@@ -741,13 +741,15 @@ impl SeaRestTransport {
     /// poll the caller already made.
     ///
     /// Gated on the manifest's column signature so SELECTs (real columns) never
-    /// hit the decode path; a DML-count result is always tiny and inline.
+    /// hit the decode path. APC additionally requires the entire result inline.
     async fn enrich_num_modified_rows(
         &self,
         response: &mut ExecuteResponse,
         session_attribution: SessionAttribution,
     ) {
-        if response.status.num_modified_rows.is_some() {
+        if response.status.num_modified_rows.is_some()
+            || (self.is_all_purpose_cluster() && !response.has_entire_result_inline())
+        {
             return;
         }
         match response.manifest.as_ref() {

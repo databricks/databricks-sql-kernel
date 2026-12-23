@@ -1095,11 +1095,15 @@ impl ExecutedAsyncStatement {
             StatementState::Running => "Running",
             _ => "non-terminal",
         };
-        let completed_batch = self.parameter_set_count != 0
-            && matches!(
-                response.status.state,
-                StatementState::Succeeded | StatementState::Closed
-            );
+        let succeeded = matches!(
+            response.status.state,
+            StatementState::Succeeded | StatementState::Closed
+        );
+        if succeeded && self.session.transport().is_all_purpose_cluster() {
+            // Claim under the APC gate before awaiting.
+            self.apc_result_read.store(true, Ordering::Release);
+        }
+        let completed_batch = self.parameter_set_count != 0 && succeeded;
         // Result reading can fail after a batch commits; retrying could duplicate rows.
         let batch_error = |error: Error| {
             if completed_batch {
@@ -1169,7 +1173,6 @@ impl ExecutedAsyncStatement {
                 self.check_read_validity()?;
                 self.result_stream_owns_success_telemetry
                     .store(true, Ordering::Release);
-                self.apc_result_read.store(true, Ordering::Release);
                 Ok(stream)
             }
             None => Err(Error::invalid_state().message(format!(

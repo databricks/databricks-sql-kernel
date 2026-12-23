@@ -96,16 +96,8 @@ async fn open_with_results(
 }
 
 fn inline(values: Vec<Option<i64>>, format: &str, compressed: bool) -> Value {
-    inline_with_schema(
-        values,
-        format,
-        compressed,
-        Arc::new(Schema::new(vec![Field::new(
-            "value",
-            DataType::Int64,
-            true,
-        )])),
-    )
+    let schema = Schema::new(vec![Field::new("value", DataType::Int64, true)]);
+    inline_with_schema(values, format, compressed, Arc::new(schema))
 }
 
 fn inline_with_schema(
@@ -210,90 +202,90 @@ fn assert_target(request: &wiremock::Request, row_offset: Option<&str>) {
 
 #[tokio::test]
 async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
-    for manifest_only in [false, true] {
-        for compressed in [false, true] {
-            let server = server().await;
-            let session = open(&server, false).await;
-            let positional = Arc::new(Schema::new(vec![Field::new(
-                "col_0",
-                DataType::Int64,
-                true,
-            )
-            .with_metadata(std::collections::HashMap::from([(
-                "wire-only".into(),
-                "metadata".into(),
-            )]))]));
-            let mut first = inline_with_schema(
-                vec![Some(7), None],
-                "ARROW_BATCH",
-                compressed,
-                positional.clone(),
-            );
-            let extra = inline_with_schema(vec![Some(9)], "ARROW_BATCH", compressed, positional);
-            first["result"]["arrow_batches"]
-                .as_array_mut()
-                .unwrap()
-                .push(extra["result"]["arrow_batches"][0].clone());
-            first["result"]["row_count"] = json!(3);
-            first["result"]["next_chunk_index"] = json!(7);
-            first["manifest"]["total_chunk_count"] = json!(0);
-            first["manifest"]["total_row_count"] = json!(1);
-            first["manifest"]["chunks"] = json!([]);
-            let mut terminal = first.clone();
-            if manifest_only {
-                terminal.as_object_mut().unwrap().remove("result");
-                let mut page = first["result"].clone();
-                page["manifest"] = first["manifest"].clone();
-                // Logical columns may arrive only with the first targeted page.
-                terminal["manifest"]["schema"] = json!({"column_count":1});
-                chunk_page(&server, 0, page).await;
-            }
-            execute_body(&server, terminal).await;
-            let mut zero = inline(vec![], "ARROW_STREAM", compressed);
-            zero["result"]["chunk_index"] = json!(7);
-            zero["result"]["row_offset"] = json!(3);
-            zero["result"]["next_chunk_index"] = json!(13);
-            // A page can update its format without repeating the codec or schemas.
-            zero["result"]["manifest"] = json!({"format":zero["manifest"]["format"],
+    for (manifest_only, compressed) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let server = server().await;
+        let session = open(&server, false).await;
+        let positional = Arc::new(Schema::new(vec![Field::new(
+            "col_0",
+            DataType::Int64,
+            true,
+        )
+        .with_metadata(std::collections::HashMap::from([(
+            "wire-only".into(),
+            "metadata".into(),
+        )]))]));
+        let mut first = inline_with_schema(
+            vec![Some(7), None],
+            "ARROW_BATCH",
+            compressed,
+            positional.clone(),
+        );
+        let extra = inline_with_schema(vec![Some(9)], "ARROW_BATCH", compressed, positional);
+        first["result"]["arrow_batches"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra["result"]["arrow_batches"][0].clone());
+        first["result"]["row_count"] = json!(3);
+        first["result"]["next_chunk_index"] = json!(7);
+        first["manifest"]["total_chunk_count"] = json!(0);
+        first["manifest"]["total_row_count"] = json!(1);
+        first["manifest"]["chunks"] = json!([]);
+        let mut terminal = first.clone();
+        if manifest_only {
+            terminal.as_object_mut().unwrap().remove("result");
+            let mut page = first["result"].clone();
+            page["manifest"] = first["manifest"].clone();
+            // Logical columns may arrive only with the first targeted page.
+            terminal["manifest"]["schema"] = json!({"column_count":1});
+            chunk_page(&server, 0, page).await;
+        }
+        execute_body(&server, terminal).await;
+        let mut zero = inline(vec![], "ARROW_STREAM", compressed);
+        zero["result"]["chunk_index"] = json!(7);
+        zero["result"]["row_offset"] = json!(3);
+        zero["result"]["next_chunk_index"] = json!(13);
+        // A page can update its format without repeating the codec or schemas.
+        zero["result"]["manifest"] = json!({"format":zero["manifest"]["format"],
                 "schema":{"column_count":1}});
-            Mock::given(method("GET"))
-                .and(path(
-                    "/api/2.0/sql/statements/raw-statement/result/chunks/7",
-                ))
-                .respond_with(ResponseTemplate::new(503))
-                .up_to_n_times(1)
-                .with_priority(1)
-                .expect(1)
-                .mount(&server)
-                .await;
-            chunk_page(&server, 7, zero["result"].clone()).await;
-            let mut last = inline(vec![Some(11)], "ARROW_BATCH", compressed);
-            last["result"]["chunk_index"] = json!(13);
-            last["result"]["row_offset"] = json!(3);
-            last["result"]["next_chunk_index"] = json!(21);
-            chunk_page(
-                &server,
-                21,
-                json!({"chunk_index":21,"row_offset":4,"row_count":0}),
-            )
+        Mock::given(method("GET"))
+            .and(path(
+                "/api/2.0/sql/statements/raw-statement/result/chunks/7",
+            ))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
             .await;
-            chunk_page(&server, 13, last["result"].clone()).await;
-            let mut statement = session.statement();
-            statement.spec().sql("SELECT value");
-            let mut executed = statement.execute().await.unwrap();
-            let schema = executed.schema();
-            assert_eq!(schema.field(0).name(), "value");
-            for key in ["databricks.type_name", "databricks.type_text"] {
-                assert_eq!(schema.field(0).metadata().get(key).unwrap(), "BIGINT");
-            }
-            assert_eq!(
-                values(executed.result_stream_mut()).await,
-                vec![Some(7), None, Some(9), Some(11)]
-            );
-            executed.close().await.unwrap();
-            finish(statement, session).await;
-            let requests = server.received_requests().await.unwrap();
-            assert_eq!(
+        chunk_page(&server, 7, zero["result"].clone()).await;
+        let mut last = inline(vec![Some(11)], "ARROW_BATCH", compressed);
+        last["result"]["chunk_index"] = json!(13);
+        last["result"]["row_offset"] = json!(3);
+        last["result"]["next_chunk_index"] = json!(21);
+        chunk_page(
+            &server,
+            21,
+            json!({"chunk_index":21,"row_offset":4,"row_count":0}),
+        )
+        .await;
+        chunk_page(&server, 13, last["result"].clone()).await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT value");
+        let mut executed = statement.execute().await.unwrap();
+        let schema = executed.schema();
+        assert_eq!(schema.field(0).name(), "value");
+        for key in ["databricks.type_name", "databricks.type_text"] {
+            assert_eq!(schema.field(0).metadata().get(key).unwrap(), "BIGINT");
+        }
+        assert_eq!(
+            values(executed.result_stream_mut()).await,
+            vec![Some(7), None, Some(9), Some(11)]
+        );
+        executed.close().await.unwrap();
+        finish(statement, session).await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
                 requests
                     .iter()
                     .filter(|r| r.method.as_str() == "POST"
@@ -301,131 +293,130 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
                     .count(),
                 1
             );
-            for request in requests.iter().filter(|r| r.method.as_str() == "POST") {
-                let body = request.body_json::<Value>().unwrap();
-                assert_eq!(
-                    body["backend_compute"],
-                    json!({"all_purpose_cluster_compute":{"cluster_id":"cluster-1"}})
-                );
-                assert!(body.get("warehouse_id").is_none());
-                if request.url.path().ends_with("/sessions") {
-                    assert_eq!(body["session_confs"]["can_cloud_download"], "false");
+        for request in requests.iter().filter(|r| r.method.as_str() == "POST") {
+            let body = request.body_json::<Value>().unwrap();
+            assert_eq!(
+                body["backend_compute"],
+                json!({"all_purpose_cluster_compute":{"cluster_id":"cluster-1"}})
+            );
+            assert!(body.get("warehouse_id").is_none());
+            if request.url.path().ends_with("/sessions") {
+                assert_eq!(body["session_confs"]["can_cloud_download"], "false");
+            } else {
+                assert_eq!(body["format"], "ARROW_BATCH");
+                assert_eq!(body["disposition"], "INLINE_OR_EXTERNAL_LINKS");
+                assert_eq!(body["session_id"], "raw-session");
+                assert!(body.get("wait_timeout").is_none());
+            }
+        }
+        for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
+            assert_target(
+                request,
+                Some(if request.url.path().ends_with("/0") {
+                    "0"
+                } else if request.url.path().ends_with("/21") {
+                    "4"
                 } else {
-                    assert_eq!(body["format"], "ARROW_BATCH");
-                    assert_eq!(body["disposition"], "INLINE_OR_EXTERNAL_LINKS");
-                    assert_eq!(body["session_id"], "raw-session");
-                    assert!(body.get("wait_timeout").is_none());
-                }
-            }
-            for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
-                assert_target(
-                    request,
-                    Some(if request.url.path().ends_with("/0") {
-                        "0"
-                    } else if request.url.path().ends_with("/21") {
-                        "4"
-                    } else {
-                        "3"
-                    }),
-                );
-            }
+                    "3"
+                }),
+            );
         }
     }
 }
 
 #[tokio::test]
 async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
-    for compressed in [false, true] {
-        for manifest_only in [false, true] {
-            let server = server().await;
-            let storage = storage_server().await;
-            let session = open(&server, true).await;
-            let mut body = inline(vec![Some(1), None], "ARROW_BATCH", compressed);
-            let mut links = Vec::new();
-            for (index, values) in [vec![Some(1), None], vec![Some(3)], vec![Some(4), Some(5)]]
-                .into_iter()
-                .enumerate()
-            {
-                let stream = inline_with_schema(
-                    values.clone(),
-                    "ARROW_STREAM",
-                    compressed,
-                    Arc::new(Schema::new(vec![Field::new(
-                        "col_0",
-                        DataType::Int64,
-                        true,
-                    )
-                    .with_metadata(std::collections::HashMap::from([(
-                        "wire".into(),
-                        index.to_string(),
-                    )]))])),
-                );
-                let bytes = STANDARD
-                    .decode(stream["result"]["attachment"].as_str().unwrap())
-                    .unwrap();
-                let url = format!("{}/chunk{index}?sig=a%2Fb%3D&x=1%2B2", storage.uri());
-                links.push(external_link(
-                    &url,
-                    [0, 1, 13][index],
-                    [0, 2, 3][index],
-                    values.len() as i64,
-                    bytes.len(),
-                    Some([1, 7, 21][index]),
-                ));
-                Mock::given(method("GET"))
-                    .and(path(format!("/chunk{index}")))
-                    .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
-                    .expect(1)
-                    .mount(&storage)
-                    .await;
-            }
-            let initial = json!({"external_links":[links[0].clone(),links[1].clone()]});
-            body["result"] = initial.clone();
-            body["manifest"]["total_chunk_count"] = json!(99);
-            body["manifest"]["total_row_count"] = json!(0);
-            body["manifest"]["chunks"] = json!([]);
-            if manifest_only {
-                body["manifest"].as_object_mut().unwrap().retain(|key, _| {
-                    !["total_chunk_count", "total_row_count", "chunks"].contains(&key.as_str())
-                });
-                body.as_object_mut().unwrap().remove("result");
-                for (index, page) in [
-                    (0, json!({"next_chunk_index":3})),
-                    (
-                        3,
-                        json!({"next_chunk_internal_link":"/api/2.0/sql/statements/raw-statement/result/chunks/5"}),
-                    ),
-                    (5, initial),
-                ] {
-                    chunk_page(&server, index, page).await;
-                }
-            }
-            execute_body(&server, body).await;
-            let continuation = if compressed {
-                json!({"next_chunk_internal_link":"/api/2.0/sql/statements/raw-statement/result/chunks/13"})
-            } else {
-                json!({"external_links":[],"next_chunk_index":13})
-            };
-            for (index, page) in [(7, continuation), (21, json!({"external_links":[]}))] {
+    for (compressed, manifest_only) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let server = server().await;
+        let storage = storage_server().await;
+        let session = open(&server, true).await;
+        let mut body = inline(vec![Some(1), None], "ARROW_BATCH", compressed);
+        let mut links = Vec::new();
+        for (index, values) in [vec![Some(1), None], vec![Some(3)], vec![Some(4), Some(5)]]
+            .into_iter()
+            .enumerate()
+        {
+            let stream = inline_with_schema(
+                values.clone(),
+                "ARROW_STREAM",
+                compressed,
+                Arc::new(Schema::new(vec![Field::new(
+                    "col_0",
+                    DataType::Int64,
+                    true,
+                )
+                .with_metadata(std::collections::HashMap::from([(
+                    "wire".into(),
+                    index.to_string(),
+                )]))])),
+            );
+            let bytes = STANDARD
+                .decode(stream["result"]["attachment"].as_str().unwrap())
+                .unwrap();
+            let url = format!("{}/chunk{index}?sig=a%2Fb%3D&x=1%2B2", storage.uri());
+            links.push(external_link(
+                &url,
+                [0, 1, 13][index],
+                [0, 2, 3][index],
+                values.len() as i64,
+                bytes.len(),
+                Some([1, 7, 21][index]),
+            ));
+            Mock::given(method("GET"))
+                .and(path(format!("/chunk{index}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+                .expect(1)
+                .mount(&storage)
+                .await;
+        }
+        let initial = json!({"external_links":[links[0].clone(),links[1].clone()]});
+        body["result"] = initial.clone();
+        body["manifest"]["total_chunk_count"] = json!(99);
+        body["manifest"]["total_row_count"] = json!(0);
+        body["manifest"]["chunks"] = json!([]);
+        if manifest_only {
+            body["manifest"].as_object_mut().unwrap().retain(|key, _| {
+                !["total_chunk_count", "total_row_count", "chunks"].contains(&key.as_str())
+            });
+            body.as_object_mut().unwrap().remove("result");
+            for (index, page) in [
+                (0, json!({"next_chunk_index":3})),
+                (
+                    3,
+                    json!({"next_chunk_internal_link":"/api/2.0/sql/statements/raw-statement/result/chunks/5"}),
+                ),
+                (5, initial),
+            ] {
                 chunk_page(&server, index, page).await;
             }
-            chunk_page(&server, 13, json!({"manifest":{"format":"ARROW_BATCH","schema":{"column_count":1,"columns":[{"name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0}]}},"external_links":[links[2].clone()]})).await;
-            let mut statement = session.statement();
-            statement.spec().sql("SELECT external_values");
-            let mut executed = statement.execute().await.unwrap();
-            let schema = executed.schema();
-            assert_eq!(schema.field(0).name(), "value");
-            for key in ["databricks.type_name", "databricks.type_text"] {
-                assert_eq!(schema.field(0).metadata().get(key).unwrap(), "BIGINT");
-            }
-            assert_eq!(
-                values(executed.result_stream_mut()).await,
-                vec![Some(1), None, Some(3), Some(4), Some(5)]
-            );
-            executed.close().await.unwrap();
-            finish(statement, session).await;
-            let requests = server.received_requests().await.unwrap();
-            assert_eq!(
+        }
+        execute_body(&server, body).await;
+        let continuation = if compressed {
+            json!({"next_chunk_internal_link":"/api/2.0/sql/statements/raw-statement/result/chunks/13"})
+        } else {
+            json!({"external_links":[],"next_chunk_index":13})
+        };
+        for (index, page) in [(7, continuation), (21, json!({"external_links":[]}))] {
+            chunk_page(&server, index, page).await;
+        }
+        chunk_page(&server, 13, json!({"manifest":{"format":"ARROW_BATCH","schema":{"column_count":1,"columns":[{"name":"value","type_name":"BIGINT","type_text":"BIGINT","position":0}]}},"external_links":[links[2].clone()]})).await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT external_values");
+        let mut executed = statement.execute().await.unwrap();
+        let schema = executed.schema();
+        assert_eq!(schema.field(0).name(), "value");
+        for key in ["databricks.type_name", "databricks.type_text"] {
+            assert_eq!(schema.field(0).metadata().get(key).unwrap(), "BIGINT");
+        }
+        assert_eq!(
+            values(executed.result_stream_mut()).await,
+            vec![Some(1), None, Some(3), Some(4), Some(5)]
+        );
+        executed.close().await.unwrap();
+        finish(statement, session).await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
                 requests
                     .iter()
                     .filter(|r| r.method.as_str() == "POST"
@@ -433,43 +424,42 @@ async fn external_streams_preserve_signed_urls_headers_and_final_link_paging() {
                     .count(),
                 1
             );
-            for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
-                assert_target(
-                    request,
-                    Some(
-                        if ["/0", "/3", "/5"]
-                            .iter()
-                            .any(|s| request.url.path().ends_with(s))
-                        {
-                            "0"
-                        } else if request.url.path().ends_with("/21") {
-                            "5"
-                        } else {
-                            "3"
-                        },
-                    ),
-                );
-            }
-            for request in storage.received_requests().await.unwrap() {
-                let index: usize = request
-                    .url
-                    .path()
-                    .trim_start_matches("/chunk")
-                    .parse()
-                    .unwrap();
-                let expected =
-                    reqwest::Url::parse(links[index]["external_link"].as_str().unwrap()).unwrap();
-                assert_eq!(request.url.path(), expected.path());
-                assert_eq!(request.url.query(), expected.query());
-                assert_eq!(
-                    request.headers.get("host").unwrap(),
-                    storage.address().to_string().as_str()
-                );
-                assert_eq!(request.headers.get("x-storage-required").unwrap(), "exact");
-                assert!(request.headers.get("authorization").is_none());
-                assert!(request.headers.get("x-databricks-org-id").is_none());
-                assert!(request.body.is_empty());
-            }
+        for request in requests.iter().filter(|r| r.method.as_str() == "GET") {
+            assert_target(
+                request,
+                Some(
+                    if ["/0", "/3", "/5"]
+                        .iter()
+                        .any(|s| request.url.path().ends_with(s))
+                    {
+                        "0"
+                    } else if request.url.path().ends_with("/21") {
+                        "5"
+                    } else {
+                        "3"
+                    },
+                ),
+            );
+        }
+        for request in storage.received_requests().await.unwrap() {
+            let index: usize = request
+                .url
+                .path()
+                .trim_start_matches("/chunk")
+                .parse()
+                .unwrap();
+            let expected =
+                reqwest::Url::parse(links[index]["external_link"].as_str().unwrap()).unwrap();
+            assert_eq!(request.url.path(), expected.path());
+            assert_eq!(request.url.query(), expected.query());
+            assert_eq!(
+                request.headers.get("host").unwrap(),
+                storage.address().to_string().as_str()
+            );
+            assert_eq!(request.headers.get("x-storage-required").unwrap(), "exact");
+            assert!(request.headers.get("authorization").is_none());
+            assert!(request.headers.get("x-databricks-org-id").is_none());
+            assert!(request.body.is_empty());
         }
     }
 }
@@ -1184,10 +1174,18 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
         (true, true, "reader"),
         (true, false, "owner"),
         (true, false, "concurrent"),
+        (true, false, "dml"),
+        (true, false, "decode"),
     ] {
         let server = server().await;
         let session = open(&server, false).await;
         let mut terminal = inline(vec![Some(42)], "ARROW_BATCH", false);
+        if mode == "dml" {
+            terminal["manifest"]["schema"]["columns"][0]["name"] = json!("num_affected_rows");
+        }
+        if mode == "decode" {
+            terminal["result"]["arrow_batches"][0]["batch"] = json!("!");
+        }
         if closed {
             terminal["status"]["state"] = json!("CLOSED");
         }
@@ -1225,7 +1223,11 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
             execute_body(&server, terminal).await;
         }
         let mut statement = session.statement();
-        statement.spec().sql("SELECT 42");
+        statement.spec().sql(if mode == "dml" {
+            "UPDATE t SET x=42"
+        } else {
+            "SELECT 42"
+        });
         let owner = statement.submit().await.unwrap();
         let early = owner.reader().unwrap();
         if mode != "concurrent" {
@@ -1234,7 +1236,8 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
                 StatementStatus::Succeeded | StatementStatus::Closed
             ));
         }
-        let mut stream = if mode == "concurrent" {
+        assert_eq!(owner.num_modified_rows(), None);
+        let result = if mode == "concurrent" {
             let (first, second) = tokio::join!(owner.fetch_result(), early.await_result());
             assert!(second
                 .err()
@@ -1246,11 +1249,15 @@ async fn apc_result_is_take_once_across_owner_and_derived_readers() {
             early.await_result().await
         } else {
             owner.fetch_result().await
+        };
+        assert_eq!(owner.num_modified_rows(), (mode == "dml").then_some(42));
+        if mode == "decode" {
+            assert_eq!(result.err().unwrap().sql_state.as_deref(), Some("HY000"));
+        } else {
+            let mut stream = result.unwrap();
+            assert_eq!(values(&mut stream).await, vec![Some(42)]);
+            assert!(stream.next_batch().await.unwrap().is_none());
         }
-        .unwrap();
-        assert_eq!(values(&mut stream).await, vec![Some(42)]);
-        assert!(stream.next_batch().await.unwrap().is_none());
-        drop(stream);
         let late = owner.reader().unwrap();
         for result in [
             owner.await_result().await,
