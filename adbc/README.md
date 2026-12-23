@@ -74,8 +74,16 @@ cancellation, Arrow result streaming, and ADBC metadata operations such as
 `GetInfo`, `GetObjects`, and table schema discovery. It also supports an
 optional C interface and native Rust asynchronous submission and polling.
 
-Transactions, partitioned execution, statistics, and progress reporting are
-not currently implemented.
+Transaction control is opt-in through
+`adbc.databricks.ignore_transactions="false"` (default: `"true"`). Disabling
+autocommit under the default policy returns `NotImplemented`; `commit()` and
+`rollback()` with autocommit enabled (the initial state) return `InvalidState`
+under either policy.
+Connection cancellation does not interrupt `commit()`, `rollback()`, or changes
+to autocommit.
+
+Partitioned execution, statistics, and progress reporting are not currently
+implemented.
 
 ## Volume file operations
 

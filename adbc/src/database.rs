@@ -119,12 +119,11 @@ impl Database {
                 resolved.warehouse_id.as_deref().unwrap_or_default(),
             ))
         };
-        if resolved.catalog.is_some() || resolved.schema.is_some() {
-            let mut defaults = kernel::DefaultOpts::default();
-            defaults.catalog.clone_from(&resolved.catalog);
-            defaults.schema.clone_from(&resolved.schema);
-            builder = builder.defaults(defaults);
-        }
+        let mut defaults = kernel::DefaultOpts::default();
+        defaults.catalog = resolved.catalog;
+        defaults.schema = resolved.schema;
+        defaults.ignore_transactions = resolved.ignore_transactions;
+        builder = builder.defaults(defaults);
         let runtime = self.runtime()?;
         let session = runtime
             .block_on_safe(builder.open())
