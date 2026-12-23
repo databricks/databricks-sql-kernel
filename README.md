@@ -66,8 +66,10 @@ Keywords ignore case; concrete, nonempty identifiers retain case.
 Malformed paths, trailing slashes, extra segments, queries, fragments, and
 legacy `cliservice` placeholders fail with `HY009`.
 
-Unbound direct, prepared, and async SQL support complete Arrow results.
-Parameters/native arrays, remote catalogs, and `COLUMN_BASED_SET` fail with `HYC00`.
+Unbound direct, prepared, and async SQL support complete Arrow results, and remote
+catalog APIs accept Arrow results (`ARROW_STREAM` for native metadata,
+`ARROW_BATCH` for metadata run as SQL). Parameters/native arrays and
+`COLUMN_BASED_SET` responses still fail with `HYC00`.
 APC results are take-once; a second read fails.
 
 `Session::is_all_purpose_cluster` identifies an open session's target without I/O.

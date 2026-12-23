@@ -766,7 +766,7 @@ impl SeaRestTransport {
             .create_reader(&response.statement_id, response, session_attribution)
             .await
         {
-            Ok(r) => r,
+            Ok((reader, _)) => reader,
             Err(_) => return,
         };
         let mut stream = match crate::result_stream::ResultStream::from_reader(reader).await {
@@ -976,17 +976,12 @@ impl SeaRestTransport {
                 .message("APC native parameter arrays are not supported")
                 .with_sql_state("HYC00"));
         }
-        if self.is_all_purpose_cluster() {
-            if metadata_operation.is_some() {
-                return Err(Error::not_implemented()
-                    .message("APC remote catalogs are not supported")
-                    .with_sql_state("HYC00"));
-            }
-            if !scalar.parameters.is_empty() || !params.parameter_sets.is_empty() {
-                return Err(Error::not_implemented()
-                    .message("APC bound parameters and native arrays are not supported")
-                    .with_sql_state("HYC00"));
-            }
+        if self.is_all_purpose_cluster()
+            && (!scalar.parameters.is_empty() || !params.parameter_sets.is_empty())
+        {
+            return Err(Error::not_implemented()
+                .message("APC bound parameters and native arrays are not supported")
+                .with_sql_state("HYC00"));
         }
         let url = format!("{}/statements", self.base_url());
 
@@ -1014,7 +1009,9 @@ impl SeaRestTransport {
             catalog: scalar.catalog.clone(),
             schema: scalar.schema.clone(),
             disposition: "INLINE_OR_EXTERNAL_LINKS".to_string(),
-            format: if self.is_all_purpose_cluster() {
+            format: if self.is_all_purpose_cluster()
+                && !metadata_operation.is_some_and(MetadataOperation::supports_thrift_native)
+            {
                 "ARROW_BATCH"
             } else {
                 "ARROW_STREAM"
@@ -1372,7 +1369,7 @@ impl SeaRestTransport {
         // The post-processor also handles the optional complex-types-as-JSON
         // rewrite in the same pass and can eagerly download CloudFetch chunk 0
         // to extract its schema.
-        let reader = reader_factory
+        let (reader, manifest) = reader_factory
             .create_reader(
                 &response.statement_id,
                 &response,
@@ -1389,7 +1386,7 @@ impl SeaRestTransport {
         Ok(ExecuteResult {
             statement_id: response.statement_id,
             reader,
-            manifest: response.manifest,
+            manifest,
             telemetry_result_format,
             telemetry_is_compressed,
             status: response.status,
@@ -1919,7 +1916,7 @@ impl Transport for SeaRestTransport {
             // reader from the inline result (no extra GetStatementResult).
             StatementOutcome::Done(r) => {
                 let reader_factory = self.reader_factory()?;
-                let reader = match reader_factory
+                let (reader, manifest) = match reader_factory
                     .create_reader(&r.statement_id, &r, SessionAttribution::Current)
                     .await
                 {
@@ -1935,7 +1932,7 @@ impl Transport for SeaRestTransport {
                 Ok(DirectOutcome::Completed(ExecuteResult {
                     statement_id: r.statement_id,
                     reader,
-                    manifest: r.manifest,
+                    manifest,
                     telemetry_result_format,
                     telemetry_is_compressed,
                     status: r.status,
@@ -1961,7 +1958,7 @@ impl Transport for SeaRestTransport {
         match Self::terminal_outcome(response) {
             StatementOutcome::Done(r) => {
                 let reader_factory = self.reader_factory()?;
-                let reader = reader_factory
+                let (reader, manifest) = reader_factory
                     .create_reader(&r.statement_id, &r, session_attribution)
                     .await?;
                 let telemetry_result_format = Self::telemetry_result_format(&r);
@@ -1969,7 +1966,7 @@ impl Transport for SeaRestTransport {
                 Ok(Some(ExecuteResult {
                     statement_id: r.statement_id,
                     reader,
-                    manifest: r.manifest,
+                    manifest,
                     telemetry_result_format,
                     telemetry_is_compressed,
                     status: r.status,

@@ -19,9 +19,8 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use databricks_sql_kernel::{
-    AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, HttpConfig, Identifier,
-    LikePattern, ResultBatch, ResultConfig, ResultStream, Session, Statement, StatementStatus,
-    TypedValue,
+    AuthConfig, ConnectionConfig, ErrorCode, ExecutedStatementHandle, HttpConfig, LikePattern,
+    ResultBatch, ResultConfig, ResultStream, Session, Statement, StatementStatus, TypedValue,
 };
 use serde_json::{json, Value};
 use std::io::Write;
@@ -1087,7 +1086,7 @@ async fn rejected_apc_payload_closes_the_opened_statement() {
 }
 
 #[tokio::test]
-async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
+async fn bindings_reject_and_local_metadata_stays_local() {
     let server = server().await;
     let session = open(&server, true).await;
     for native in [false, true] {
@@ -1111,39 +1110,6 @@ async fn bindings_and_catalogs_reject_before_any_statement_dispatch() {
         }
     }
     let metadata = session.metadata();
-    let remote_calls = [
-        metadata.list_catalogs().await,
-        metadata
-            .primary_keys(None, None, Identifier::new("t").unwrap())
-            .await,
-        metadata.functions(None, None, None).await,
-        metadata.list_schemas(None, None).await,
-        metadata.list_tables(None, None, None, None).await,
-        metadata.list_columns(None, None, None, None).await,
-        metadata.procedures(None, None, None).await,
-        metadata.procedure_columns(None, None, None, None).await,
-        metadata
-            .foreign_keys(
-                None,
-                None,
-                None,
-                Some(Identifier::new("catalog").unwrap()),
-                Some(Identifier::new("schema").unwrap()),
-                Some(Identifier::new("table").unwrap()),
-            )
-            .await,
-        // Key path without a namespace lookup.
-        metadata
-            .primary_keys(
-                Some(Identifier::new("catalog").unwrap()),
-                Some(Identifier::new("schema").unwrap()),
-                Identifier::new("table").unwrap(),
-            )
-            .await,
-    ];
-    for result in remote_calls {
-        assert_eq!(result.err().unwrap().sql_state.as_deref(), Some("HYC00"));
-    }
     let mut local_types = metadata.type_info().await.unwrap();
     assert!(local_types.next_batch().await.unwrap().is_some());
     let mut local_tables = metadata.table_types().await.unwrap();
