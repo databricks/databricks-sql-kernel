@@ -115,12 +115,15 @@ impl ResultReaderFactory {
     /// to the wrapped reader's schema. Both sites share the same helper,
     /// so the metadata-attachment behaviour is consistent across the
     /// two surfaces.
+    ///
+    /// Return the merged manifest too: metadata shaping needs the native-result
+    /// marker even when it arrives only with the first targeted fetch.
     pub(crate) async fn create_reader(
         &self,
         statement_id: &str,
         response: &ExecuteResponse,
         session_attribution: SessionAttribution,
-    ) -> Result<Box<dyn ResultReader + Send>> {
+    ) -> Result<(Box<dyn ResultReader + Send>, Option<ResultManifest>)> {
         let transport = self.transport()?;
         let fetched = if transport.is_all_purpose_cluster() {
             let schema = Self::apc_arrow_schema(response.manifest.as_ref())?;
@@ -169,14 +172,13 @@ impl ResultReaderFactory {
         };
         let response = fetched.as_ref().unwrap_or(response);
         let inner = self.create_inner_reader(statement_id, response, session_attribution)?;
-        Ok(Box::new(
-            ResultPostProcessor::new(
-                inner,
-                response.manifest.as_ref(),
-                self.post_process_options.clone(),
-            )
-            .await?,
-        ))
+        let reader = ResultPostProcessor::new(
+            inner,
+            response.manifest.as_ref(),
+            self.post_process_options.clone(),
+        )
+        .await?;
+        Ok((Box::new(reader), response.manifest.clone()))
     }
 
     /// Pick the right concrete reader for `response`: CloudFetch,
@@ -841,6 +843,9 @@ fn merge_page_manifest(retained: &mut Option<ResultManifest>, page: Option<Resul
         }
         page.arrow_schema = page.arrow_schema.or(previous.arrow_schema);
         page.result_compression = page.result_compression.or(previous.result_compression);
+        page.is_native_metadata_result = page
+            .is_native_metadata_result
+            .or(previous.is_native_metadata_result);
     }
     *retained = Some(page);
 }
