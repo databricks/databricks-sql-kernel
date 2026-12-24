@@ -1120,6 +1120,21 @@ mod tests {
     }
 
     #[test]
+    fn apc_connection_paths_keep_shared_target_and_privacy() {
+        let mut options = base();
+        options.http_path = "/o/123/cluster-1".into();
+        let connection = build_connection(&options).unwrap();
+        assert!(connection.warehouse_id.is_empty());
+        assert_eq!(connection.org_id.as_deref(), Some("123"));
+
+        options.http_path = "/o/123/sensitive/extra".into();
+        let error = build_connection(&options).unwrap_err();
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        assert!(error.reason.contains("HY009"));
+        assert!(!error.reason.contains("sensitive"));
+    }
+
+    #[test]
     fn enable_geospatial_support_maps_to_kernel_representation() {
         assert_eq!(
             geospatial_result_representation(None),
