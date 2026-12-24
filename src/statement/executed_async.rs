@@ -121,20 +121,23 @@ impl StatementStatus {
         }
     }
 
-    /// Map a SEA `ExecuteResponse` to its public kernel status. The
+    /// Map a SEA status and statement identity to the public kernel status. The
     /// `Failed` arm preserves the same structured error
     /// `Transport::execute_statement`'s sync polling produces, so
     /// callers get identical `sql_state` / `error_code` /
     /// `query_id` regardless of which path surfaced the failure.
-    pub(crate) fn from_sea_response(response: &ExecuteResponse) -> Self {
-        match response.status.state {
+    pub(crate) fn from_sea_status(
+        status: &crate::types::sea::StatementStatus,
+        statement_id: &str,
+    ) -> Self {
+        match status.state {
             StatementState::Pending => StatementStatus::Pending,
             StatementState::Running => StatementStatus::Running,
             StatementState::Succeeded => StatementStatus::Succeeded,
             StatementState::Canceled => StatementStatus::Cancelled,
             StatementState::Closed => StatementStatus::Closed,
             StatementState::Failed => {
-                let service_error = response.status.error.as_ref();
+                let service_error = status.error.as_ref();
                 let error_msg = service_error
                     .and_then(|e| e.message.clone())
                     .unwrap_or_else(|| "Unknown error".to_string());
@@ -144,9 +147,8 @@ impl StatementStatus {
                 // `BAD_REQUEST` is overloaded across genuine SQL errors.
                 let mut error = Error::sql_error()
                     .message(&error_msg)
-                    .with_query_id(&response.statement_id);
-                if let Some(s) = crate::kernel_error::extract_sqlstate_from_status(&response.status)
-                {
+                    .with_query_id(statement_id);
+                if let Some(s) = crate::kernel_error::extract_sqlstate_from_status(status) {
                     error = error.with_sql_state(s);
                 }
                 if let Some(err) = service_error {
@@ -161,10 +163,7 @@ impl StatementStatus {
                 // set Thrift's `TGetOperationStatusResp` exposed on
                 // failed operations, regardless of which kernel handle
                 // surfaced the failure.
-                StatementStatus::Failed(crate::kernel_error::carry_extended_status(
-                    error,
-                    &response.status,
-                ))
+                StatementStatus::Failed(crate::kernel_error::carry_extended_status(error, status))
             }
         }
     }
@@ -221,8 +220,10 @@ pub struct ExecutedAsyncStatement {
     /// don't `.await` and the poll loop releases the lock before
     /// every network round-trip.
     latest_status: Arc<std::sync::Mutex<crate::types::sea::StatementStatus>>,
-    /// Take-once ownership avoids retaining raw payloads after reader construction.
-    pending_result: std::sync::Mutex<Option<ExecuteResponse>>,
+    /// Take-once response ownership; APC shares the slot and read claim with derived readers.
+    pending_result: Arc<std::sync::Mutex<Option<ExecuteResponse>>>,
+    apc_result_read: Arc<AtomicBool>,
+    apc_result_gate: Arc<tokio::sync::Mutex<()>>,
     parameter_set_count: usize,
     statement_telemetry: StatementTelemetry,
     /// Set once result materialisation hands success finalization to
@@ -247,7 +248,7 @@ pub struct ExecutedAsyncStatement {
     /// deadline, instead of masking it with a `Timeout`/`HYT00` and
     /// firing a wasted cancel+close against an already-finished
     /// statement.
-    terminal_observed: AtomicBool,
+    terminal_observed: Arc<AtomicBool>,
     volume: Option<Arc<crate::volume::VolumeState>>,
 }
 
@@ -336,16 +337,29 @@ impl ExecutedAsyncStatement {
             owning: true,
             session_attribution: SessionAttribution::Current,
             latest_status: Arc::new(std::sync::Mutex::new(initial_status)),
-            pending_result: std::sync::Mutex::new(None),
+            pending_result: Arc::new(std::sync::Mutex::new(None)),
+            apc_result_read: Arc::new(AtomicBool::new(false)),
+            apc_result_gate: Arc::new(tokio::sync::Mutex::new(())),
             parameter_set_count: 0,
             statement_telemetry,
             result_stream_owns_success_telemetry: AtomicBool::new(false),
             client_deadline,
             poll_timeout_disabled,
             client_timeout_expired: AtomicBool::new(false),
-            terminal_observed: AtomicBool::new(initial_terminal),
+            terminal_observed: Arc::new(AtomicBool::new(initial_terminal)),
             volume: None,
         }
+    }
+
+    pub(crate) fn with_initial_response(self, response: ExecuteResponse) -> Self {
+        if self.session.transport().is_all_purpose_cluster() && response.status.state.is_terminal()
+        {
+            if response.status.state == StatementState::Closed {
+                self.closed.store(true, Ordering::Release);
+            }
+            *self.pending_result.lock().unwrap() = Some(response);
+        }
+        self
     }
 
     pub(crate) fn with_parameter_set_count(mut self, count: usize) -> Self {
@@ -414,19 +428,22 @@ impl ExecutedAsyncStatement {
             owning: false,
             session_attribution,
             latest_status: Arc::new(std::sync::Mutex::new(initial_status)),
-            pending_result: std::sync::Mutex::new(None),
+            pending_result: Arc::new(std::sync::Mutex::new(None)),
+            apc_result_read: Arc::new(AtomicBool::new(false)),
+            apc_result_gate: Arc::new(tokio::sync::Mutex::new(())),
             parameter_set_count: 0,
             statement_telemetry: StatementTelemetry::noop(),
             result_stream_owns_success_telemetry: AtomicBool::new(false),
             client_deadline: None,
             poll_timeout_disabled: false,
             client_timeout_expired: AtomicBool::new(false),
-            terminal_observed: AtomicBool::new(initial_terminal),
+            terminal_observed: Arc::new(AtomicBool::new(initial_terminal)),
             volume: None,
         }
     }
 
-    /// Create an independent [`AsyncStatementReader`] without a server request.
+    /// Create an [`AsyncStatementReader`] without a server request.
+    /// APC result consumption is take-once across this owner and all derived readers.
     pub fn reader(&self) -> Result<AsyncStatementReader> {
         self.valid.check()?;
         self.check_owner_available()?;
@@ -435,18 +452,24 @@ impl ExecutedAsyncStatement {
             .lock()
             .map_err(|error| Error::internal().message(format!("Statement status lock: {error}")))?
             .clone();
-        Ok(AsyncStatementReader {
-            inner: Self::new_read_only(
-                Arc::clone(&self.session),
-                self.statement_id.clone(),
-                self.valid.clone(),
-                Arc::clone(&self.owner_released),
-                self.session_attribution,
-                status,
-            )
-            .with_parameter_set_count(self.parameter_set_count)
-            .with_volume(self.volume.clone()),
-        })
+        let mut inner = Self::new_read_only(
+            Arc::clone(&self.session),
+            self.statement_id.clone(),
+            self.valid.clone(),
+            Arc::clone(&self.owner_released),
+            self.session_attribution,
+            status,
+        )
+        .with_parameter_set_count(self.parameter_set_count)
+        .with_volume(self.volume.clone());
+        if self.session.transport().is_all_purpose_cluster() {
+            inner.pending_result = Arc::clone(&self.pending_result);
+            inner.apc_result_read = Arc::clone(&self.apc_result_read);
+            inner.apc_result_gate = Arc::clone(&self.apc_result_gate);
+            inner.latest_status = Arc::clone(&self.latest_status);
+            inner.terminal_observed = Arc::clone(&self.terminal_observed);
+        }
+        Ok(AsyncStatementReader { inner })
     }
 
     fn check_owner_available(&self) -> Result<()> {
@@ -556,6 +579,12 @@ impl ExecutedAsyncStatement {
     ) {
         // Payload before metadata keeps concurrent publications from mixing observations.
         let pending = self.pending_result.lock().ok();
+        if self.session.transport().is_all_purpose_cluster()
+            && self.terminal_observed.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let terminal = fresh.state.is_terminal();
         if let Ok(mut guard) = self.latest_status.lock() {
             // The transport never derives a batch count; keep the one this handle read from the result.
             if self.parameter_set_count != 0 {
@@ -570,6 +599,9 @@ impl ExecutedAsyncStatement {
                     StatementState::Succeeded | StatementState::Closed
                 ) && !self.owner_released.load(Ordering::Acquire)
             });
+        }
+        if terminal {
+            self.terminal_observed.store(true, Ordering::Release);
         }
     }
 
@@ -634,6 +666,57 @@ impl ExecutedAsyncStatement {
         }
     }
 
+    fn apc_terminal_status(&self) -> Option<StatementStatus> {
+        if !self.session.transport().is_all_purpose_cluster()
+            || !self.terminal_observed.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let latest = self.latest_status.lock().ok()?;
+        let status = StatementStatus::from_sea_status(&latest, &self.statement_id);
+        match &status {
+            StatementStatus::Failed(error) => self.statement_telemetry.finalize(Some(error)),
+            StatementStatus::Cancelled => {
+                self.statement_telemetry
+                    .finalize(Some(&self.cancelled_error(&latest)));
+            }
+            _ => {}
+        }
+        Some(status)
+    }
+
+    async fn lock_apc_result(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.session.transport().is_all_purpose_cluster() {
+            Some(self.apc_result_gate.lock().await)
+        } else {
+            None
+        }
+    }
+
+    fn check_apc_result_unread(&self) -> Result<()> {
+        if self.session.transport().is_all_purpose_cluster()
+            && self.apc_result_read.load(Ordering::Acquire)
+        {
+            return Err(self.apc_already_read_error());
+        }
+        Ok(())
+    }
+
+    // Called under the APC gate: a malformed response may already have consumed rows.
+    fn record_apc_response_error(&self, error: &Error) {
+        if self.session.transport().is_all_purpose_cluster()
+            && error.code == crate::ErrorCode::DataLoss
+        {
+            self.apc_result_read.store(true, Ordering::Release);
+        }
+    }
+
+    fn apc_already_read_error(&self) -> Error {
+        Error::invalid_state()
+            .message("APC result was already read; results are take-once across the owner and its readers")
+            .with_query_id(&self.statement_id)
+    }
+
     /// One-shot status check. Non-blocking. Issues a single
     /// GetStatementStatus RPC. Returns `Err(InvalidStatementHandle)`
     /// locally — without hitting the wire — if the parent `Statement`
@@ -645,9 +728,16 @@ impl ExecutedAsyncStatement {
     /// readers or attached handles to release their saved payload.
     pub async fn status(&self) -> Result<StatementStatus> {
         let span = self.session.log_span().clone();
+        let _gate = self.lock_apc_result().await;
         let result = async {
             self.check_read_validity()?;
-            self.clear_pending_result();
+            if let Some(status) = self.apc_terminal_status() {
+                return Ok(status);
+            }
+            self.check_apc_result_unread()?;
+            if !self.session.transport().is_all_purpose_cluster() {
+                self.clear_pending_result();
+            }
             // The client deadline governs only the pre-terminal window
             // ("initial submit through observed terminal status"). Once
             // this handle has observed a terminal state, `status()`
@@ -689,13 +779,7 @@ impl ExecutedAsyncStatement {
             self.check_read_validity()?;
             self.statement_telemetry
                 .record_poll(status_started.elapsed());
-            // Latch the terminal observation so subsequent `status()`
-            // calls stop enforcing the client deadline against this
-            // already-finished statement.
-            if response.status.state.is_terminal() {
-                self.terminal_observed.store(true, Ordering::Release);
-            }
-            let status = StatementStatus::from_sea_response(&response);
+            let status = StatementStatus::from_sea_status(&response.status, &response.statement_id);
             if enforce_deadline
                 && matches!(status, StatementStatus::Pending | StatementStatus::Running)
                 && self
@@ -736,6 +820,7 @@ impl ExecutedAsyncStatement {
         .instrument(span)
         .await;
         if let Err(error) = &result {
+            self.record_apc_response_error(error);
             self.clear_pending_result();
             self.statement_telemetry.finalize(Some(error));
         }
@@ -761,8 +846,10 @@ impl ExecutedAsyncStatement {
     /// server-side cancel; attached read-only handles do not cancel.
     pub async fn await_result(&self) -> Result<ResultStream> {
         let span = self.session.log_span().clone();
+        let mut gate = self.lock_apc_result().await;
         let result = async {
             self.check_read_validity()?;
+            self.check_apc_result_unread()?;
             if let Some(response) = self.take_pending_result() {
                 return self.materialise_result(response).await;
             }
@@ -793,6 +880,22 @@ impl ExecutedAsyncStatement {
 
             loop {
                 self.check_read_validity()?;
+                // Another reader may have completed while this poll released the gate.
+                if let Some(status) = self.apc_terminal_status() {
+                    if let Some(g) = cancel_guard.take() {
+                        g.defuse();
+                    }
+                    match status {
+                        StatementStatus::Failed(error) => return Err(error),
+                        StatementStatus::Cancelled => return Err(self.cancelled_error_from_cache()),
+                        _ => {}
+                    }
+                    self.check_apc_result_unread()?;
+                    if let Some(response) = self.take_pending_result() {
+                        return self.materialise_result(response).await;
+                    }
+                }
+                self.check_apc_result_unread()?;
                 // The client deadline governs only the pre-terminal
                 // window. Once this handle has observed a terminal state
                 // (here or via a prior `status()` / initial-submit
@@ -849,13 +952,7 @@ impl ExecutedAsyncStatement {
                 // accessors reflect THIS poll's observation — not the
                 // initial-submit snapshot that's now stale by minutes.
                 self.record_latest_status(response.status.clone(), None);
-                // Latch the terminal observation so a later `status()`
-                // call stops enforcing the client deadline against this
-                // already-finished statement.
-                if response.status.state.is_terminal() {
-                    self.terminal_observed.store(true, Ordering::Release);
-                }
-                match StatementStatus::from_sea_response(&response) {
+                match StatementStatus::from_sea_status(&response.status, &response.statement_id) {
                     StatementStatus::Succeeded | StatementStatus::Closed => {
                         if let Some(g) = cancel_guard.take() {
                             g.defuse();
@@ -909,7 +1006,9 @@ impl ExecutedAsyncStatement {
                                 ))
                                 .with_query_id(&self.statement_id));
                         }
+                        drop(gate.take());
                         tokio::time::sleep(cfg.poll_interval).await;
+                        gate = self.lock_apc_result().await;
                     }
                 }
             }
@@ -917,6 +1016,7 @@ impl ExecutedAsyncStatement {
         .instrument(span)
         .await;
         if let Err(error) = &result {
+            self.record_apc_response_error(error);
             self.clear_pending_result();
             self.statement_telemetry.finalize(Some(error));
         }
@@ -931,12 +1031,22 @@ impl ExecutedAsyncStatement {
     /// when the caller has already confirmed completion themselves.
     pub async fn fetch_result(&self) -> Result<ResultStream> {
         let span = self.session.log_span().clone();
+        let _gate = self.lock_apc_result().await;
         let result = async {
             self.check_read_validity()?;
+            self.check_apc_result_unread()?;
             let response = match self.take_pending_result() {
                 Some(response) => response,
                 None => {
-                    self.clear_pending_result();
+                    if let Some(status) = self.apc_terminal_status() {
+                        match status {
+                            StatementStatus::Failed(error) => return Err(error),
+                            StatementStatus::Cancelled => {
+                                return Err(self.cancelled_error_from_cache())
+                            }
+                            _ => {}
+                        }
+                    }
                     let response = self
                         .session
                         .transport()
@@ -944,6 +1054,9 @@ impl ExecutedAsyncStatement {
                         .await?;
                     self.check_read_validity()?;
                     self.clear_pending_result();
+                    if self.session.transport().is_all_purpose_cluster() {
+                        self.record_latest_status(response.status.clone(), None);
+                    }
                     response
                 }
             };
@@ -952,6 +1065,7 @@ impl ExecutedAsyncStatement {
         .instrument(span)
         .await;
         if let Err(error) = &result {
+            self.record_apc_response_error(error);
             self.clear_pending_result();
             self.statement_telemetry.finalize(Some(error));
         }
@@ -993,11 +1107,15 @@ impl ExecutedAsyncStatement {
             StatementState::Running => "Running",
             _ => "non-terminal",
         };
-        let completed_batch = self.parameter_set_count != 0
-            && matches!(
-                response.status.state,
-                StatementState::Succeeded | StatementState::Closed
-            );
+        let succeeded = matches!(
+            response.status.state,
+            StatementState::Succeeded | StatementState::Closed
+        );
+        if succeeded && self.session.transport().is_all_purpose_cluster() {
+            // Claim under the APC gate before awaiting.
+            self.apc_result_read.store(true, Ordering::Release);
+        }
+        let completed_batch = self.parameter_set_count != 0 && succeeded;
         // Result reading can fail after a batch commits; retrying could duplicate rows.
         let batch_error = |error: Error| {
             if completed_batch {
@@ -1084,7 +1202,8 @@ impl ExecutedAsyncStatement {
 ///
 /// Session attribution is inherited from the source handle, including unknown
 /// attribution for ID-only attachments. The reader shares parent-statement
-/// invalidation but has independent status and result state. It does not inherit
+/// invalidation. Warehouse readers have independent result consumption; APC results
+/// are take-once across the owner and its derived readers. It does not inherit
 /// the execution deadline or emit execution telemetry. Dropping a reader never
 /// cancels or closes the statement; the owner controls its server lifetime.
 /// Derived readers become invalid when the owner closes, drops, or starts timeout cleanup.
@@ -1405,6 +1524,143 @@ impl Drop for ExecutedAsyncStatement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cached_apc_terminal_status_finalizes_error_telemetry_once() {
+        use crate::telemetry::test_support::CapturingTelemetryExporter;
+        use crate::{AuthConfig, ConnectionConfig, Session, TelemetryConfig};
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (state, error_name, sleeping) in [
+            ("FAILED", "SqlError", false),
+            ("CANCELED", "Cancelled", false),
+            ("FAILED", "SqlError", true),
+            ("CANCELED", "Cancelled", true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/sessions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"session_id":"telemetry-session"})),
+                )
+                .mount(&server)
+                .await;
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            Mock::given(|r: &wiremock::Request| {
+                matches!(r.method.as_str(), "POST" | "GET")
+                    && r.url.path().starts_with("/api/2.0/sql/statements")
+            })
+            .respond_with(move |_: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "statement_id": "terminal-error",
+                    "status": {
+                        "state": if sleeping && calls.fetch_add(1, Ordering::Relaxed) < 2 { "RUNNING" } else { state },
+                        "sql_state": "42000", "error": {"message": "server failure"}
+                    }
+                }))
+            })
+            .expect(if sleeping { 3 } else { 1 })
+            .mount(&server)
+            .await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            let exporter = CapturingTelemetryExporter::default();
+            let session = Session::builder()
+                .connection(
+                    ConnectionConfig::from_http_path(server.uri(), "/o/123/cluster-1").unwrap(),
+                )
+                .auth(AuthConfig::Pat {
+                    token: "test-token".into(),
+                    identity_federation_client_id: None,
+                })
+                .telemetry(TelemetryConfig {
+                    enabled: Some(true),
+                    batch_size: 1,
+                    flush_interval: Duration::from_millis(10),
+                    exporter: Some(Arc::new(exporter.clone())),
+                    ..TelemetryConfig::default()
+                })
+                .open()
+                .await
+                .unwrap();
+            let mut statement = session.statement();
+            statement.spec().sql("SELECT missing_column");
+            let executed = statement.submit().await.unwrap();
+            let mut waiter = Box::pin(executed.await_result());
+            if sleeping {
+                // RUNNING releases the gate to sleep.
+                tokio::select! {
+                    biased;
+                    _ = &mut waiter => panic!("waiter must sleep after RUNNING"),
+                    _ = executed.apc_result_gate.lock() => {}
+                }
+                executed.reader().unwrap().status().await.unwrap();
+            }
+            for _ in 0..2 {
+                let status = executed.status().await.unwrap();
+                assert!(matches!(
+                    (state, status),
+                    ("FAILED", StatementStatus::Failed(_))
+                        | ("CANCELED", StatementStatus::Cancelled)
+                ));
+            }
+            for result in [executed.fetch_result().await, waiter.await] {
+                let error = result
+                    .err()
+                    .expect("terminal failure must not become an empty result");
+                assert_eq!(error.code.slug(), error_name);
+                if state == "FAILED" {
+                    assert_eq!(error.sql_state.as_deref(), Some("42000"));
+                }
+            }
+            let events = || {
+                exporter
+                    .requests()
+                    .into_iter()
+                    .flat_map(|r| r.proto_logs)
+                    .map(|log| serde_json::from_str::<serde_json::Value>(&log).unwrap())
+                    .filter(|log| {
+                        log["entry"]["sql_driver_log"]["sql_operation"]["operation_detail"]
+                            ["operation_type"]
+                            == "EXECUTE_STATEMENT_ASYNC"
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // Observe finalization while the owner remains open: close/drop must not supply it.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while events().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("cached terminal status must export an error event before owner close");
+            executed.close().await.unwrap();
+            drop(executed);
+            statement.close().await.unwrap();
+            session.close().await.unwrap();
+            let captured = events();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(
+                captured[0]["entry"]["sql_driver_log"]["error_info"]["error_name"].as_str(),
+                Some(error_name)
+            );
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.method.as_str() == "GET")
+                    .count(),
+                if sleeping { 2 } else { 0 }
+            );
+            assert!(!requests.iter().any(|r| r.url.path().ends_with("/cancel")));
+        }
+    }
 
     #[test]
     fn status_as_str_covers_all_variants() {

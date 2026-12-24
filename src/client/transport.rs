@@ -192,6 +192,7 @@ pub(crate) struct ExecuteResultData {
     /// Inline Arrow IPC data (decoded from base64).
     /// Present when server returns inline results instead of CloudFetch.
     pub(crate) inline_arrow_data: Option<Vec<u8>>,
+    pub(crate) inline_arrow_batches: Option<Vec<crate::types::sea::NativeArrowBatch>>,
     /// Per-chunk metadata for the inline-Arrow streaming path. Only
     /// meaningful when `inline_arrow_data` is `Some(_)`. The
     /// `inline_next_chunk_index` field is the signal: `Some(N)` →
@@ -204,6 +205,20 @@ pub(crate) struct ExecuteResultData {
     pub(crate) inline_next_chunk_index: Option<i64>,
 }
 
+impl ExecuteResultData {
+    pub(crate) fn has_payload(&self) -> bool {
+        self.inline_arrow_data.is_some()
+            || self
+                .inline_arrow_batches
+                .as_ref()
+                .is_some_and(|b| !b.is_empty())
+            || self
+                .external_links
+                .as_ref()
+                .is_some_and(|links| !links.is_empty())
+    }
+}
+
 impl ExecuteResponse {
     /// Whether this response carries its entire result inline, so reading it
     /// needs no further requests.
@@ -211,7 +226,13 @@ impl ExecuteResponse {
         self.result.as_ref().is_some_and(|result| {
             let links = result.external_links.as_deref().unwrap_or_default();
             let inline = result.inline_arrow_data.as_deref().unwrap_or_default();
-            links.is_empty() && !inline.is_empty() && result.inline_next_chunk_index.is_none()
+            links.is_empty()
+                && (!inline.is_empty()
+                    || result
+                        .inline_arrow_batches
+                        .as_ref()
+                        .is_some_and(|b| !b.is_empty()))
+                && result.inline_next_chunk_index.is_none()
         })
     }
 }
@@ -300,6 +321,10 @@ impl ChunkLinkFetchResult {
 /// the kernel constructs the appropriate concrete impl internally.
 #[async_trait]
 pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
+    fn is_all_purpose_cluster(&self) -> bool {
+        false
+    }
+
     // --- Session Management ---
 
     /// Create a new session with the given catalog/schema context.
@@ -395,6 +420,18 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
     ) -> Result<ExecuteResponse>;
 
     // --- Result Fetching (CloudFetch) ---
+
+    /// Fetch APC result data without assuming inline or external delivery.
+    async fn apc_result_page(
+        &self,
+        _statement_id: &str,
+        _chunk_index: i64,
+        _row_offset: i64,
+        _session_attribution: SessionAttribution,
+    ) -> Result<(Option<ResultManifest>, ExecuteResultData)> {
+        Err(crate::kernel_error::Error::not_implemented()
+            .message("transport does not support APC result pages"))
+    }
 
     /// Fetch chunk links for CloudFetch.
     ///

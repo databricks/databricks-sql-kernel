@@ -45,6 +45,7 @@ async fn open_session_against(server: &MockServer) -> databricks_sql_kernel::Res
         .http(http)
         .open()
         .await
+        .inspect(|session| assert!(!session.is_all_purpose_cluster()))
 }
 
 /// Mount a single-response mock for the create-session endpoint.
@@ -233,7 +234,9 @@ async fn malformed_http_path_surfaces_at_open() {
         .await
         .expect_err("malformed http_path must fail at open()");
     assert_eq!(err.code, ErrorCode::InvalidArgument);
-    assert!(err.message.contains("/not/a/sql/path"));
+    assert!(!err.message.contains("/not/a/sql/path"));
+    assert!(err.message.contains("http_path must identify"));
+    assert_eq!(err.sql_state.as_deref(), Some("HY009"));
 }
 
 #[tokio::test]

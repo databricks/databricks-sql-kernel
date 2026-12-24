@@ -117,6 +117,23 @@ impl<'a> Read for MultiFrameLz4Reader<'a> {
     }
 }
 
+/// Decode bare batch messages through the same IPC reader as complete streams.
+/// Only the payload is compressed; the separate schema stays uncompressed.
+pub(crate) fn parse_arrow_batch(
+    schema: &[u8],
+    batch: &[u8],
+    compression: CompressionCodec,
+) -> Result<Vec<RecordBatch>> {
+    let schema = schema
+        .strip_suffix(&[255, 255, 255, 255, 0, 0, 0, 0])
+        .unwrap_or(schema);
+    let payload: Box<dyn Read + '_> = match compression {
+        CompressionCodec::None => Box::new(Cursor::new(batch)),
+        CompressionCodec::Lz4Frame => Box::new(MultiFrameLz4Reader::new(batch)),
+    };
+    read_arrow_ipc(Cursor::new(schema).chain(payload))
+}
+
 /// Parse Arrow IPC data into RecordBatches.
 ///
 /// Handles Arrow IPC streaming format bytes from either:
@@ -160,6 +177,10 @@ pub fn parse_arrow_ipc(data: &[u8], compression: CompressionCodec) -> Result<Vec
         CompressionCodec::None => Box::new(Cursor::new(data)),
     };
 
+    read_arrow_ipc(reader)
+}
+
+fn read_arrow_ipc(reader: impl Read) -> Result<Vec<RecordBatch>> {
     // Wrap in `BufReader` so the many small reads `StreamReader` issues
     // (4–8 byte continuation/length prefixes, then FlatBuffer metadata)
     // are coalesced into block-sized reads against `MultiFrameLz4Reader`

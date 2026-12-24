@@ -335,6 +335,7 @@ impl Session {
     /// then calls `Transport::create_session` to mint a session id
     /// on the server.
     pub async fn open(mut config: SessionConfig) -> Result<Session> {
+        config.connection.validate_compute_target()?;
         // Fetch the runtime handle up-front so a misconfigured
         // caller (e.g. running outside a tokio context) gets a clear
         // error instead of a panic deep in the transport setup.
@@ -464,12 +465,25 @@ impl Session {
         let sea = Arc::new(SeaRestTransport::new(
             http_client.clone(),
             host.clone(),
-            warehouse_id.clone(),
+            config.connection.compute_target(),
             transport_config,
         ));
+        // APC org routing belongs to SEA, never to signed storage requests.
+        // Keep the warehouse client and its existing header behavior unchanged.
+        let download_http_client = if config.connection.cluster_id.is_some() {
+            let mut download_config = http_client.config().clone();
+            download_config.org_id = None;
+            Arc::new(DatabricksHttpClient::with_revocation(
+                download_config,
+                build_retry_configs_for_session(&config),
+                revocation,
+            )?)
+        } else {
+            http_client.clone()
+        };
         let reader_factory = ResultReaderFactory::new(
             Arc::<SeaRestTransport>::downgrade(&sea),
-            http_client.clone(),
+            download_http_client,
             result_to_cloudfetch_config(&config.result),
             result_to_post_process_options(&config.result),
             geospatial_result_representation,
@@ -481,11 +495,16 @@ impl Session {
         let transport: Arc<dyn Transport> = sea;
 
         // 4. Mint the session on the server.
-        debug!(
-            host = %host,
-            warehouse_id = %warehouse_id,
-            "creating session"
-        );
+        if let Some(cluster_id) = &config.connection.cluster_id {
+            debug!(host = %host, cluster_id = %cluster_id,
+                org_id = ?config.connection.org_id, "creating session");
+        } else {
+            debug!(
+                host = %host,
+                warehouse_id = %warehouse_id,
+                "creating session"
+            );
+        }
 
         // The kernel synthesises no geospatial session-conf entry;
         // caller-supplied server-bound entries pass through unchanged.
@@ -568,6 +587,12 @@ impl Session {
     /// handle.
     pub fn statement(&self) -> Statement {
         Statement::new(Arc::clone(&self.inner))
+    }
+
+    /// Whether this session's frozen target is an all-purpose cluster rather
+    /// than a SQL warehouse. This is a local read with no server request.
+    pub fn is_all_purpose_cluster(&self) -> bool {
+        self.inner.config.connection.cluster_id.is_some()
     }
 
     /// Metadata operations — flat, per-method (ODBC-shaped).
@@ -819,8 +844,9 @@ impl Session {
             Ok(ExecutedAsyncStatement::new_attached(
                 Arc::clone(&self.inner),
                 statement_id,
-                response.status,
+                response.status.clone(),
             )
+            .with_initial_response(response)
             .with_volume(Some(self.inner.new_volume_state(None, None))))
         }
         .instrument(span)
@@ -914,7 +940,7 @@ pub struct SessionBuilder {
     /// Sentinel for [`SessionBuilder::http_path`] parse failures.
     /// Defers the error to `open()` so the builder API stays
     /// infallible (matching the rest of its setters).
-    parse_error: Option<String>,
+    parse_error: Option<Error>,
 }
 
 impl SessionBuilder {
@@ -949,9 +975,9 @@ impl SessionBuilder {
                 self.connection = Some(c);
                 self.parse_error = None;
             }
-            Err(_) => {
+            Err(error) => {
                 self.connection = None;
-                self.parse_error = Some(http_path.as_ref().to_owned());
+                self.parse_error = Some(error);
             }
         }
         self
@@ -1086,11 +1112,8 @@ impl SessionBuilder {
     /// (`connection`, `auth`) are missing or if a previous
     /// [`SessionBuilder::http_path`] call failed to parse.
     pub async fn open(self) -> Result<Session> {
-        if let Some(bad_path) = self.parse_error {
-            return Err(Error::invalid_argument().message(format!(
-                "http_path '{bad_path}' does not match \
-                 /sql/1.0/warehouses/{{id}} or /sql/1.0/endpoints/{{id}}"
-            )));
+        if let Some(error) = self.parse_error {
+            return Err(error);
         }
 
         let connection = self.connection.ok_or_else(|| {

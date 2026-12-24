@@ -11,6 +11,16 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Added
 
+- All-purpose cluster SEA accepts `/o/<org>/<cluster>` and
+  `/sql/protocolv1/o/<org>/<cluster>` (leading slash optional).
+  Keywords ignore case; identifiers retain case and must be concrete, nonempty
+  segments. Malformed paths, extra/trailing segments, queries, fragments, and
+  legacy `cliservice` placeholders fail with `HY009`.
+  Unbound direct, prepared, and async SQL support complete Arrow results.
+  Parameters/native arrays, remote catalogs, and `COLUMN_BASED_SET` fail with
+  `HYC00`. APC results are take-once; a second read fails.
+- `Session::is_all_purpose_cluster` identifies an open session's target without I/O.
+
 - Kerberos (`Proxy-Authorization: Negotiate`) authentication to HTTP proxies via `ProxyConfig::auth` and the C ABI setter `kernel_session_config_set_proxy_negotiate`, behind the non-default cargo feature `proxy-negotiate`. Each new proxy connection gets a fresh token.
 - Rust ADBC transaction control through
   `adbc.databricks.ignore_transactions="false"` (default: `"true"`). Disabling
@@ -35,6 +45,10 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
+- **Breaking (Rust wire types):** `ResultData` gains optional `arrow_batches`
+  (`NativeArrowBatch` elements); `CreateSessionRequest` and
+  `ExecuteStatementRequest` gain optional `backend_compute`. Existing field types
+  are unchanged.
 - Federation exchange now occurs on the first authenticated request rather than
   during preflight. Synchronous federation returns an error rather than skipping
   exchange when a current-thread runtime cannot drive it; use async headers there.

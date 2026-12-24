@@ -88,6 +88,42 @@ pub(crate) trait InlineChunkSource: Send + Sync + std::fmt::Debug {
         chunk_index: i64,
         row_offset: i64,
     ) -> Result<InlineChunkFetchResult>;
+
+    async fn get_decoded_chunk(
+        &self,
+        statement_id: &str,
+        chunk_index: i64,
+        row_offset: i64,
+        compression: CompressionCodec,
+    ) -> Result<DecodedInlineChunk> {
+        let chunk = self
+            .get_inline_chunk(statement_id, chunk_index, row_offset)
+            .await?;
+        DecodedInlineChunk::decode(chunk, compression)
+    }
+}
+
+pub(crate) struct DecodedInlineChunk {
+    pub batches: Vec<RecordBatch>,
+    pub chunk_index: i64,
+    pub row_offset: i64,
+    pub row_count: i64,
+    pub next_chunk_index: Option<i64>,
+}
+
+impl DecodedInlineChunk {
+    pub(crate) fn decode(
+        chunk: InlineChunkFetchResult,
+        compression: CompressionCodec,
+    ) -> Result<Self> {
+        Ok(Self {
+            batches: parse_arrow_ipc(&chunk.bytes, compression)?,
+            chunk_index: chunk.chunk_index,
+            row_offset: chunk.row_offset,
+            row_count: chunk.row_count,
+            next_chunk_index: chunk.next_chunk_index,
+        })
+    }
 }
 
 /// One pre-decoded inline-Arrow chunk sitting in the rolling window.
@@ -98,6 +134,7 @@ struct InlineChunkEntry {
     /// `.into_iter()` once we own the entry on the consumer side, so
     /// no shared interior mutability is needed.
     batches: Vec<RecordBatch>,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Multi-chunk inline-Arrow streaming provider.
@@ -184,6 +221,85 @@ impl ConsumerState {
 }
 
 impl InlineStreamingProvider {
+    /// Decode one APC page. Attachments are complete streams; native batches
+    /// need the physical manifest schema prefixed before IPC decoding.
+    pub(crate) fn decode_page(
+        manifest: &crate::types::sea::ResultManifest,
+        data: &crate::client::transport::ExecuteResultData,
+        chunk_index: i64,
+        row_offset: i64,
+        cursor_schema: Option<&SchemaRef>,
+    ) -> Result<DecodedInlineChunk> {
+        use crate::reader::{malformed_result, ResultReaderFactory};
+        let physical = ResultReaderFactory::apc_arrow_schema(Some(manifest))?
+            .ok_or_else(|| malformed_result("APC Arrow result is missing manifest.arrow_schema"))?;
+        let schema = cursor_schema.unwrap_or(&physical);
+        if !physical
+            .fields()
+            .iter()
+            .map(|field| field.data_type())
+            .eq(schema.fields().iter().map(|field| field.data_type()))
+        {
+            return Err(malformed_result(
+                "APC continuation changed its physical value types",
+            ));
+        }
+        let compression = CompressionCodec::from_manifest(manifest.result_compression.as_deref());
+        let (mut batches, row_count) = if let Some(bytes) = data.inline_arrow_data.as_deref() {
+            let batches = parse_arrow_ipc(bytes, compression)
+                .map_err(|_| malformed_result("invalid APC Arrow attachment"))?;
+            let rows = batches.iter().map(|batch| batch.num_rows() as i64).sum();
+            (batches, rows)
+        } else if let Some(native) = data.inline_arrow_batches.as_ref().filter(|b| !b.is_empty()) {
+            let mut batches = Vec::new();
+            let mut rows = 0_i64;
+            for native in native {
+                let payload = native
+                    .batch
+                    .as_deref()
+                    .ok_or_else(|| malformed_result("APC Arrow batch is missing batch bytes"))?;
+                let decoded = crate::reader::cloudfetch::arrow_parser::parse_arrow_batch(
+                    manifest
+                        .arrow_schema
+                        .as_deref()
+                        .expect("decoded physical schema"),
+                    payload,
+                    compression,
+                )
+                .map_err(|_| malformed_result("invalid APC Arrow batch"))?;
+                let count = native
+                    .row_count
+                    .unwrap_or_else(|| decoded.iter().map(|batch| batch.num_rows() as i64).sum());
+                rows = rows.saturating_add(count);
+                batches.extend(decoded);
+            }
+            (batches, rows)
+        } else if !data.has_payload() {
+            (Vec::new(), 0)
+        } else {
+            return Err(malformed_result(
+                "APC inline continuation returned external links",
+            ));
+        };
+        for batch in &mut batches {
+            // Positional names/metadata may differ, but physical values must
+            // fit the manifest schema consumed by the shared post-processor.
+            *batch = RecordBatch::try_new_with_options(
+                schema.clone(),
+                batch.columns().to_vec(),
+                &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+            )
+            .map_err(|_| malformed_result("APC Arrow payload disagrees with its schema"))?;
+        }
+        Ok(DecodedInlineChunk {
+            batches,
+            chunk_index,
+            row_offset,
+            row_count,
+            next_chunk_index: data.inline_next_chunk_index,
+        })
+    }
+
     /// Build a streaming provider seeded by the first chunk's payload
     /// (which the kernel already received in the initial execute
     /// response — see `reader/mod.rs::create_inner_reader`).
@@ -224,6 +340,47 @@ impl InlineStreamingProvider {
         // Decode the initial chunk synchronously so we can return a
         // schema-bearing provider to the caller.
         let initial_batches = parse_arrow_ipc(initial_attachment, compression)?;
+        Self::from_batches(
+            source,
+            statement_id.into(),
+            DecodedInlineChunk {
+                batches: initial_batches,
+                chunk_index: initial_chunk_index,
+                row_offset: initial_row_offset,
+                row_count: initial_row_count,
+                next_chunk_index,
+            },
+            compression,
+            max_chunks_in_memory,
+            false,
+            manifest_schema,
+            runtime_handle,
+        )
+    }
+
+    /// APC bounds all payloads, including the consumer's active chunk. Warehouse
+    /// readers retain channel-based prefetch so a window of one still overlaps IO.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_batches(
+        source: Arc<dyn InlineChunkSource>,
+        statement_id: String,
+        initial: DecodedInlineChunk,
+        compression: CompressionCodec,
+        max_chunks_in_memory: usize,
+        bound_consumer_chunk: bool,
+        manifest_schema: Option<SchemaRef>,
+        runtime_handle: tokio::runtime::Handle,
+    ) -> Result<Arc<Self>> {
+        let DecodedInlineChunk {
+            batches: initial_batches,
+            chunk_index: initial_chunk_index,
+            row_offset: initial_row_offset,
+            row_count: initial_row_count,
+            next_chunk_index,
+        } = initial;
+        // APC permits cover the consumer, queue and fetch/decode in flight.
+        let permits = bound_consumer_chunk
+            .then(|| Arc::new(tokio::sync::Semaphore::new(max_chunks_in_memory.max(1))));
 
         // Schema source priority:
         // 1. The first batch of the initial chunk (most-authoritative,
@@ -240,6 +397,12 @@ impl InlineStreamingProvider {
         let initial_entry = InlineChunkEntry {
             chunk_index: initial_chunk_index,
             batches: initial_batches,
+            _permit: permits.as_ref().map(|permits| {
+                permits
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("initial chunk permit")
+            }),
         };
 
         // Bound the window at >=1 so the channel can always accept
@@ -247,10 +410,9 @@ impl InlineStreamingProvider {
         // caller passed 0 by mistake.
         let max_in_memory = max_chunks_in_memory.max(1);
 
-        // Channel capacity = max_in_memory - 1: the consumer always
-        // holds one chunk in `current`, so total chunks in memory =
-        // 1 (current) + channel.len() ≤ max_in_memory. mpsc requires
-        // capacity ≥ 1, so saturate at 1.
+        // Preserve the warehouse channel bound (plus its in-flight fetch).
+        // APC's semaphore additionally bounds all live chunks, even at one.
+        // mpsc requires capacity >= 1, so saturate at 1.
         let channel_cap = max_in_memory.saturating_sub(1).max(1);
         let (tx, rx) = mpsc::channel::<Result<InlineChunkEntry>>(channel_cap);
 
@@ -262,7 +424,6 @@ impl InlineStreamingProvider {
         };
 
         let prefetch_handle = if let Some(initial_next_idx) = next_chunk_index {
-            let statement_id = statement_id.into();
             let initial_next_row = initial_row_offset.saturating_add(initial_row_count);
             let task = PrefetchTask {
                 source,
@@ -271,6 +432,7 @@ impl InlineStreamingProvider {
                 tx,
                 next_chunk_index: initial_next_idx,
                 next_row_offset: initial_next_row,
+                permits,
             };
             Some(crate::auth::call_context::spawn_in_call_context(
                 &runtime_handle,
@@ -404,6 +566,7 @@ struct PrefetchTask {
     tx: mpsc::Sender<Result<InlineChunkEntry>>,
     next_chunk_index: i64,
     next_row_offset: i64,
+    permits: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl PrefetchTask {
@@ -416,9 +579,22 @@ impl PrefetchTask {
             let chunk_index = self.next_chunk_index;
             let row_offset = self.next_row_offset;
 
+            let permit = if let Some(permits) = &self.permits {
+                let Ok(permit) = permits.clone().acquire_owned().await else {
+                    return;
+                };
+                Some(permit)
+            } else {
+                None
+            };
             let fetch_result = match self
                 .source
-                .get_inline_chunk(&self.statement_id, chunk_index, row_offset)
+                .get_decoded_chunk(
+                    &self.statement_id,
+                    chunk_index,
+                    row_offset,
+                    self.compression,
+                )
                 .await
             {
                 Ok(r) => r,
@@ -441,17 +617,13 @@ impl PrefetchTask {
             // Equal or less means the server emitted a self-loop
             // (a server bug). Surface as a hard error sticky on
             // the channel; do not synthesise our way past it.
-            if let Some(next) = fetch_result.next_chunk_index {
-                if next <= fetch_result.chunk_index {
-                    let err = Error::data_loss().message(format!(
-                        "Server returned non-monotonic next_chunk_index: \
-                         chunk={} next_chunk_index={}; refusing to spin",
-                        fetch_result.chunk_index, next,
-                    ));
-                    error!("inline prefetch: {}", err);
-                    let _ = self.tx.send(Err(err)).await;
-                    return;
-                }
+            if let Err(err) = crate::reader::check_next_chunk_index(
+                fetch_result.chunk_index,
+                fetch_result.next_chunk_index,
+            ) {
+                error!("inline prefetch: {}", err);
+                let _ = self.tx.send(Err(err)).await;
+                return;
             }
 
             // Decode synchronously. Arrow IPC parsing is fast and
@@ -467,19 +639,7 @@ impl PrefetchTask {
             // `tokio::task::spawn_blocking` (the cost is one
             // extra mpsc-channel-hop's worth of latency). Defer
             // pending measurements that justify the complexity.
-            let batches = match parse_arrow_ipc(&fetch_result.bytes, self.compression) {
-                Ok(b) => b,
-                Err(e) => {
-                    error!(
-                        "inline prefetch: parse_arrow_ipc(chunk={}, bytes={}) failed: {}",
-                        chunk_index,
-                        fetch_result.bytes.len(),
-                        e
-                    );
-                    let _ = self.tx.send(Err(e)).await;
-                    return;
-                }
-            };
+            let batches = fetch_result.batches;
 
             let chunk_idx = fetch_result.chunk_index;
             let batch_count = batches.len();
@@ -493,6 +653,7 @@ impl PrefetchTask {
                 .send(Ok(InlineChunkEntry {
                     chunk_index: chunk_idx,
                     batches,
+                    _permit: permit,
                 }))
                 .await
                 .is_err()
@@ -1020,6 +1181,94 @@ mod tests {
             .await
             .expect("must complete within 5s — lost-wake hang detected");
         assert_eq!(total, 9);
+    }
+
+    #[tokio::test]
+    async fn warehouse_window_one_prefetches_while_consumer_holds_initial_chunk() {
+        let (initial_bytes, c0, c1, c2) = three_chunk_fixture();
+        let mock = MockSource::new(vec![c1, c2]);
+        let provider = InlineStreamingProvider::new(
+            mock.clone(),
+            "warehouse",
+            &initial_bytes,
+            c0.chunk_index,
+            c0.row_offset,
+            c0.row_count,
+            c0.next_chunk_index,
+            CompressionCodec::None,
+            1,
+            None,
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while mock.call_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("warehouse prefetch must overlap consumption even with a window of one");
+        let mut rows = 0;
+        while let Some(batch) = provider.next_batch().await.unwrap() {
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 9);
+        assert_eq!(mock.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn payload_window_includes_consumer_queue_and_inflight_fetch() {
+        for window in [1, 2, 4] {
+            let chunks = (1..10)
+                .map(|index| MockChunk {
+                    bytes: build_ipc_bytes(&[index as i32]),
+                    chunk_index: index,
+                    row_offset: index,
+                    row_count: 1,
+                    next_chunk_index: (index < 9).then_some(index + 1),
+                })
+                .collect();
+            let mock = MockSource::new(chunks);
+            let provider = InlineStreamingProvider::from_batches(
+                mock.clone(),
+                "bounded".into(),
+                DecodedInlineChunk {
+                    batches: parse_arrow_ipc(&build_ipc_bytes(&[0]), CompressionCodec::None)
+                        .unwrap(),
+                    chunk_index: 0,
+                    row_offset: 0,
+                    row_count: 1,
+                    next_chunk_index: Some(1),
+                },
+                CompressionCodec::None,
+                window,
+                true,
+                None,
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while mock.call_count() < window - 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                mock.call_count(),
+                window - 1,
+                "window {window} includes initial payload"
+            );
+            let mut batches = 0;
+            while provider.next_batch().await.unwrap().is_some() {
+                batches += 1;
+            }
+            assert_eq!(batches, 10);
+            assert_eq!(mock.call_count(), 9);
+        }
     }
 
     /// Backpressure regression guard (PR #71 round-2, B-1).
