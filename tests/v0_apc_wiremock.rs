@@ -90,6 +90,14 @@ async fn open_with_results(
     session
 }
 
+fn download_opt_out() -> Value {
+    json!({
+        "TIMEZONE": "UTC",
+        "spark.thriftserver.cloudfetch.enabled": "false",
+        "spark.thriftserver.cloudStoreBasedRowSet.enabled": "false",
+    })
+}
+
 fn inline(values: Vec<Option<i64>>, format: &str, compressed: bool) -> Value {
     let schema = Schema::new(vec![Field::new("value", DataType::Int64, true)]);
     inline_with_schema(values, format, compressed, Arc::new(schema))
@@ -403,7 +411,7 @@ async fn paged_native_batches_and_first_fetch_use_exact_targeted_cursors() {
             );
             assert!(body.get("warehouse_id").is_none());
             if request.url.path().ends_with("/sessions") {
-                assert_eq!(body["session_confs"]["can_cloud_download"], "false");
+                assert_eq!(body["session_confs"], download_opt_out());
             } else {
                 assert_eq!(body["format"], "ARROW_BATCH");
                 assert_eq!(body["disposition"], "INLINE_OR_EXTERNAL_LINKS");
@@ -804,7 +812,7 @@ async fn download_disabled_rejects_pure_external_page_without_storage_access() {
             .unwrap()
             .body_json::<Value>()
             .unwrap();
-        assert_eq!(create["session_confs"]["can_cloud_download"], "false");
+        assert_eq!(create["session_confs"], download_opt_out());
     }
 }
 
