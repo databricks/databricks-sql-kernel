@@ -518,11 +518,14 @@ pub struct CreateSessionRequest {
 }
 
 /// Response from session creation.
+#[non_exhaustive]
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateSessionResponse {
     pub session_id: String,
     #[serde(default)]
     pub session_version: Option<SessionVersion>,
+    #[serde(default)]
+    pub negotiated_protocol_version: Option<i64>,
 }
 
 /// Response from fetching result chunks.

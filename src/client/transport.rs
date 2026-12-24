@@ -325,6 +325,11 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Current-session protocol support, independent of driver opt-in and SQL eligibility.
+    fn supports_native_parameter_sets(&self) -> bool {
+        false
+    }
+
     // --- Session Management ---
 
     /// Create a new session with the given catalog/schema context.

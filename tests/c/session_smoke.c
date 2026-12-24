@@ -77,6 +77,11 @@ static void test_null_guards(void) {
   CHECK(rc == KernelStatusCode_InvalidArgument,
         "session_is_all_purpose_cluster(NULL) → InvalidArgument");
 
+  bool native_parameters = true;
+  rc = kernel_session_supports_native_parameter_sets(NULL, &native_parameters);
+  CHECK(rc == KernelStatusCode_InvalidArgument && native_parameters,
+        "session_supports_native_parameter_sets(NULL) leaves output unchanged");
+
   rc = kernel_statement_close(NULL);
   CHECK(rc == KernelStatusCode_InvalidArgument, "statement_close(NULL) → InvalidArgument");
 

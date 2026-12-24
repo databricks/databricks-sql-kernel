@@ -2290,6 +2290,31 @@ pub unsafe extern "C" fn kernel_session_is_all_purpose_cluster(
     KernelStatusCode::Success
 }
 
+/// Read current-session protocol support for native parameter sets without I/O.
+/// Driver opt-in and INSERT eligibility remain separate policy.
+///
+/// # Safety
+/// `session` must be a live handle returned by `kernel_session_open`, not yet
+/// consumed by `kernel_session_close`. `out` must be writable and non-null.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_supports_native_parameter_sets(
+    session: *const kernel_session_t,
+    out: *mut bool,
+) -> KernelStatusCode {
+    crate::c_abi::error::clear_error();
+    if session.is_null() || out.is_null() {
+        crate::c_abi::error::store_error(Error::invalid_argument().message(
+            "kernel_session_supports_native_parameter_sets: session and out must be non-null",
+        ));
+        return KernelStatusCode::InvalidArgument;
+    }
+    std::ptr::write(
+        out,
+        (&*(session as *const Session)).supports_native_parameter_sets(),
+    );
+    KernelStatusCode::Success
+}
+
 /// Actively validate the session against the server by round-tripping a
 /// lightweight `SELECT 1` test query (result discarded). This is the
 /// I/O-performing complement of [`kernel_session_is_open`]: where that is
@@ -4246,7 +4271,8 @@ mod apc_target_tests {
                 ResponseTemplate::new(200)
                     .insert_header("x-databricks-rt-session", "true")
                     .set_body_json(
-                        json!({"session_id":"raw-session", "negotiated_protocol_version":42250}),
+                        json!({"session_id":"raw-session", "negotiated_protocol_version":42247,
+                            "session_version":{"version_id":99999}}),
                     ),
             )
             .mount(&server)
