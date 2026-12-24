@@ -509,6 +509,7 @@ impl SeaRestTransport {
             external_links,
             inline_arrow_data: result.attachment,
             inline_arrow_batches: result.arrow_batches,
+            columnar_data: result.columnar_data,
             inline_chunk_index: result.chunk_index,
             inline_row_offset: result.row_offset,
             inline_row_count: result.row_count,
@@ -520,7 +521,8 @@ impl SeaRestTransport {
         result: crate::types::sea::ResultData,
         statement_id: &str,
     ) -> Result<ExecuteResultData> {
-        let has_payload = result.attachment.is_some()
+        let has_payload = result.columnar_data.is_some()
+            || result.attachment.is_some()
             || result.arrow_batches.as_ref().is_some_and(|b| !b.is_empty())
             || result
                 .external_links
@@ -556,6 +558,7 @@ impl SeaRestTransport {
             external_links,
             inline_arrow_data: result.attachment,
             inline_arrow_batches: result.arrow_batches,
+            columnar_data: result.columnar_data,
             inline_chunk_index: None,
             inline_row_offset: None,
             inline_row_count: None,
@@ -3059,6 +3062,7 @@ mod tests {
             data_array: None,
             attachment: None,
             arrow_batches: None,
+            columnar_data: None,
         };
 
         let converted = SeaRestTransport::convert_result_data(result).unwrap();
@@ -3080,6 +3084,7 @@ mod tests {
             data_array: None,
             attachment: Some(test_data.clone()),
             arrow_batches: None,
+            columnar_data: None,
         };
 
         let converted = SeaRestTransport::convert_result_data(result).unwrap();

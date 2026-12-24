@@ -16,10 +16,10 @@ changes go in their respective binding's NEXT_CHANGELOG.
   Keywords ignore case; identifiers retain case and must be concrete, nonempty
   segments. Malformed paths, extra/trailing segments, queries, fragments, and
   legacy `cliservice` placeholders fail with `HY009`.
-  Unbound direct, prepared, and async SQL support complete Arrow results, and remote
-  catalog APIs accept Arrow results (`ARROW_STREAM` for native metadata,
-  `ARROW_BATCH` for metadata run as SQL). Parameters/native arrays and
-  `COLUMN_BASED_SET` responses still fail with `HYC00`.
+  Unbound direct, prepared, and async SQL and remote catalog APIs support Arrow and
+  `COLUMN_BASED_SET` results, including paged columnar results and empty metadata.
+  Non-NULL columnar zoned `TIMESTAMP` values and parameters/native arrays still fail
+  with `HYC00`.
   APC results are take-once; a second read fails.
 - `Session::is_all_purpose_cluster` identifies an open session's target without I/O.
 
@@ -40,8 +40,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
 
 ### Changed
 
-- **Breaking (Rust wire types):** `ResultData` gains optional `arrow_batches`
-  (`NativeArrowBatch` elements); `CreateSessionRequest` and
+- **Breaking (Rust wire types):** `ResultData` is now `#[non_exhaustive]`
+  and gains optional `arrow_batches` (`NativeArrowBatch` elements);
+  `CreateSessionRequest` and
   `ExecuteStatementRequest` gain optional `backend_compute`. Existing field types
   are unchanged.
 - Federation exchange now occurs on the first authenticated request rather than

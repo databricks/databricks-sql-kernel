@@ -890,7 +890,8 @@ impl SeaChunkLinkFetcher {
         if let Some(manifest) = manifest.as_ref() {
             crate::reader::ResultReaderFactory::check_apc_format(manifest)?;
         }
-        if data.inline_arrow_data.is_some()
+        if data.columnar_data.is_some()
+            || data.inline_arrow_data.is_some()
             || data
                 .inline_arrow_batches
                 .as_ref()
