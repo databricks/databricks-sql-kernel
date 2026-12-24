@@ -1685,8 +1685,21 @@ impl Transport for SeaRestTransport {
         let url = self.warehouse_sessions_url();
 
         if !self.config.cloudfetch_enabled {
-            session_config.retain(|key, _| !key.eq_ignore_ascii_case("can_cloud_download"));
-            session_config.insert("can_cloud_download".to_string(), "false".to_string());
+            // Warehouses resolve the can_cloud_download alias. APC passes session keys through
+            // unchanged, so it needs the full Spark names. Send both because an explicit
+            // row-set override can enable uploads even when cloudfetch.enabled is false.
+            let opt_outs: &[&str] = if self.is_all_purpose_cluster() {
+                &[
+                    "spark.thriftserver.cloudfetch.enabled",
+                    "spark.thriftserver.cloudStoreBasedRowSet.enabled",
+                ]
+            } else {
+                &["can_cloud_download"]
+            };
+            for name in opt_outs {
+                session_config.retain(|key, _| !key.eq_ignore_ascii_case(name));
+                session_config.insert(name.to_string(), "false".to_string());
+            }
         }
 
         debug!("Creating session at {}", url);
