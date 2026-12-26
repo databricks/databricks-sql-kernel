@@ -186,6 +186,10 @@ impl<'a, 'py> Rows<'a, 'py> {
         nan_as_none: bool,
     ) -> PyResult<()> {
         let py = out.py();
+        // The conversion holds the GIL and runs no bytecode, so Python signal
+        // handlers would otherwise wait for the whole call. Run them once per
+        // batch, so that Ctrl-C raises KeyboardInterrupt between batches.
+        py.check_signals()?;
         let columns = batch
             .columns()
             .iter()
