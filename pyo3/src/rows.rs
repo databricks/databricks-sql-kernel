@@ -26,9 +26,9 @@
 //! read, and no reference to the input outlives the call.
 //!
 //! Whether data can be converted depends only on its schema. A schema with a
-//! column type outside [`eligible`] returns `None` before any data is
-//! imported, so a caller can probe once with an empty table and keep its own
-//! conversion for every other result.
+//! column [`eligible`] rejects, including any extension-typed column, returns
+//! `None` before any data is imported, so a caller can probe once with an
+//! empty table and keep its own conversion for every other result.
 
 use std::fmt::Display;
 
@@ -40,7 +40,7 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, ArrayRef, BooleanArray, OffsetSizeTrait, RecordBatch};
 use arrow_pyarrow::{FromPyArrow, PyArrowException};
-use arrow_schema::{DataType, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyList, PyString, PyTuple, PyType};
@@ -64,7 +64,8 @@ type I256 = <Decimal256Type as ArrowPrimitiveType>::Native;
 /// column count other than `len(fields)`, or has a column type this function
 /// does not convert. The converted types are the signed and unsigned
 /// integers, bool, float32, float64, string, large_string, binary,
-/// large_binary, decimal128, decimal256 and date32. Field metadata is ignored.
+/// large_binary, decimal128, decimal256 and date32. An extension-typed column
+/// returns `None` whatever its storage type. Other field metadata is ignored.
 #[pyfunction]
 pub(crate) fn rows_from_arrow<'py>(
     data: &Bound<'py, PyAny>,
@@ -92,7 +93,7 @@ pub(crate) fn rows_from_arrow<'py>(
     let columns = schema.fields();
     if columns.is_empty()
         || columns.len() != rows.width
-        || !columns.iter().all(|field| eligible(field.data_type()))
+        || !columns.iter().all(|field| eligible(field))
     {
         return Ok(None);
     }
@@ -111,29 +112,34 @@ pub(crate) fn rows_from_arrow<'py>(
     Ok(Some(out))
 }
 
-/// The column types [`rows_from_arrow`] converts. Must match [`Column::new`].
-fn eligible(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Boolean
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Binary
-            | DataType::LargeBinary
-            | DataType::Decimal128(..)
-            | DataType::Decimal256(..)
-            | DataType::Date32
-    )
+/// The columns [`rows_from_arrow`] converts. Must match [`Column::new`].
+///
+/// An extension type arrives as its storage type with its name in the field
+/// metadata, and its `as_py()` values need not be the storage values, so any
+/// extension-typed column is rejected. Other field metadata is ignored.
+fn eligible(field: &Field) -> bool {
+    field.extension_type_name().is_none()
+        && matches!(
+            field.data_type(),
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Boolean
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::Decimal128(..)
+                | DataType::Decimal256(..)
+                | DataType::Date32
+        )
 }
 
 /// Builds rows the way the connector's `_create_rows` does:

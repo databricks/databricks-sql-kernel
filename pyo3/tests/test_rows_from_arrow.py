@@ -257,6 +257,20 @@ def test_rows_from_arrow_row_construction():
             k.rows_from_arrow(table, not_a_row, False)
 
 
+class Int64Extension(pa.ExtensionType):
+    """A user-defined extension type stored as int64."""
+
+    def __init__(self):
+        super().__init__(pa.int64(), "test.rows_from_arrow.int64")
+
+    def __arrow_ext_serialize__(self):
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+        return cls()
+
+
 def ineligible_types():
     types = [
         pa.timestamp("us"),
@@ -290,8 +304,9 @@ def test_rows_from_arrow_ineligible_and_edge_shapes():
     """Eligibility depends on the schema alone, whatever the row or batch count.
 
     Catches a native crash or a silent change of meaning on types the
-    converter does not own, and keeps the empty-table probe callers rely on
-    correct.
+    converter does not own, including extension types whatever their storage,
+    and keeps the empty-table probe callers rely on correct. Other field
+    metadata must not make a column ineligible.
     """
     for data_type in ineligible_types():
         table = pa.Table.from_arrays(
@@ -299,6 +314,23 @@ def test_rows_from_arrow_ineligible_and_edge_shapes():
         )
         for data in every_shape(table):
             assert k.rows_from_arrow(data, Row("n", "other"), True) is None, (data_type, data)
+
+    extension = pa.Table.from_arrays(
+        [
+            pa.array([1, None], pa.int64()),
+            pa.ExtensionArray.from_storage(Int64Extension(), pa.array([2, None], pa.int64())),
+        ],
+        names=["n", "other"],
+    )
+    for data in every_shape(extension):
+        assert k.rows_from_arrow(data, Row("n", "other"), True) is None, data
+
+    commented = pa.Table.from_arrays(
+        [pa.array([1, None, 3], pa.int64())],
+        schema=pa.schema([pa.field("n", pa.int64(), metadata={"comment": "x"})]),
+    )
+    for data in every_shape(commented):
+        assert_cells_match(k.rows_from_arrow(data, Row("n"), True), as_py_rows(data, True))
 
     eligible = pa.Table.from_arrays(
         [pa.array([1, 2], pa.int64()), pa.array(["a", None])], names=["n", "s"]
