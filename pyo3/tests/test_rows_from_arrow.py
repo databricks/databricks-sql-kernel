@@ -106,6 +106,19 @@ SCALARS = {
             Decimal("1.5"),
         ],
     ),
+    # A negative scale makes the exponent positive: unscaled 123 is 1.23E+4.
+    "decimal128_negative_scale": (
+        pa.decimal128(5, -2),
+        [
+            Decimal("1.23E+4"),
+            Decimal("-9.9999E+6"),
+            Decimal("0"),
+            None,
+            Decimal("1E+2"),
+            Decimal("-100"),
+            Decimal("9999900"),
+        ],
+    ),
     "decimal256": (
         pa.decimal256(76, 20),
         [
