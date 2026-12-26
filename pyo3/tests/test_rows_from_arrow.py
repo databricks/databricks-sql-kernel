@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import datetime
 import gc
 import math
+import signal
 import struct
+import types
 from decimal import Decimal
 
 import pyarrow as pa
@@ -175,6 +178,37 @@ def test_rows_from_arrow_value_errors_match_as_py():
             array[0].as_py()
         with pytest.raises(error):
             k.rows_from_arrow(pa.table({"v": array}), Row("v"), False)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs POSIX signals")
+def test_rows_from_arrow_checks_signals_within_a_batch(monkeypatch):
+    """A signal raised mid-batch stops the conversion within 65,536 rows.
+
+    Catches signal checks made only between batches, which leave Ctrl-C
+    waiting for the whole of one large batch. C ``raise()`` stands in for
+    ``date.fromordinal``, so the signal arrives inside the native loop with no
+    bytecode to run its handler. The date just past the first 65,536 rows is
+    out of range, so the call raises OverflowError if the loop gets that far.
+    """
+
+    class Interrupted(Exception):
+        pass
+
+    def on_signal(signum, frame):
+        raise Interrupted
+
+    epoch_ordinal = datetime.date(1970, 1, 1).toordinal()
+    days = [signal.SIGUSR1 - epoch_ordinal] + [None] * (65_536 - 1) + [2**31 - 1]
+    batch = pa.RecordBatch.from_arrays([pa.array(days, pa.date32())], names=["d"])
+    c_raise = getattr(ctypes.CDLL(None), "raise")
+    c_raise.argtypes = [ctypes.c_int]
+    monkeypatch.setattr(datetime, "date", types.SimpleNamespace(fromordinal=c_raise))
+    previous = signal.signal(signal.SIGUSR1, on_signal)
+    try:
+        with pytest.raises(Interrupted):
+            k.rows_from_arrow(batch, Row("d"), False)
+    finally:
+        signal.signal(signal.SIGUSR1, previous)
 
 
 def multi_batch_table():
@@ -366,10 +400,11 @@ def test_rows_from_arrow_ineligible_and_edge_shapes():
 
 
 def test_rows_from_arrow_releases_input():
-    """No Arrow memory stays alive once the input and the rows are gone.
+    """No Arrow memory stays alive once the input is gone, while the rows live on.
 
-    Catches a cache, a retained FFI import or other buffering on the kernel
-    side, which value checks cannot see.
+    Catches a cache, a retained FFI import, other buffering on the kernel
+    side or rows that keep the input buffers alive, which value checks cannot
+    see.
     """
     gc.collect()
     start = pa.total_allocated_bytes()
@@ -383,6 +418,7 @@ def test_rows_from_arrow_releases_input():
 
     assert len(rows) == table.num_rows and len(batch_rows) == batch.num_rows
     assert table.to_pydict() == snapshot
-    del table, batch, rows, batch_rows
+    # Drop only the inputs: `rows` and `batch_rows` stay alive for the check.
+    del table, batch
     gc.collect()
     assert pa.total_allocated_bytes() == start

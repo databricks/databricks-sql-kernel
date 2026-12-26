@@ -50,6 +50,8 @@ use pyo3::{intern, IntoPyObjectExt};
 const UNIX_EPOCH_ORDINAL: i64 = 719_163;
 /// `datetime.date.max.toordinal()`.
 const MAX_DATE_ORDINAL: i64 = 3_652_059;
+/// Rows converted between checks for Python signals within one batch.
+const ROWS_PER_SIGNAL_CHECK: usize = 65_536;
 
 type I256 = <Decimal256Type as ArrowPrimitiveType>::Native;
 
@@ -187,8 +189,9 @@ impl<'a, 'py> Rows<'a, 'py> {
     ) -> PyResult<()> {
         let py = out.py();
         // The conversion holds the GIL and runs no bytecode, so Python signal
-        // handlers would otherwise wait for the whole call. Run them once per
-        // batch, so that Ctrl-C raises KeyboardInterrupt between batches.
+        // handlers would otherwise wait for the whole call. Run them before
+        // each batch and every `ROWS_PER_SIGNAL_CHECK` rows within it, so that
+        // Ctrl-C raises KeyboardInterrupt even inside one large batch.
         py.check_signals()?;
         let columns = batch
             .columns()
@@ -197,14 +200,20 @@ impl<'a, 'py> Rows<'a, 'py> {
             .collect::<Option<Vec<_>>>()
             .filter(|columns| columns.len() == self.width)
             .ok_or_else(|| PyValueError::new_err("Arrow batch does not match its schema"))?;
-        for row in 0..batch.num_rows() {
-            let values = PyTuple::new(py, columns.iter().map(|column| Cell { column, row }))?;
-            let new_row = self.tuple_new.call1((&self.row_type, values))?;
-            new_row
-                .getattr(intern!(py, "__dict__"))?
-                .cast_into::<PyDict>()?
-                .set_item(intern!(py, "__fields__"), self.fields)?;
-            out.append(new_row)?;
+        let num_rows = batch.num_rows();
+        for start in (0..num_rows).step_by(ROWS_PER_SIGNAL_CHECK) {
+            if start > 0 {
+                py.check_signals()?;
+            }
+            for row in start..num_rows.min(start + ROWS_PER_SIGNAL_CHECK) {
+                let values = PyTuple::new(py, columns.iter().map(|column| Cell { column, row }))?;
+                let new_row = self.tuple_new.call1((&self.row_type, values))?;
+                new_row
+                    .getattr(intern!(py, "__dict__"))?
+                    .cast_into::<PyDict>()?
+                    .set_item(intern!(py, "__fields__"), self.fields)?;
+                out.append(new_row)?;
+            }
         }
         Ok(())
     }
