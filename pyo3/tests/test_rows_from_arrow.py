@@ -211,10 +211,11 @@ def test_rows_from_arrow_checks_signals_within_a_batch(monkeypatch):
         signal.signal(signal.SIGUSR1, previous)
 
 
-def multi_batch_table():
+def multi_batch_table(memory_pool=None):
     """Batches of 9, 7 and 16 rows, so batch edges fall mid-byte in the
     validity bitmap. Nulls sit on the first and last row of every batch and
-    follow a different pattern in each column. ``id`` has no nulls."""
+    follow a different pattern in each column. ``id`` has no nulls. Buffers
+    come from ``memory_pool``, or the default pool when it is None."""
     batches = []
     start = 0
     for size in (9, 7, 16):
@@ -224,12 +225,12 @@ def multi_batch_table():
             values = [
                 None if i in (ids[0], ids[-1]) or is_null(i) else make(i) for i in ids
             ]
-            return pa.array(values, data_type)
+            return pa.array(values, data_type, memory_pool=memory_pool)
 
         batches.append(
             pa.RecordBatch.from_arrays(
                 [
-                    pa.array(ids, pa.int64()),
+                    pa.array(ids, pa.int64(), memory_pool=memory_pool),
                     column(lambda i: i * 3, lambda i: i % 4 == 1, pa.int32()),
                     column(lambda i: f"s{i}", lambda i: i % 3 == 0, pa.string()),
                     column(lambda i: i % 2 == 0, lambda i: False, pa.bool_()),
@@ -404,13 +405,13 @@ def test_rows_from_arrow_releases_input():
 
     Catches a cache, a retained FFI import, other buffering on the kernel
     side or rows that keep the input buffers alive, which value checks cannot
-    see.
+    see. The input has its own memory pool, so Arrow memory that other code in
+    the process allocates or frees does not change the count.
     """
-    gc.collect()
-    start = pa.total_allocated_bytes()
-    table = multi_batch_table()
+    pool = pa.proxy_memory_pool(pa.default_memory_pool())
+    table = multi_batch_table(pool)
     batch = table.to_batches()[1]
-    assert pa.total_allocated_bytes() > start
+    assert pool.bytes_allocated() > 0
     snapshot = table.to_pydict()
 
     rows = k.rows_from_arrow(table, fields_for(table), False)
@@ -421,4 +422,4 @@ def test_rows_from_arrow_releases_input():
     # Drop only the inputs: `rows` and `batch_rows` stay alive for the check.
     del table, batch
     gc.collect()
-    assert pa.total_allocated_bytes() == start
+    assert pool.bytes_allocated() == 0
