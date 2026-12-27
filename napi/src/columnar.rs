@@ -274,7 +274,11 @@ impl ToNapiValue for ColumnarBuffer {
         // never writes through `data`, and `ColumnarBatch` forbids JS
         // writes: the Arrow memory is immutable and may be shared.
         let data = val.buffer.as_ptr().cast_mut().cast::<c_void>();
-        let allocation = Arc::clone(&val.allocation);
+        // Attach before Node can run `finalize_buffer`, so its detach
+        // always has a matching attach, even when Node runs it inside
+        // `napi_create_external_buffer` (as it does for oversized
+        // buffers).
+        adjust_external_memory(env, val.allocation.attach());
         // The hint owns a reference to the Arrow memory until
         // `finalize_buffer` runs, so `data` stays valid for the JS
         // buffer's whole life.
@@ -295,6 +299,8 @@ impl ToNapiValue for ColumnarBuffer {
             // The runtime forbids external buffers (V8 sandbox): copy once.
             // SAFETY: Node did not take the hint, so it is still ours.
             let val = unsafe { Box::from_raw(hint) };
+            // No finalizer will run for it: undo the attach here.
+            adjust_external_memory(env, val.allocation.detach());
             // SAFETY: the source holds `len` readable bytes.
             check_status!(
                 unsafe {
@@ -310,10 +316,10 @@ impl ToNapiValue for ColumnarBuffer {
             )?;
             return Ok(value);
         }
-        // On any other failure the hint is leaked, not freed: Node may
-        // already have run the finalizer (it does for oversized buffers).
+        // On any other failure the hint is leaked, not freed, and the
+        // attach is not undone: Node may already have run the finalizer
+        // (it does for oversized buffers), which detaches.
         check_status!(status, "Failed to create external columnar buffer")?;
-        adjust_external_memory(env, allocation.attach());
         Ok(value)
     }
 }
@@ -728,5 +734,9 @@ mod tests {
         );
         assert_eq!(b.allocation.detach(), -bytes);
         assert_eq!(c.allocation.detach(), -c.allocation.bytes);
+        // Balanced: every detach had its attach, so no counter wrapped.
+        for buffer in [a, c] {
+            assert_eq!(buffer.allocation.live_buffers.load(Ordering::Acquire), 0);
+        }
     }
 }
