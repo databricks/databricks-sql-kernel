@@ -57,12 +57,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 use tokio::sync::Mutex;
 
+use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use databricks_sql_kernel::{
     AsyncStatementCanceller, Error as KernelError, ExecutedAsyncStatement, ExecutedStatementHandle,
     ResultBatch, ResultStream, Statement as KernelStatement,
 };
 
+use crate::columnar::ColumnarBatch;
 use crate::error::napi_err_from_kernel;
 use crate::result::{encode_ipc_stream, ArrowBatch, ArrowSchema};
 use crate::runtime;
@@ -481,6 +483,46 @@ pub struct AsyncResultHandle {
     is_volume_operation: bool,
 }
 
+impl AsyncResultHandle {
+    /// The one fetch path behind `fetchNextBatch` and
+    /// `fetchNextColumnarBatch`: pulls the next batch from the shared
+    /// result cursor and hands it to `convert` while holding the inner
+    /// lock. Both methods therefore share the lock shape, panic
+    /// boundary, error mapping and closed-handle behaviour.
+    async fn fetch_next<T>(
+        &self,
+        convert: impl FnOnce(&SchemaRef, &RecordBatch) -> napi::Result<T>,
+    ) -> napi::Result<Option<T>> {
+        let inner = Arc::clone(&self.inner);
+        let schema = self.schema.clone();
+        guarded(async move {
+            let mut guard = inner.lock().await;
+            let stream = guard
+                .as_mut()
+                .ok_or_else(|| closed_err("AsyncResultHandle"))?;
+            let maybe_batch = stream.next_batch().await.map_err(napi_err_from_kernel)?;
+            let Some(batch) = maybe_batch else {
+                return Ok(None);
+            };
+            let record_batch = match batch {
+                ResultBatch::Arrow(rb) => rb,
+                _ => {
+                    return Err(napi_err_from_kernel(
+                        KernelError::invalid_argument().message(format!(
+                            "non-Arrow ResultBatch variant from kernel — \
+                             databricks-sea-native v{} cannot decode this batch \
+                             shape, upgrade the binding",
+                            env!("CARGO_PKG_VERSION"),
+                        )),
+                    ));
+                }
+            };
+            convert(&schema, record_batch).map(Some)
+        })
+        .await
+    }
+}
+
 #[napi]
 impl AsyncResultHandle {
     /// Server-issued statement id. Cached at construction; readable
@@ -507,36 +549,29 @@ impl AsyncResultHandle {
     /// parent `AsyncStatement` is closed (see `AsyncStatement.close()`).
     #[napi]
     pub async fn fetch_next_batch(&self) -> napi::Result<Option<ArrowBatch>> {
-        let inner = Arc::clone(&self.inner);
-        let schema = self.schema.clone();
-        guarded(async move {
-            let mut guard = inner.lock().await;
-            let stream = guard
-                .as_mut()
-                .ok_or_else(|| closed_err("AsyncResultHandle"))?;
-            let maybe_batch = stream.next_batch().await.map_err(napi_err_from_kernel)?;
-            let Some(batch) = maybe_batch else {
-                return Ok(None);
-            };
-            let record_batch = match batch {
-                ResultBatch::Arrow(rb) => rb,
-                _ => {
-                    return Err(napi_err_from_kernel(
-                        KernelError::invalid_argument().message(format!(
-                            "non-Arrow ResultBatch variant from kernel — \
-                             databricks-sea-native v{} cannot decode this batch \
-                             shape, upgrade the binding",
-                            env!("CARGO_PKG_VERSION"),
-                        )),
-                    ));
-                }
-            };
-            let bytes = encode_ipc_stream(&schema, Some(record_batch))?;
-            Ok(Some(ArrowBatch {
+        self.fetch_next(|schema, record_batch| {
+            let bytes = encode_ipc_stream(schema, Some(record_batch))?;
+            Ok(ArrowBatch {
                 ipc_bytes: bytes.into(),
-            }))
+            })
         })
         .await
+    }
+
+    /// Pull the next batch as Arrow arrays rather than Arrow IPC bytes.
+    /// Returns `null` when the stream is exhausted. Column types are
+    /// those of `schema()`; see `ColumnarBatch` for the buffer layout,
+    /// lifetime, alignment and memory contract.
+    ///
+    /// Shares one result cursor with `fetchNextBatch()`: the two can be
+    /// mixed, and each call consumes exactly one batch. Same lock, error
+    /// mapping and closed-handle behaviour as `fetchNextBatch()` —
+    /// rejects with `KernelError(InvalidStatementHandle)` after the
+    /// parent `AsyncStatement` is closed.
+    #[napi]
+    pub async fn fetch_next_columnar_batch(&self) -> napi::Result<Option<ColumnarBatch>> {
+        self.fetch_next(|_, record_batch| Ok(ColumnarBatch::from_record_batch(record_batch)))
+            .await
     }
 
     /// Result schema as an Arrow IPC payload (schema header only,

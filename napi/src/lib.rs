@@ -21,6 +21,8 @@
 //! `cancel` / `close` / `statementId`). Results cross the FFI as
 //! Arrow IPC bytes (`ArrowBatch` / `ArrowSchema` POJOs in
 //! `result.rs`); the TS adapter decodes them via `apache-arrow`.
+//! `fetchNextColumnarBatch()` instead hands over the Arrow arrays
+//! themselves, as buffers over native memory (`columnar.rs`).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 // Skeleton-PR state: every `pub(crate)` item in this crate (error
@@ -41,6 +43,7 @@ extern crate napi_derive;
 
 pub(crate) mod async_statement;
 pub(crate) mod cancellable;
+pub(crate) mod columnar;
 pub(crate) mod connection;
 pub(crate) mod database;
 pub(crate) mod error;

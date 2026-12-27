@@ -116,6 +116,11 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 arrow-array = "59"
 arrow-schema = "59"
 arrow-ipc = "59"
+# `arrow-data` / `arrow-buffer` name the `ArrayData` / `Buffer` types the
+# columnar export (`src/columnar.rs`) walks and shares with JS. Both are
+# already in the graph via `arrow-array`, at the same versions.
+arrow-buffer = "59"
+arrow-data = "59"
 
 # Error envelope serialization. Already a kernel transitive dep; the
 # direct declaration is so we can use `serde_json::json!` in
@@ -130,6 +135,9 @@ serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
+# `ffi`: the columnar export tests compare against arrow-rs's own C Data
+# Interface export (`FFI_ArrowArray`).
+arrow-array = { version = "59", features = ["ffi"] }
 base64 = "0.22"
 wiremock = "0.6"
 
