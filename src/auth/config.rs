@@ -30,10 +30,10 @@ pub enum AuthType {
     OAuthU2m,
 }
 
-impl std::str::FromStr for AuthType {
-    type Err = crate::kernel_error::Error;
+impl TryFrom<&str> for AuthType {
+    type Error = crate::kernel_error::Error;
 
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
         match value {
             "access_token" => Ok(AuthType::AccessToken),
             "oauth_m2m" => Ok(AuthType::OAuthM2m),
@@ -43,14 +43,6 @@ impl std::str::FromStr for AuthType {
                 value
             ))),
         }
-    }
-}
-
-impl TryFrom<&str> for AuthType {
-    type Error = crate::kernel_error::Error;
-
-    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
-        value.parse()
     }
 }
 
