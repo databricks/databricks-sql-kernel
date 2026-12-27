@@ -120,10 +120,10 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Test external authentication from Node
+      - name: Test external authentication and columnar batches from Node
         run: |
           cargo build --locked
-          node --test tests/auth-external.test.cjs
+          node --test tests/auth-external.test.cjs tests/columnar-batch.test.cjs
 
       # Drift guard for the committed loader (napi/index.js +
       # napi/index.d.ts). PR #146 review feedback: nothing in CI

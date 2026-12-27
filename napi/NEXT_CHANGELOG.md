@@ -14,6 +14,12 @@ layout, or npm publishing. Pure-kernel changes go in the root
 
 ### Added
 
+- `Statement.fetchNextColumnarBatch()` and
+  `AsyncResultHandle.fetchNextColumnarBatch()` return the next batch as
+  Arrow arrays (`ColumnarBatch`) whose buffers are zero-copy views over
+  native memory, instead of Arrow IPC bytes. They share the result
+  cursor with `fetchNextBatch()`, which is unchanged.
+
 ### Changed
 
 - `ExecuteOptions.volumeAllowedPaths` replaces `ExecuteOptions.volume`, and a

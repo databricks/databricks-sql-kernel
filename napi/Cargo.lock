@@ -693,6 +693,8 @@ name = "databricks-sql-kernel-napi"
 version = "1.7.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
  "arrow-ipc",
  "arrow-schema",
  "base64 0.22.1",
