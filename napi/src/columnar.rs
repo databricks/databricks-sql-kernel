@@ -47,7 +47,9 @@ const BUFFER_ALIGNMENT: usize = 8;
 /// - `columns[i]` holds field `i` of the `schema()` payload. Types come
 ///   only from that schema: the batch carries no type information, and
 ///   no value is converted or formatted in native code.
-/// - Each `Buffer` is a zero-copy view over native Arrow memory. It stays
+/// - Each `Buffer` is a zero-copy view over the batch's native Arrow
+///   memory, except dictionary values: the kernel shares those with its
+///   later batches, so each batch gets its own copy. A `Buffer` stays
 ///   valid until JS garbage-collects it, whatever happens to this object,
 ///   to later fetches, or to `cancel()` / `close()` of the handle.
 /// - V8 does not see that native memory on its own. While any buffer over
@@ -57,11 +59,12 @@ const BUFFER_ALIGNMENT: usize = 8;
 ///   `byteOffset` 0, so typed-array views over it never throw `RangeError`.
 ///   A buffer whose native start is not aligned is copied once. Where the
 ///   runtime forbids external buffers, every buffer is a copy.
-/// - Never write to a `Buffer`. Node has no read-only `Buffer`, but each
-///   one aliases immutable Arrow memory owned by the kernel and possibly
-///   shared with other buffers, other columns and the kernel's own copy
-///   of the batch. Writing to it is undefined behaviour and can corrupt
-///   other columns. To mutate, copy first (e.g. `Buffer.from(buf)`).
+/// - Never write to a `Buffer`. Node has no read-only `Buffer`, but
+///   writes are unsupported: each `Buffer` is a view of immutable Arrow
+///   data. A write cannot reach native state or other batches (native
+///   code does not read a batch again once it is returned), but every
+///   view over the same bytes sees it. To mutate, copy first (e.g.
+///   `Buffer.from(buf)`).
 #[napi(object, object_from_js = false)]
 pub struct ColumnarBatch {
     /// Number of rows in the batch.
@@ -154,7 +157,8 @@ type Allocations = HashMap<usize, Arc<Allocation>>;
 
 impl ColumnarBatch {
     /// Describes `batch` for JS. Shares its buffers rather than copying
-    /// them, except for buffers that need realigning.
+    /// them, except for dictionary values and buffers that need
+    /// realigning.
     pub(crate) fn from_record_batch(batch: &RecordBatch) -> Self {
         let mut allocations = Allocations::new();
         Self {
@@ -162,7 +166,7 @@ impl ColumnarBatch {
             columns: batch
                 .columns()
                 .iter()
-                .map(|column| ColumnarArray::new(&column.to_data(), &mut allocations))
+                .map(|column| ColumnarArray::new(&column.to_data(), false, &mut allocations))
                 .collect(),
         }
     }
@@ -170,15 +174,16 @@ impl ColumnarBatch {
 
 impl ColumnarArray {
     /// Mirrors arrow-rs `FFI_ArrowArray::new`: the same buffer list,
-    /// children, dictionary and null count.
-    fn new(data: &ArrayData, allocations: &mut Allocations) -> Self {
+    /// children, dictionary and null count. With `copy`, every non-empty
+    /// buffer, at any depth, is copied into an allocation of its own.
+    fn new(data: &ArrayData, copy: bool, allocations: &mut Allocations) -> Self {
         let validity = layout(data.data_type())
             .can_contain_null_mask
             .then(|| validity(data));
         let buffers = validity
             .into_iter()
             .chain(data.buffers().iter().cloned().map(Some))
-            .map(|buffer| buffer.map(|buffer| ColumnarBuffer::new(buffer, allocations)))
+            .map(|buffer| buffer.map(|buffer| ColumnarBuffer::new(buffer, copy, allocations)))
             .collect();
         let (children, dictionary) = match data.data_type() {
             DataType::Dictionary(..) => (&[][..], data.child_data().first()),
@@ -195,10 +200,15 @@ impl ColumnarArray {
             buffers,
             children: children
                 .iter()
-                .map(|child| Self::new(child, allocations))
+                .map(|child| Self::new(child, copy, allocations))
                 .collect(),
+            // Copied: the IPC reader decodes a dictionary once and shares
+            // its values with every later batch that uses it, so a JS
+            // write to a shared buffer would reach batches the kernel has
+            // not returned yet. The copy also keeps each allocation
+            // within one batch, so it is reported to V8 only once.
             dictionary: dictionary
-                .map(|values| ColumnarDictionary(Box::new(Self::new(values, allocations)))),
+                .map(|values| ColumnarDictionary(Box::new(Self::new(values, true, allocations)))),
         }
     }
 }
@@ -225,11 +235,11 @@ fn validity(data: &ArrayData) -> Option<Buffer> {
 }
 
 impl ColumnarBuffer {
-    fn new(buffer: Buffer, allocations: &mut Allocations) -> Self {
-        let buffer = if buffer.is_empty() || is_aligned(buffer.as_ptr()) {
+    fn new(buffer: Buffer, copy: bool, allocations: &mut Allocations) -> Self {
+        let buffer = if buffer.is_empty() || (!copy && is_aligned(buffer.as_ptr())) {
             buffer
         } else {
-            realign(&buffer)
+            copy_aligned(&buffer)
         };
         let allocation = allocations
             .entry(buffer.data_ptr().as_ptr() as usize)
@@ -247,7 +257,7 @@ fn is_aligned(ptr: *const u8) -> bool {
 
 /// Copies `buffer` into a new allocation. arrow-buffer allocations are
 /// aligned to at least 64 bytes.
-fn realign(buffer: &Buffer) -> Buffer {
+fn copy_aligned(buffer: &Buffer) -> Buffer {
     Buffer::from_slice_ref(buffer.as_slice())
 }
 
@@ -366,7 +376,10 @@ mod tests {
         StructArray, TimestampMicrosecondArray,
     };
     use arrow_buffer::{BooleanBuffer, IntervalDayTime, NullBuffer, ScalarBuffer};
+    use arrow_ipc::reader::StreamReader;
+    use arrow_ipc::writer::StreamWriter;
     use arrow_schema::{Field, Fields};
+    use std::io::Cursor;
 
     const ROWS: usize = 16;
 
@@ -551,8 +564,10 @@ mod tests {
     /// same data: same length, offset, null count, buffer list (bytes and
     /// presence), children and dictionary. Every non-empty buffer must be
     /// 8-byte aligned and, where the source buffer already was, shared
-    /// rather than copied. Returns how many buffers were copied.
-    fn assert_c_data_interface(ours: &ColumnarArray, data: &ArrayData) -> usize {
+    /// rather than copied. Under a dictionary (`copied`), every buffer
+    /// must instead be a copy. Returns how many buffers were copied to
+    /// realign them.
+    fn assert_c_data_interface(ours: &ColumnarArray, data: &ArrayData, copied: bool) -> usize {
         let ffi = FFI_ArrowArray::new(data);
         assert_eq!(ours.length, ffi.len() as i64, "{:?}", data.data_type());
         assert_eq!(ours.offset, ffi.offset() as i64, "{:?}", data.data_type());
@@ -609,7 +624,14 @@ mod tests {
                     .map(|nulls| nulls.buffer()),
             };
             if let Some(source) = source {
-                if is_aligned(source.as_ptr()) {
+                if copied {
+                    assert_ne!(
+                        buffer.buffer.data_ptr(),
+                        source.data_ptr(),
+                        "buffer {i} of {:?} shared",
+                        data.data_type()
+                    );
+                } else if is_aligned(source.as_ptr()) {
                     assert_eq!(
                         buffer.buffer.as_ptr(),
                         source.as_ptr(),
@@ -632,12 +654,12 @@ mod tests {
             data.data_type()
         );
         for (child, child_data) in ours.children.iter().zip(children) {
-            copies += assert_c_data_interface(child, child_data);
+            copies += assert_c_data_interface(child, child_data, copied);
         }
         match (&ours.dictionary, data.data_type()) {
             (Some(dictionary), DataType::Dictionary(..)) => {
                 assert!(ffi.dictionary().is_some());
-                copies += assert_c_data_interface(&dictionary.0, &data.child_data()[0]);
+                copies += assert_c_data_interface(&dictionary.0, &data.child_data()[0], true);
             }
             (None, DataType::Dictionary(..)) => panic!("dictionary missing"),
             (dictionary, _) => assert!(dictionary.is_none() && ffi.dictionary().is_none()),
@@ -653,12 +675,12 @@ mod tests {
             .columns
             .iter()
             .zip(batch.columns())
-            .map(|(ours, column)| assert_c_data_interface(ours, &column.to_data()))
+            .map(|(ours, column)| assert_c_data_interface(ours, &column.to_data(), false))
             .sum()
     }
 
-    fn all_buffers(array: &ColumnarArray) -> Vec<&Buffer> {
-        let mut out: Vec<&Buffer> = array.buffers.iter().flatten().map(|b| &b.buffer).collect();
+    fn all_buffers(array: &ColumnarArray) -> Vec<&ColumnarBuffer> {
+        let mut out: Vec<&ColumnarBuffer> = array.buffers.iter().flatten().collect();
         out.extend(array.children.iter().flat_map(all_buffers));
         out.extend(array.dictionary.iter().flat_map(|d| all_buffers(&d.0)));
         out
@@ -666,7 +688,8 @@ mod tests {
 
     #[test]
     fn export_matches_c_data_interface_for_every_kernel_type() {
-        // Zero-copy: arrow-buffer allocations are aligned, so nothing is copied.
+        // Zero-copy apart from dictionary values: arrow-buffer allocations
+        // are aligned, so nothing needs realigning.
         assert_eq!(assert_batch(&all_types_batch()), 0);
     }
 
@@ -685,7 +708,8 @@ mod tests {
         for batch in [all_types_batch(), all_types_batch().slice(9, 5)] {
             let exported = ColumnarBatch::from_record_batch(&batch);
             for buffer in exported.columns.iter().flat_map(all_buffers) {
-                let copy = realign(buffer);
+                let buffer = &buffer.buffer;
+                let copy = copy_aligned(buffer);
                 assert_eq!(copy.as_slice(), buffer.as_slice());
                 assert!(copy.is_empty() || is_aligned(copy.as_ptr()));
             }
@@ -736,6 +760,70 @@ mod tests {
         assert_eq!(c.allocation.detach(), -c.allocation.bytes);
         // Balanced: every detach had its attach, so no counter wrapped.
         for buffer in [a, c] {
+            assert_eq!(buffer.allocation.live_buffers.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn dictionary_shared_across_ipc_batches_is_copied_into_each_batch() {
+        // One dictionary message, then two record batches that use it.
+        let values: ArrayRef = Arc::new(StringArray::from(vec![Some("x"), None, Some("zzz")]));
+        let batch = |keys: Vec<i32>| {
+            let column = DictionaryArray::new(Int32Array::from(keys), Arc::clone(&values));
+            RecordBatch::try_from_iter([("d", Arc::new(column) as ArrayRef)]).unwrap()
+        };
+        let (first, second) = (batch(vec![0, 1, 2]), batch(vec![2, 2, 0, 1]));
+        let mut ipc = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut ipc, &first.schema()).unwrap();
+        writer.write(&first).unwrap();
+        writer.write(&second).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        let decoded = StreamReader::try_new(Cursor::new(ipc), None)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(decoded, [first, second]);
+
+        // The trigger: the reader keeps the decoded dictionary and shares
+        // its values allocation with every batch that uses it.
+        let shared =
+            |batch: &RecordBatch| batch.column(0).to_data().child_data()[0].buffers()[1].data_ptr();
+        assert_eq!(shared(&decoded[0]), shared(&decoded[1]));
+
+        let exported: Vec<_> = decoded
+            .iter()
+            .map(ColumnarBatch::from_record_batch)
+            .collect();
+        let mut owners: HashMap<_, usize> = HashMap::new();
+        for (i, (ours, batch)) in exported.iter().zip(&decoded).enumerate() {
+            // Same values, in copies (checked buffer by buffer).
+            assert_c_data_interface(&ours.columns[0], &batch.column(0).to_data(), false);
+            for buffer in all_buffers(&ours.columns[0]) {
+                if buffer.buffer.is_empty() {
+                    continue;
+                }
+                let owner = *owners.entry(buffer.buffer.data_ptr()).or_insert(i);
+                assert_eq!(owner, i, "an allocation is exported by two batches");
+            }
+        }
+
+        // V8 sees each live native allocation exactly once: what both
+        // batches report while alive is the size of what they keep alive.
+        let live: Vec<_> = exported
+            .iter()
+            .flat_map(|batch| all_buffers(&batch.columns[0]))
+            .filter(|buffer| !buffer.buffer.is_empty())
+            .collect();
+        let kept_alive: HashMap<_, _> = live
+            .iter()
+            .map(|buffer| (buffer.buffer.data_ptr(), buffer.allocation.bytes))
+            .collect();
+        let reported: i64 = live.iter().map(|buffer| buffer.allocation.attach()).sum();
+        assert_eq!(reported, kept_alive.values().sum::<i64>());
+        let released: i64 = live.iter().map(|buffer| buffer.allocation.detach()).sum();
+        assert_eq!(released, -reported);
+        for buffer in live {
             assert_eq!(buffer.allocation.live_buffers.load(Ordering::Acquire), 0);
         }
     }

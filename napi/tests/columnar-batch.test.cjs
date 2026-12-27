@@ -28,9 +28,17 @@ const BATCHES = [
   [[100, null], [101, 'x'], [102, 'yy'], [103, 'zzz']],
 ];
 const ROWS = BATCHES.flat().length;
+// The same schema with `name` Dictionary<Int32, Utf8>: one dictionary
+// message ['a', 'bb'], then the batches [[1, 'a'], [2, 'bb']] and
+// [[3, 'bb'], [4, 'a']], which both use it.
+const DICTIONARY_STREAM = {
+  attachment: '/////9AAAAAQAAAAAAAKAAwACgAJAAQACgAAAAgAAAAAAQQAxP///wQAAAACAAAAdAAAABQAAAAQABgAFAAOAA8ABAAQAAgAEAAAADgAAAAsAAAAAAABBRAAAAAsAAAACAAIAAAABAAIAAAABAAAALj///8gAAAAAAAAAQAAAAAEAAQABAAAAAQAAABuYW1lAAAAABAAFAAQAA4ADwAEAAAACAAQAAAAGAAAACAAAAAAAAECHAAAAAgADAAEAAsACAAAACAAAAAAAAABAAAAAAIAAABpZAAA/////6gAAAAQAAAADAAYABYAFQAEAAgADAAAABwAAAAgAAAAAAAAAAAAAAAAAgQACAAKAAAABAAIAAAAEAAAAAAACgAYAAwACAAEAAoAAAAsAAAAEAAAAAIAAAAAAAAAAAAAAAEAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAACAAAAAAAAAAMAAAAAAAAABgAAAAAAAAAAwAAAAAAAAD/AAAAAAAAAAAAAAABAAAAAwAAAAAAAABhYmIAAAAAAP////+4AAAAEAAAAAwAGgAYABcABAAIAAwAAAAgAAAAIAAAAAAAAAAAAAAAAAAAAwQACgAYAAwACAAEAAoAAAA8AAAAEAAAAAIAAAAAAAAAAAAAAAIAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAABAAAAAAAAAAgAAAAAAAAACAAAAAAAAAAQAAAAAAAAAAEAAAAAAAAAGAAAAAAAAAAIAAAAAAAAAP8AAAAAAAAAAQAAAAIAAAD/AAAAAAAAAAAAAAABAAAA/////7gAAAAQAAAADAAaABgAFwAEAAgADAAAACAAAAAgAAAAAAAAAAAAAAAAAAADBAAKABgADAAIAAQACgAAADwAAAAQAAAAAgAAAAAAAAAAAAAAAgAAAAIAAAAAAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAEAAAAAAAAACAAAAAAAAAAIAAAAAAAAABAAAAAAAAAAAQAAAAAAAAAYAAAAAAAAAAgAAAAAAAAA/wAAAAAAAAADAAAABAAAAP8AAAAAAAAAAQAAAAAAAAD/////AAAAAA==',
+  rows: 4,
+};
 
-// Every statement on the mock server succeeds with ATTACHMENT inline.
-async function withServer(run) {
+// Every statement on the mock server succeeds with `stream` (ATTACHMENT
+// by default) inline.
+async function withServer(run, stream = { attachment: ATTACHMENT, rows: ROWS }) {
   let statements = 0;
   const server = http.createServer((req, res) => {
     req.resume();
@@ -40,9 +48,9 @@ async function withServer(run) {
     if (route === 'POST /api/2.0/sql/warehouses/0000000000000001/sessions') {
       body = { session_id: '00000000-0000-0000-0000-000000000001' };
     } else if (route === 'POST /api/2.0/sql/statements') {
-      body = result(`stmt-${++statements}`);
+      body = result(`stmt-${++statements}`, stream);
     } else if (route.startsWith('GET /api/2.0/sql/statements/')) {
-      body = result(route.split('/').pop());
+      body = result(route.split('/').pop(), stream);
     }
     res.end(JSON.stringify(body));
   });
@@ -66,7 +74,7 @@ async function withServer(run) {
   }
 }
 
-function result(statementId) {
+function result(statementId, { attachment, rows }) {
   return {
     statement_id: statementId,
     status: { state: 'SUCCEEDED' },
@@ -80,10 +88,10 @@ function result(statementId) {
         ],
       },
       total_chunk_count: 1,
-      total_row_count: ROWS,
+      total_row_count: rows,
       truncated: false,
     },
-    result: { chunk_index: 0, row_offset: 0, row_count: ROWS, attachment: ATTACHMENT },
+    result: { chunk_index: 0, row_offset: 0, row_count: rows, attachment },
   };
 }
 
@@ -179,6 +187,17 @@ test('both fetch methods reject with InvalidStatementHandle after close()', asyn
     await assert.rejects(handle.fetchNextBatch(), assertKernelError('InvalidStatementHandle'));
     await assert.rejects(handle.fetchNextColumnarBatch(), assertKernelError('InvalidStatementHandle'));
   });
+});
+
+test('a write to one batch\'s dictionary does not reach a later batch', async () => {
+  await withServer(async (connection) => {
+    const statement = await connection.executeStatement('SELECT id, name FROM t');
+    const first = (await statement.fetchNextColumnarBatch()).columns[1].dictionary;
+    assert.equal(first.buffers[2].toString(), 'abb');
+    first.buffers[2].fill('?');
+    const second = (await statement.fetchNextColumnarBatch()).columns[1].dictionary;
+    assert.equal(second.buffers[2].toString(), 'abb');
+  }, DICTIONARY_STREAM);
 });
 
 test('a kept buffer stays valid after its batch, the statement and the session are gone', async () => {

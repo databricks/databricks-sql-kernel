@@ -10,7 +10,9 @@
  * - `columns[i]` holds field `i` of the `schema()` payload. Types come
  *   only from that schema: the batch carries no type information, and
  *   no value is converted or formatted in native code.
- * - Each `Buffer` is a zero-copy view over native Arrow memory. It stays
+ * - Each `Buffer` is a zero-copy view over the batch's native Arrow
+ *   memory, except dictionary values: the kernel shares those with its
+ *   later batches, so each batch gets its own copy. A `Buffer` stays
  *   valid until JS garbage-collects it, whatever happens to this object,
  *   to later fetches, or to `cancel()` / `close()` of the handle.
  * - V8 does not see that native memory on its own. While any buffer over
@@ -20,11 +22,12 @@
  *   `byteOffset` 0, so typed-array views over it never throw `RangeError`.
  *   A buffer whose native start is not aligned is copied once. Where the
  *   runtime forbids external buffers, every buffer is a copy.
- * - Never write to a `Buffer`. Node has no read-only `Buffer`, but each
- *   one aliases immutable Arrow memory owned by the kernel and possibly
- *   shared with other buffers, other columns and the kernel's own copy
- *   of the batch. Writing to it is undefined behaviour and can corrupt
- *   other columns. To mutate, copy first (e.g. `Buffer.from(buf)`).
+ * - Never write to a `Buffer`. Node has no read-only `Buffer`, but
+ *   writes are unsupported: each `Buffer` is a view of immutable Arrow
+ *   data. A write cannot reach native state or other batches (native
+ *   code does not read a batch again once it is returned), but every
+ *   view over the same bytes sees it. To mutate, copy first (e.g.
+ *   `Buffer.from(buf)`).
  */
 export interface ColumnarBatch {
   /** Number of rows in the batch. */
