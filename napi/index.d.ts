@@ -20,8 +20,11 @@
  *   `byteOffset` 0, so typed-array views over it never throw `RangeError`.
  *   A buffer whose native start is not aligned is copied once. Where the
  *   runtime forbids external buffers, every buffer is a copy.
- * - Buffers are read-only: they may share memory with each other and
- *   with the kernel's own copy of the batch.
+ * - Never write to a `Buffer`. Node has no read-only `Buffer`, but each
+ *   one aliases immutable Arrow memory owned by the kernel and possibly
+ *   shared with other buffers, other columns and the kernel's own copy
+ *   of the batch. Writing to it is undefined behaviour and can corrupt
+ *   other columns. To mutate, copy first (e.g. `Buffer.from(buf)`).
  */
 export interface ColumnarBatch {
   /** Number of rows in the batch. */
@@ -993,7 +996,9 @@ export declare class AsyncResultHandle {
    * Pull the next batch as Arrow arrays rather than Arrow IPC bytes.
    * Returns `null` when the stream is exhausted. Column types are
    * those of `schema()`; see `ColumnarBatch` for the buffer layout,
-   * lifetime, alignment and memory contract.
+   * lifetime, alignment and memory contract. Never write to the
+   * returned buffers: they alias immutable, shared native memory, so a
+   * write is undefined behaviour. Copy first to mutate.
    *
    * Shares one result cursor with `fetchNextBatch()`: the two can be
    * mixed, and each call consumes exactly one batch. Same lock, error
@@ -1345,7 +1350,9 @@ export declare class Statement {
    * Pull the next batch as Arrow arrays rather than Arrow IPC bytes.
    * Returns `null` when the stream is exhausted. Column types are
    * those of `schema()`; see `ColumnarBatch` for the buffer layout,
-   * lifetime, alignment and memory contract.
+   * lifetime, alignment and memory contract. Never write to the
+   * returned buffers: they alias immutable, shared native memory, so a
+   * write is undefined behaviour. Copy first to mutate.
    *
    * Shares one result cursor with `fetchNextBatch()`: the two can be
    * mixed, and each call consumes exactly one batch. Same lock, error

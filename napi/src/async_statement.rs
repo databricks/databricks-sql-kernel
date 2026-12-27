@@ -561,7 +561,9 @@ impl AsyncResultHandle {
     /// Pull the next batch as Arrow arrays rather than Arrow IPC bytes.
     /// Returns `null` when the stream is exhausted. Column types are
     /// those of `schema()`; see `ColumnarBatch` for the buffer layout,
-    /// lifetime, alignment and memory contract.
+    /// lifetime, alignment and memory contract. Never write to the
+    /// returned buffers: they alias immutable, shared native memory, so a
+    /// write is undefined behaviour. Copy first to mutate.
     ///
     /// Shares one result cursor with `fetchNextBatch()`: the two can be
     /// mixed, and each call consumes exactly one batch. Same lock, error

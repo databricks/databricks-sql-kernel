@@ -57,8 +57,11 @@ const BUFFER_ALIGNMENT: usize = 8;
 ///   `byteOffset` 0, so typed-array views over it never throw `RangeError`.
 ///   A buffer whose native start is not aligned is copied once. Where the
 ///   runtime forbids external buffers, every buffer is a copy.
-/// - Buffers are read-only: they may share memory with each other and
-///   with the kernel's own copy of the batch.
+/// - Never write to a `Buffer`. Node has no read-only `Buffer`, but each
+///   one aliases immutable Arrow memory owned by the kernel and possibly
+///   shared with other buffers, other columns and the kernel's own copy
+///   of the batch. Writing to it is undefined behaviour and can corrupt
+///   other columns. To mutate, copy first (e.g. `Buffer.from(buf)`).
 #[napi(object, object_from_js = false)]
 pub struct ColumnarBatch {
     /// Number of rows in the batch.
@@ -266,6 +269,10 @@ impl ToNapiValue for ColumnarBuffer {
             )?;
             return Ok(value);
         }
+        // SAFETY: `cast_mut()` is only there because
+        // `napi_create_external_buffer` takes `*mut c_void`. This binding
+        // never writes through `data`, and `ColumnarBatch` forbids JS
+        // writes: the Arrow memory is immutable and may be shared.
         let data = val.buffer.as_ptr().cast_mut().cast::<c_void>();
         let allocation = Arc::clone(&val.allocation);
         // The hint owns a reference to the Arrow memory until
