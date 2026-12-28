@@ -30,10 +30,10 @@ pub enum AuthType {
     OAuthU2m,
 }
 
-impl TryFrom<&str> for AuthType {
-    type Error = crate::kernel_error::Error;
+impl std::str::FromStr for AuthType {
+    type Err = crate::kernel_error::Error;
 
-    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         match value {
             "access_token" => Ok(AuthType::AccessToken),
             "oauth_m2m" => Ok(AuthType::OAuthM2m),
@@ -43,6 +43,14 @@ impl TryFrom<&str> for AuthType {
                 value
             ))),
         }
+    }
+}
+
+impl TryFrom<&str> for AuthType {
+    type Error = crate::kernel_error::Error;
+
+    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
@@ -137,6 +145,18 @@ mod tests {
         assert!(AuthType::try_from("0").is_err());
         assert!(AuthType::try_from("11").is_err());
         assert!(AuthType::try_from("").is_err());
+    }
+
+    #[test]
+    fn test_auth_type_from_str() {
+        assert_eq!(
+            "access_token".parse::<AuthType>().unwrap(),
+            AuthType::AccessToken
+        );
+        assert_eq!("oauth_m2m".parse::<AuthType>().unwrap(), AuthType::OAuthM2m);
+        assert_eq!("oauth_u2m".parse::<AuthType>().unwrap(), AuthType::OAuthU2m);
+        assert!("pat".parse::<AuthType>().is_err());
+        assert!("".parse::<AuthType>().is_err());
     }
 
     #[test]
