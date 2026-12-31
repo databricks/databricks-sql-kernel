@@ -87,3 +87,56 @@ id = "RUSTSEC-2026-0555"
 # timezone support needs chrono-tz, including in Arrow 60.2.0.
 ignoreUntil = 2027-02-28
 reason = "chrono-tz is unmaintained, with no reported vulnerability. Required by Arrow for ADBC named timezones; Arrow 60.2.0 still depends on it. Reassess the Arrow timezone backend by expiry."
+
+[[IgnoredVulns]]
+id = "GHSA-698m-q5wh-jf73"
+# jsonwebtoken <= 11.1.0 (no fix): an HS256/384/512 DecodingKey built from an
+# empty secret or an oct JWK with k = "" verifies tokens forged with that
+# empty key.
+#
+# Not reachable here, for the same reason as GHSA-h395-gr6q-cpjc above: the
+# kernel only signs client assertions with RSA or EC keys
+# (`jsonwebtoken::encode` in src/auth/oauth/jwt_key.rs). It never builds a
+# DecodingKey or verifies a token outside the `#[cfg(test)]` module in
+# src/auth/oauth/jwt_m2m.rs, which checks an RS256 signature.
+ignoreUntil = 2027-03-31
+reason = "jsonwebtoken empty-HMAC-key forgery is in token verification; the kernel only signs RSA/EC client assertions and never verifies JWTs outside tests. No fixed release."
+
+[[IgnoredVulns]]
+id = "GHSA-4gj5-m54m-9gq6"
+# jsonwebtoken <= 11.0.0 (no fix): aud, iss or sub claims of the wrong JSON
+# type skip their validation check. An incomplete fix of GHSA-h395-gr6q-cpjc
+# above, and not reachable for the same reason: the kernel never decodes or
+# validates JWTs outside tests.
+ignoreUntil = 2027-03-31
+reason = "jsonwebtoken claim-validation bypass (incomplete GHSA-h395 fix) is in the decode path; the kernel only signs JWTs. No fixed release."
+
+[[IgnoredVulns]]
+id = "GHSA-95wf-3g22-8397"
+# smallvec <= 2.0.0-rc.1: `impl Zeroize for SmallVec` leaves old inline bytes
+# after a spill. The advisory's range also covers every 1.x release, but the
+# Zeroize impl exists only in the 2.0 release candidates: smallvec 1.15.2 and
+# 1.16.4 (the versions in our lockfiles) have no `zeroize` feature or code.
+ignoreUntil = 2027-03-31
+reason = "smallvec Zeroize bug exists only in 2.0 release candidates; the 1.15.2/1.16.4 we lock have no zeroize feature or code."
+
+[[IgnoredVulns]]
+id = "GHSA-jqjp-p5r9-w9gv"
+# smallvec <= 2.0.0-rc.2: BorshDeserialize skips borsh's zero-size element
+# check. Like GHSA-95wf-3g22-8397 above, the advisory's range covers 1.x, but
+# the borsh impl exists only in the 2.0 release candidates; smallvec 1.x has
+# no `borsh` feature or code.
+ignoreUntil = 2027-03-31
+reason = "smallvec borsh deserialization bug exists only in 2.0 release candidates; the 1.15.2/1.16.4 we lock have no borsh feature or code."
+
+[[IgnoredVulns]]
+id = "GHSA-5pq6-3fh2-3h7f"
+# block-buffer 0.11.0 through 0.12.1 (no fix): safe code in another crate can
+# call `<Eager as Sealed>::get_pos` through a `K: BufferKind` bound on a block
+# it never initialized, reading uninitialized memory.
+#
+# Not reachable here: block-buffer 0.12.1 arrives through digest 0.11 and
+# cipher 0.5 (hmac, pbkdf2, aes, cbc), which only pass it their own
+# initialized buffers. No kernel crate names block_buffer or BufferKind.
+ignoreUntil = 2027-03-31
+reason = "block-buffer get_pos UB needs a crate to call the sealed trait on an uninitialized block; only digest/cipher use block-buffer here, on their own buffers. No fixed release."
