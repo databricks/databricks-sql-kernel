@@ -32,11 +32,17 @@
 //! [`sea`]: self::sea
 
 pub mod http;
+pub(crate) mod proxy_negotiate;
+pub(crate) mod proxy_relay;
 pub mod retry;
 pub mod sea;
+#[cfg(feature = "tls-rustls")]
+pub(crate) mod tls_provider;
+#[cfg(all(windows, feature = "tls-rustls"))]
+pub(crate) mod tls_revocation;
 pub(crate) mod transport;
 
-fn error_chain<'a>(
+pub(crate) fn error_chain<'a>(
     error: &'a (dyn std::error::Error + 'static),
 ) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
     std::iter::successors(Some(error), |error| {

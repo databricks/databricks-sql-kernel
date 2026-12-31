@@ -18,6 +18,7 @@
 //! SQL Statement Execution API (REST-based).
 
 use crate::client::retry::RequestType;
+use crate::client::transport::ExecutionParams;
 use crate::client::{
     ChunkLinkFetchResult, DatabricksHttpClient, DirectOutcome, ExecuteResponse, ExecuteResult,
     ExecuteResultData, ExecutionTimeout, InlineChunkFetchResult, SessionAttribution, SessionInfo,
@@ -27,12 +28,15 @@ use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
 use crate::metadata::sql::SqlCommandBuilder;
 use crate::reader::ResultReaderFactory;
-use crate::telemetry::ExecutionResultFormat;
+use crate::statement::timeout::{
+    CleanupAction, StatementCleanupManager, ABANDONED_METADATA_CLEANUP,
+};
+use crate::telemetry::{ExecutionResultFormat, StatementTelemetry};
 use crate::types::cloudfetch::CloudFetchLink;
 use crate::types::sea::{
     CompressionCodec, CreateSessionRequest, CreateSessionResponse, ExecuteParams,
     ExecuteStatementRequest, GetChunksResponse, SessionExecutionMode, SessionVersion,
-    StatementExecutionResponse, StatementState,
+    StatementExecutionResponse, StatementParameterSet, StatementState,
 };
 use async_trait::async_trait;
 use reqwest::Method;
@@ -98,6 +102,91 @@ struct ExecutionRequest {
     metadata_operation: Option<MetadataOperation>,
 }
 
+/// Cleanup for an abandoned metadata statement in `state`: cancel a statement
+/// that may still run, close a terminal one, and skip one already closed.
+fn abandoned_cleanup_action(state: StatementState) -> Option<CleanupAction> {
+    match state {
+        StatementState::Closed => None,
+        StatementState::Pending | StatementState::Running => Some(CleanupAction::CancelAndClose),
+        _ => Some(CleanupAction::Close),
+    }
+}
+
+/// Best-effort statement cleanup when a metadata future is dropped before
+/// handing ownership to a result stream.
+struct MetadataAbortGuard<'a> {
+    transport: &'a SeaRestTransport,
+    statement: std::sync::Mutex<Option<(String, StatementState)>>,
+}
+
+impl MetadataAbortGuard<'_> {
+    fn record(&self, statement_id: String, state: StatementState) {
+        *self.statement.lock().unwrap_or_else(|e| e.into_inner()) = Some((statement_id, state));
+    }
+
+    fn update_state(&self, state: StatementState) {
+        if let Some((_, current)) = self
+            .statement
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            *current = state;
+        }
+    }
+
+    fn disarm(&self) {
+        *self.statement.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl Drop for MetadataAbortGuard<'_> {
+    fn drop(&mut self) {
+        let Some((statement_id, state)) = self
+            .statement
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+        self.transport.spawn_statement_cleanup(statement_id, state);
+    }
+}
+
+/// Cleans up a statement if a spawned POST landed in the oneshot right before
+/// the caller future was dropped and never polled the receiver again. Closing
+/// the receiver first makes a send that races the drop fail, so the spawned
+/// task cleans up that statement itself.
+struct InflightPostGuard<'a> {
+    rx: Option<tokio::sync::oneshot::Receiver<Result<ExecuteResponse>>>,
+    transport: &'a SeaRestTransport,
+}
+
+impl Drop for InflightPostGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.rx.take() {
+            rx.close();
+            if let Ok(Ok(response)) = rx.try_recv() {
+                self.transport
+                    .spawn_statement_cleanup(response.statement_id, response.status.state);
+            }
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct BatchRequest<'a> {
+    #[serde(flatten)]
+    statement: ExecuteStatementRequest,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    parameter_sets: &'a [StatementParameterSet],
+}
+
+fn slice_is_empty<T>(values: &&[T]) -> bool {
+    values.is_empty()
+}
+
 /// Internal terminal-outcome for a single SEA statement response.
 ///
 /// Used by the shared decoder [`SeaRestTransport::terminal_outcome`]
@@ -156,15 +245,19 @@ struct TerminalExecutionFailure {
 
 /// Read the statement id used to attribute and clean up a client timeout.
 /// Recovering a poisoned observer preserves best-effort cleanup after a panic.
-fn timeout_query_id(params: &ExecuteParams) -> Option<String> {
-    params.inflight_id_observer.as_ref().and_then(|slot| {
-        slot.lock()
-            .unwrap_or_else(|poisoned| {
-                warn!("in-flight statement id lock poisoned; recovering for timeout cleanup");
-                poisoned.into_inner()
-            })
-            .clone()
-    })
+fn timeout_query_id(params: &ExecutionParams) -> Option<String> {
+    params
+        .scalar
+        .inflight_id_observer
+        .as_ref()
+        .and_then(|slot| {
+            slot.lock()
+                .unwrap_or_else(|poisoned| {
+                    warn!("in-flight statement id lock poisoned; recovering for timeout cleanup");
+                    poisoned.into_inner()
+                })
+                .clone()
+        })
 }
 
 /// SEA client for the Databricks SQL Statement Execution API.
@@ -182,6 +275,7 @@ pub(crate) struct SeaRestTransport {
     session_version: AtomicI64,
     reader_factory: OnceLock<ResultReaderFactory>,
     runtime_handle: OnceLock<RuntimeHandle>,
+    statement_cleanup: OnceLock<StatementCleanupManager>,
 }
 
 impl std::fmt::Debug for SeaRestTransport {
@@ -224,6 +318,7 @@ impl SeaRestTransport {
             session_version: AtomicI64::new(NO_SESSION_VERSION),
             reader_factory: OnceLock::new(),
             runtime_handle: OnceLock::new(),
+            statement_cleanup: OnceLock::new(),
         }
     }
 
@@ -235,6 +330,11 @@ impl SeaRestTransport {
     ) {
         let _ = self.reader_factory.set(reader_factory);
         let _ = self.runtime_handle.set(runtime_handle);
+    }
+
+    /// Share the session's bounded cleanup for abandoned metadata statements.
+    pub(crate) fn set_statement_cleanup(&self, cleanup: StatementCleanupManager) {
+        let _ = self.statement_cleanup.set(cleanup);
     }
 
     fn reader_factory(&self) -> Result<&ResultReaderFactory> {
@@ -586,6 +686,7 @@ impl SeaRestTransport {
         response: ExecuteResponse,
         timeout: ExecutionTimeout,
         status_request_in_flight: &AtomicBool,
+        poll_telemetry: Option<&StatementTelemetry>,
     ) -> Result<(ExecuteResponse, bool)> {
         let started = std::time::Instant::now();
         let mut current_response = response;
@@ -595,7 +696,7 @@ impl SeaRestTransport {
             match current_response.status.state {
                 StatementState::Pending | StatementState::Running => {
                     if matches!(timeout, ExecutionTimeout::Default)
-                        && started.elapsed() > self.config.poll_timeout
+                        && started.elapsed() >= self.config.poll_timeout
                     {
                         return Err(Error::timeout().message("Statement execution timed out"));
                     }
@@ -626,6 +727,7 @@ impl SeaRestTransport {
                         "Polling statement status"
                     );
                     status_request_in_flight.store(true, Ordering::Release);
+                    let status_started = std::time::Instant::now();
                     let status_result = self
                         .get_statement_status_raw(
                             &current_response.statement_id,
@@ -634,6 +736,9 @@ impl SeaRestTransport {
                         .await;
                     status_request_in_flight.store(false, Ordering::Release);
                     current_response = status_result?;
+                    if let Some(telemetry) = poll_telemetry {
+                        telemetry.record_poll(status_started.elapsed());
+                    }
                     response_from_poll = true;
                 }
                 StatementState::Succeeded
@@ -646,15 +751,42 @@ impl SeaRestTransport {
         }
     }
 
-    /// Call the execute statement API endpoint (without polling or reader creation).
-    async fn call_execute_api(
+    fn spawn_statement_cleanup(&self, statement_id: String, state: StatementState) {
+        let Some(action) = abandoned_cleanup_action(state) else {
+            return;
+        };
+        if statement_id.is_empty() {
+            return;
+        }
+        let (Some(runtime), Some(cleanup), Ok(transport)) = (
+            self.runtime_handle.get(),
+            self.statement_cleanup.get(),
+            self.reader_factory()
+                .and_then(ResultReaderFactory::transport),
+        ) else {
+            debug!(
+                "abandoned metadata statement {statement_id}: no runtime or transport for cleanup"
+            );
+            return;
+        };
+        cleanup.dispatch(
+            runtime,
+            transport,
+            Some(statement_id),
+            action,
+            ABANDONED_METADATA_CLEANUP,
+        );
+    }
+
+    fn build_execute_request(
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        scalar: &ExecuteParams,
+        params: &ExecutionParams,
         request_type: RequestType,
         metadata_operation: Option<MetadataOperation>,
-    ) -> Result<ExecuteResponse> {
+    ) -> Result<reqwest::Request> {
         let url = format!("{}/statements", self.base_url());
 
         let (warehouse_id, session_id) = match self.session_route.get() {
@@ -664,21 +796,29 @@ impl SeaRestTransport {
             ),
             Some(SessionRoute::Realtime { .. }) => (None, None),
         };
+        let compression = if params
+            .lz4_compression
+            .unwrap_or(self.config.lz4_compression_enabled)
+        {
+            "LZ4_FRAME"
+        } else {
+            "NONE"
+        };
         let request_body = ExecuteStatementRequest {
             warehouse_id,
             statement: sql.to_string(),
             session_id,
             session_version: self.current_session_version(),
-            catalog: params.catalog.clone(),
-            schema: params.schema.clone(),
+            catalog: scalar.catalog.clone(),
+            schema: scalar.schema.clone(),
             disposition: "INLINE_OR_EXTERNAL_LINKS".to_string(),
             format: "ARROW_STREAM".to_string(),
-            wait_timeout: params.wait_timeout.clone(),
-            on_wait_timeout: params.on_wait_timeout.clone(),
-            row_limit: params.row_limit,
-            result_compression: Some("LZ4_FRAME".to_string()),
-            parameters: params.parameters.clone(),
-            query_tags: params.query_tags.clone(),
+            wait_timeout: scalar.wait_timeout.clone(),
+            on_wait_timeout: scalar.on_wait_timeout.clone(),
+            row_limit: scalar.row_limit,
+            result_compression: Some(compression.to_string()),
+            parameters: scalar.parameters.clone(),
+            query_tags: scalar.query_tags.clone(),
         };
 
         debug!("Executing statement at {}: {}", url, sql);
@@ -701,10 +841,8 @@ impl SeaRestTransport {
         // a flag whose only settings are "faster" and "same but slower" is a
         // support liability rather than a feature.)
         //
-        // The synchronous-only condition comes free from `request_type`: the
-        // async path routes through `submit_statement` with
-        // `RequestType::ExecuteStatement`, so `ExecuteMetadataQuery` only ever
-        // reaches here on the synchronous path.
+        // Metadata queries always run through `execute_and_read`, including
+        // submitted pollable operations, so the header is safe here.
         if request_type == RequestType::ExecuteMetadataQuery {
             debug!("Adding {SEA_SYNC_METADATA_HEADER} for synchronous metadata query");
             builder = builder.header(SEA_SYNC_METADATA_HEADER, "true");
@@ -717,11 +855,22 @@ impl SeaRestTransport {
             }
         }
 
-        let request = builder.json(&request_body).build().map_err(|e| {
-            Error::invalid_argument().message(format!("Failed to build request: {e}"))
-        })?;
+        let request_body = BatchRequest {
+            statement: request_body,
+            parameter_sets: &params.parameter_sets,
+        };
+        builder
+            .json(&request_body)
+            .build()
+            .map_err(|e| Error::invalid_argument().message(format!("Failed to build request: {e}")))
+    }
 
-        let response = self.http_client.execute(request, request_type).await?;
+    async fn send_execute_request(
+        http_client: Arc<DatabricksHttpClient>,
+        request: reqwest::Request,
+        request_type: RequestType,
+    ) -> Result<ExecuteResponse> {
+        let response = http_client.execute(request, request_type).await?;
         // Parse the raw bytes: `text()` would copy a multi-MB inline-Arrow
         // body into a `String` first.
         let body = response
@@ -737,14 +886,113 @@ impl SeaRestTransport {
                 ))
             })?;
 
-        self.observe_session_version(sea_response.status.session_version);
-
         debug!(
             "Execute response: statement_id={}, status={:?}",
             sea_response.statement_id, sea_response.status.state
         );
 
         Self::convert_response(sea_response)
+    }
+
+    /// Call the execute statement API endpoint (without polling or reader creation).
+    async fn call_execute_api(
+        &self,
+        session_id: &str,
+        sql: &str,
+        scalar: &ExecuteParams,
+        params: &ExecutionParams,
+        request_type: RequestType,
+        metadata_operation: Option<MetadataOperation>,
+    ) -> Result<ExecuteResponse> {
+        let request = self.build_execute_request(
+            session_id,
+            sql,
+            scalar,
+            params,
+            request_type,
+            metadata_operation,
+        )?;
+        let response =
+            Self::send_execute_request(Arc::clone(&self.http_client), request, request_type)
+                .await?;
+        self.observe_session_version(response.status.session_version);
+        Ok(response)
+    }
+
+    /// Execute the POST on a spawned task so that dropping the caller mid-POST
+    /// still cancels and closes any server statement once the reply arrives.
+    async fn call_execute_api_with_abort_cleanup(
+        &self,
+        session_id: &str,
+        sql: &str,
+        params: &ExecutionParams,
+        request: ExecutionRequest,
+    ) -> Result<ExecuteResponse> {
+        let Some(runtime) = self.runtime_handle.get() else {
+            return self
+                .call_execute_api(
+                    session_id,
+                    sql,
+                    &params.scalar,
+                    params,
+                    request.request_type,
+                    request.metadata_operation,
+                )
+                .await;
+        };
+        let built = self.build_execute_request(
+            session_id,
+            sql,
+            &params.scalar,
+            params,
+            request.request_type,
+            request.metadata_operation,
+        )?;
+        let http_client = Arc::clone(&self.http_client);
+        let transport = self
+            .reader_factory()
+            .and_then(ResultReaderFactory::transport)
+            .ok();
+        let cleanup = self.statement_cleanup.get().cloned();
+        let cleanup_runtime = runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // The POST keeps the caller's call context; cleanup after an abandoned
+        // POST goes through the session's bounded cleanup, which runs without one.
+        let post = tracing::Instrument::in_current_span(async move {
+            let result = Self::send_execute_request(http_client, built, request.request_type).await;
+            let Err(Ok(response)) = tx.send(result) else {
+                return;
+            };
+            if let (Some(transport), Some(cleanup), Some(action)) = (
+                transport,
+                cleanup,
+                abandoned_cleanup_action(response.status.state),
+            ) {
+                cleanup.dispatch(
+                    &cleanup_runtime,
+                    transport,
+                    Some(response.statement_id),
+                    action,
+                    ABANDONED_METADATA_CLEANUP,
+                );
+            }
+        });
+        crate::auth::call_context::spawn_in_call_context(runtime, post);
+        let mut inflight = InflightPostGuard {
+            rx: Some(rx),
+            transport: self,
+        };
+        let response = inflight
+            .rx
+            .as_mut()
+            .expect("receiver present")
+            .await
+            .map_err(|_| {
+                Error::internal().message("metadata execute task ended without a response")
+            })??;
+        inflight.rx = None;
+        self.observe_session_version(response.status.session_version);
+        Ok(response)
     }
 
     /// Convert SEA response to internal ExecuteResponse.
@@ -789,45 +1037,65 @@ impl SeaRestTransport {
     }
 
     /// Execute through terminal-state mapping, without creating a reader.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_to_terminal(
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        params: &ExecutionParams,
         request: ExecutionRequest,
         timeout: ExecutionTimeout,
         status_request_in_flight: &AtomicBool,
+        metadata_abort: Option<&MetadataAbortGuard<'_>>,
     ) -> std::result::Result<TerminalExecution, TerminalExecutionFailure> {
-        let response = self
-            .call_execute_api(
+        let response = if metadata_abort.is_some() {
+            self.call_execute_api_with_abort_cleanup(session_id, sql, params, request)
+                .await
+        } else {
+            self.call_execute_api(
                 session_id,
                 sql,
+                &params.scalar,
                 params,
                 request.request_type,
                 request.metadata_operation,
             )
             .await
-            .map_err(|error| TerminalExecutionFailure {
-                statement_id: None,
-                error,
-            })?;
+        }
+        .map_err(|error| TerminalExecutionFailure {
+            statement_id: None,
+            error,
+        })?;
         let statement_id = response.statement_id.clone();
+
+        if let Some(guard) = metadata_abort.filter(|_| !statement_id.is_empty()) {
+            guard.record(statement_id.clone(), response.status.state);
+        }
 
         // Publish the server statement id to the caller's canceller slot before
         // polling so a concurrent canceller can target a running sync query.
-        if let Some(observer) = params.inflight_id_observer.as_ref() {
+        if let Some(observer) = params.scalar.inflight_id_observer.as_ref() {
             if let Ok(mut slot) = observer.lock() {
                 *slot = Some(statement_id.clone());
             }
         }
 
         let (response, response_from_poll) = self
-            .wait_for_terminal(response, timeout, status_request_in_flight)
+            .wait_for_terminal(
+                response,
+                timeout,
+                status_request_in_flight,
+                params.status_poll_telemetry.as_ref(),
+            )
             .await
             .map_err(|error| TerminalExecutionFailure {
                 statement_id: Some(statement_id.clone()),
                 error,
             })?;
+
+        if let Some(guard) = metadata_abort {
+            guard.update_state(response.status.state);
+        }
 
         let outcome = match Self::terminal_outcome(response) {
             StatementOutcome::Done(response) => TerminalExecutionOutcome::Succeeded(response),
@@ -892,7 +1160,7 @@ impl SeaRestTransport {
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        params: &ExecutionParams,
         request_type: RequestType,
         metadata_operation: Option<MetadataOperation>,
         timeout: ExecutionTimeout,
@@ -917,6 +1185,16 @@ impl SeaRestTransport {
         //     non-retriable 4xx / 5xx on that GET propagates up.
         //
         let status_request_in_flight = AtomicBool::new(false);
+        let arm_abort_cleanup =
+            request_type == RequestType::ExecuteMetadataQuery || params.abort_cleanup;
+        // Every caller that arms the guard runs without a client deadline, so the
+        // deadline branches below never leave an armed guard to repeat the timeout
+        // cleanup.
+        debug_assert!(!arm_abort_cleanup || !matches!(timeout, ExecutionTimeout::Deadline(_)));
+        let metadata_abort = arm_abort_cleanup.then(|| MetadataAbortGuard {
+            transport: self,
+            statement: std::sync::Mutex::new(None),
+        });
         let execution = self.execute_to_terminal(
             session_id,
             sql,
@@ -927,6 +1205,7 @@ impl SeaRestTransport {
             },
             timeout,
             &status_request_in_flight,
+            metadata_abort.as_ref(),
         );
         tokio::pin!(execution);
         let execution_result = match timeout {
@@ -979,6 +1258,9 @@ impl SeaRestTransport {
                 if let Some(statement_id) = statement_id {
                     self.close_orphaned_statement(&statement_id, "wait_for_terminal")
                         .await;
+                    if let Some(guard) = &metadata_abort {
+                        guard.disarm();
+                    }
                 }
                 return Err(error);
             }
@@ -994,6 +1276,9 @@ impl SeaRestTransport {
             TerminalExecutionOutcome::Failed(error) => {
                 self.close_orphaned_statement(&statement_id, "terminal_outcome")
                     .await;
+                if let Some(guard) = &metadata_abort {
+                    guard.disarm();
+                }
                 return Err(error);
             }
         };
@@ -1008,10 +1293,21 @@ impl SeaRestTransport {
 
         let reader_factory = self.reader_factory()?;
         match self.materialise_response(reader_factory, response).await {
-            Ok(result) => Ok(result),
+            Ok(result) => {
+                // Metadata callers attach a StatementCloseGuard in the same
+                // poll before awaiting schema or batches, and an abort-cleanup
+                // Statement::execute holds one until its handle exists.
+                if let Some(guard) = &metadata_abort {
+                    guard.disarm();
+                }
+                Ok(result)
+            }
             Err(error) => {
                 self.close_orphaned_statement(&statement_id, "create_reader")
                     .await;
+                if let Some(guard) = &metadata_abort {
+                    guard.disarm();
+                }
                 Err(error)
             }
         }
@@ -1039,7 +1335,11 @@ impl SeaRestTransport {
             phase = %phase,
             "execute_and_read: closing orphaned statement after failure"
         );
-        if let Err(e) = <Self as Transport>::close_statement(self, statement_id).await {
+        if let Err(e) = crate::auth::call_context::without_call_context(
+            <Self as Transport>::close_statement(self, statement_id),
+        )
+        .await
+        {
             // `close_statement` is documented as best-effort and
             // returns Ok even on inner failure (see body), but the
             // signature is fallible so future implementations can
@@ -1256,7 +1556,7 @@ impl Transport for SeaRestTransport {
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        params: &ExecutionParams,
         timeout: ExecutionTimeout,
     ) -> Result<ExecuteResult> {
         self.execute_and_read(
@@ -1274,7 +1574,7 @@ impl Transport for SeaRestTransport {
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        params: &ExecutionParams,
     ) -> Result<ExecuteResponse> {
         // Single POST /statements; no polling, no reader creation.
         // Force `wait_timeout = "0s"` regardless of what the caller
@@ -1285,13 +1585,14 @@ impl Transport for SeaRestTransport {
         // matches the retry policy of the sync path — submit is also
         // non-idempotent in the worst case (e.g. an INSERT submitted
         // twice).
-        let mut params = params.clone();
-        params.wait_timeout = Some("0s".to_string());
-        params.on_wait_timeout = Some("CONTINUE".to_string());
+        let mut scalar = params.scalar.clone();
+        scalar.wait_timeout = Some("0s".to_string());
+        scalar.on_wait_timeout = Some("CONTINUE".to_string());
         self.call_execute_api(
             session_id,
             sql,
-            &params,
+            &scalar,
+            params,
             RequestType::ExecuteStatement,
             None,
         )
@@ -1302,7 +1603,7 @@ impl Transport for SeaRestTransport {
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        params: &ExecutionParams,
     ) -> Result<DirectOutcome> {
         // directResults model: OMIT `wait_timeout` (exactly like the sync
         // `execute` path) so the server applies its default ~10s inline wait
@@ -1316,7 +1617,14 @@ impl Transport for SeaRestTransport {
         // internal poll loop: a query that outlasts the inline wait
         // comes back `Running` for the caller to poll/cancel.
         let response = self
-            .call_execute_api(session_id, sql, params, RequestType::ExecuteStatement, None)
+            .call_execute_api(
+                session_id,
+                sql,
+                &params.scalar,
+                params,
+                RequestType::ExecuteStatement,
+                None,
+            )
             .await?;
         let statement_id = response.statement_id.clone();
 
@@ -1324,7 +1632,7 @@ impl Transport for SeaRestTransport {
         // a concurrent `StatementCanceller::cancel()` (the Running arm) can
         // target the still-running query immediately, no mid-execute observer
         // race (the id is known from this POST response).
-        if let Some(observer) = params.inflight_id_observer.as_ref() {
+        if let Some(observer) = params.scalar.inflight_id_observer.as_ref() {
             if let Ok(mut slot) = observer.lock() {
                 *slot = Some(statement_id.clone());
             }
@@ -1643,7 +1951,7 @@ impl Transport for SeaRestTransport {
         self.execute_and_read(
             session_id,
             &sql,
-            &ExecuteParams::default(),
+            &ExecutionParams::default(),
             RequestType::ExecuteMetadataQuery,
             Some(MetadataOperation::Catalogs),
             ExecutionTimeout::Default,
@@ -1665,7 +1973,7 @@ impl Transport for SeaRestTransport {
         self.execute_and_read(
             session_id,
             &sql,
-            &ExecuteParams::default(),
+            &ExecutionParams::default(),
             RequestType::ExecuteMetadataQuery,
             Some(MetadataOperation::Schemas),
             ExecutionTimeout::Default,
@@ -1691,7 +1999,7 @@ impl Transport for SeaRestTransport {
         self.execute_and_read(
             session_id,
             &sql,
-            &ExecuteParams::default(),
+            &ExecutionParams::default(),
             RequestType::ExecuteMetadataQuery,
             Some(MetadataOperation::Tables),
             ExecutionTimeout::Default,
@@ -1716,7 +2024,7 @@ impl Transport for SeaRestTransport {
         self.execute_and_read(
             session_id,
             &sql,
-            &ExecuteParams::default(),
+            &ExecutionParams::default(),
             RequestType::ExecuteMetadataQuery,
             Some(MetadataOperation::Columns),
             ExecutionTimeout::Default,
@@ -1737,7 +2045,7 @@ impl Transport for SeaRestTransport {
         self.execute_and_read(
             session_id,
             &sql,
-            &ExecuteParams::default(),
+            &ExecutionParams::default(),
             RequestType::ExecuteMetadataQuery,
             Some(MetadataOperation::Procedures),
             ExecutionTimeout::Default,
@@ -1757,7 +2065,7 @@ impl Transport for SeaRestTransport {
         self.execute_and_read(
             session_id,
             &sql,
-            &ExecuteParams::default(),
+            &ExecutionParams::default(),
             RequestType::ExecuteMetadataQuery,
             Some(MetadataOperation::Functions),
             ExecutionTimeout::Default,
@@ -1783,7 +2091,7 @@ impl Transport for SeaRestTransport {
         self.execute_and_read(
             session_id,
             &sql,
-            &ExecuteParams::default(),
+            &ExecutionParams::default(),
             RequestType::ExecuteMetadataQuery,
             Some(MetadataOperation::ProcedureColumns),
             ExecutionTimeout::Default,
@@ -1803,7 +2111,7 @@ impl Transport for SeaRestTransport {
         self.execute_and_read(
             session_id,
             &sql,
-            &ExecuteParams::default(),
+            &ExecutionParams::default(),
             RequestType::ExecuteMetadataQuery,
             Some(MetadataOperation::PrimaryKeys),
             ExecutionTimeout::Default,
@@ -1841,7 +2149,7 @@ impl Transport for SeaRestTransport {
         self.execute_and_read(
             session_id,
             &sql,
-            &ExecuteParams::default(),
+            &ExecutionParams::default(),
             RequestType::ExecuteMetadataQuery,
             Some(MetadataOperation::CrossReference),
             ExecutionTimeout::Default,
@@ -2010,7 +2318,7 @@ mod tests {
             .execute_and_read(
                 "sess-test",
                 "UPDATE t SET x = x + 1",
-                &ExecuteParams::default(),
+                &ExecutionParams::default(),
                 RequestType::ExecuteStatement,
                 None,
                 ExecutionTimeout::Default,
@@ -2074,13 +2382,14 @@ mod tests {
             .execute_to_terminal(
                 "sess-test",
                 "SELEKT 1",
-                &ExecuteParams::default(),
+                &ExecutionParams::default(),
                 ExecutionRequest {
                     request_type: RequestType::ExecuteStatement,
                     metadata_operation: None,
                 },
                 ExecutionTimeout::Unlimited,
                 &AtomicBool::new(false),
+                None,
             )
             .await
             .expect("terminal server failure is a mapped execution outcome");
@@ -2140,7 +2449,7 @@ mod tests {
             .execute_and_read(
                 "sess-test",
                 "SELECT 1",
-                &ExecuteParams::default(),
+                &ExecutionParams::default(),
                 RequestType::ExecuteStatement,
                 None,
                 ExecutionTimeout::Default,
@@ -2197,7 +2506,7 @@ mod tests {
             .execute_and_read(
                 "sess-test",
                 "SELECT 1",
-                &ExecuteParams::default(),
+                &ExecutionParams::default(),
                 RequestType::ExecuteStatement,
                 None,
                 ExecutionTimeout::Unlimited,
@@ -2249,7 +2558,7 @@ mod tests {
             .execute_and_read(
                 "sess-test",
                 "SHOW CATALOGS",
-                &ExecuteParams::default(),
+                &ExecutionParams::default(),
                 RequestType::ExecuteMetadataQuery,
                 Some(MetadataOperation::Catalogs),
                 ExecutionTimeout::Default,
@@ -2413,6 +2722,7 @@ mod tests {
                 chunks: None,
                 result_compression: Some("LZ4_FRAME".to_string()),
                 is_native_metadata_result: None,
+                is_volume_operation: false,
             }),
             result: None,
         };
@@ -2769,7 +3079,7 @@ mod tests {
             .await
             .expect("session creation must succeed");
         transport
-            .submit_statement(&session.session_id, "SELECT 1", &ExecuteParams::default())
+            .submit_statement(&session.session_id, "SELECT 1", &ExecutionParams::default())
             .await
             .expect("execute must succeed");
         transport
@@ -2884,7 +3194,7 @@ mod tests {
                 .await
                 .expect("session creation must succeed");
             transport
-                .submit_statement(&session.session_id, "SELECT 1", &ExecuteParams::default())
+                .submit_statement(&session.session_id, "SELECT 1", &ExecutionParams::default())
                 .await
                 .expect("execute must succeed");
             transport
@@ -3057,7 +3367,7 @@ mod tests {
             .expect("FAST session creation must succeed");
 
         transport
-            .submit_statement(&session.session_id, "SELECT 1", &ExecuteParams::default())
+            .submit_statement(&session.session_id, "SELECT 1", &ExecutionParams::default())
             .await
             .expect("FAST execution must send the initial session version");
         transport
@@ -3070,7 +3380,7 @@ mod tests {
         );
 
         transport
-            .submit_statement(&session.session_id, "SELECT 2", &ExecuteParams::default())
+            .submit_statement(&session.session_id, "SELECT 2", &ExecutionParams::default())
             .await
             .expect("FAST execution must send the maximum observed session version");
         transport.observe_session_version(Some(SessionVersion { version_id: 8 }));
@@ -3125,7 +3435,7 @@ mod tests {
         assert_eq!(transport.current_session_version(), None);
 
         transport
-            .submit_statement(&session.session_id, "SELECT 1", &ExecuteParams::default())
+            .submit_statement(&session.session_id, "SELECT 1", &ExecutionParams::default())
             .await
             .expect("execution without a session version must succeed");
         assert_eq!(transport.current_session_version(), None);

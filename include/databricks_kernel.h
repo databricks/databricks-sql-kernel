@@ -191,6 +191,18 @@ typedef struct KernelError {
  */
 bool kernel_get_last_error(KernelError* out);
 
+/*
+ * Details of the last error recorded on the calling thread. Strings are NULL
+ * when absent and valid until the next kernel call on that thread.
+ * - `_code`: string code such as `VOLUME_PATH_NOT_ALLOWED`.
+ * - `_local_os_error`: OS error number behind a local file error (errno, or
+ *   a Windows error code on Windows), or 0.
+ * - `_local_path`: local path of a local file error.
+ */
+const char* kernel_get_last_error_code(void);
+int32_t kernel_get_last_error_local_os_error(void);
+const char* kernel_get_last_error_local_path(void);
+
 /* ─── Opaque handles ──────────────────────────────────────────────────
  *
  * All handles are owned heap allocations on the Rust side; the C side
@@ -207,6 +219,8 @@ typedef struct kernel_executed_async_statement_t kernel_executed_async_statement
 typedef struct kernel_executed_async_statement_canceller_t
     kernel_executed_async_statement_canceller_t;
 typedef struct kernel_result_stream_t kernel_result_stream_t;
+/* Pollable metadata operation returned by kernel_metadata_submit_*. */
+typedef struct kernel_metadata_operation_t kernel_metadata_operation_t;
 /* Detached canceller for a sync-executing statement, returned by
  * kernel_statement_canceller_new. The returned handle is safe to use from
  * another thread concurrently with the blocking kernel_statement_execute on the
@@ -231,8 +245,8 @@ typedef struct kernel_result_stream_canceller_t kernel_result_stream_canceller_t
  *
  * Build a config, set exactly one connection form and exactly one auth
  * form, then hand it to `kernel_session_open` (which consumes it). Only
- * PAT, OAuth M2M, and OAuth U2M (interactive browser flow) auth are
- * exposed over the C ABI.
+ * PAT, OAuth M2M, OAuth U2M (interactive browser flow) and a host
+ * credentials callback are exposed over the C ABI.
  */
 KernelStatusCode kernel_session_config_new(KernelSessionConfig** out);
 void kernel_session_config_free(KernelSessionConfig* config);
@@ -244,6 +258,24 @@ KernelStatusCode kernel_session_config_set_warehouse(KernelSessionConfig* config
 KernelStatusCode kernel_session_config_set_http_path(KernelSessionConfig* config,
                                                      const char* host,
                                                      const char* http_path);
+
+/* Connection port — optional, may be set before or after the host; last call
+ * wins. `port` is a signed 64-bit integer so callers pass their own integer
+ * type as is; a value outside 0..65535 returns KernelStatusCode_InvalidArgument.
+ * `0` (the default) means unset. The scheme default (443 for https, 80 for
+ * http) is accepted and changes nothing. Any other port is folded into the
+ * host at kernel_session_open, so the kernel connects to host:port.
+ *
+ * The host must not carry userinfo (`user:pw@host`), a path, a query or a
+ * fragment, and must be a valid host (an IPv6 address needs brackets). A
+ * non-default port already in the host (`host:N` or `[v6]:N`) is kept and wins
+ * over this one, and the kernel logs a warning when they differ; a default
+ * port written in the host (`host:443`) counts as none. Validation is eager: a
+ * bad combination returns KernelStatusCode_InvalidArgument from whichever of
+ * this call or the host setter came second, and leaves the config unchanged.
+ * Error text never repeats the host. */
+KernelStatusCode kernel_session_config_set_port(KernelSessionConfig* config,
+                                                int64_t port);
 
 /* Authentication — call exactly one; the last one wins. */
 KernelStatusCode kernel_session_config_set_auth_pat(KernelSessionConfig* config,
@@ -294,6 +326,83 @@ KernelStatusCode kernel_session_config_set_auth_azure_sp(KernelSessionConfig* co
                                                          const char* azure_client_secret,
                                                          const char* azure_tenant_id,
                                                          const char* azure_workspace_resource_id);
+
+/* Set an opaque ID for kernel calls on this OS thread that can authenticate or
+ * start result work, including kernel_result_stream_try_next_batch; it persists
+ * until changed. Only callbacks registered with
+ * kernel_session_config_set_auth_external_with_context receive the ID.
+ * Zero means no caller. Set the ID, perform the call and reset to
+ * zero on the same OS thread; runtimes that migrate callers (such as Go) must
+ * pin the thread or perform all three steps in one native call. IDs must not
+ * be reused while callbacks can still be pending: a callback may outlive a
+ * timed-out call. */
+void kernel_set_call_context(uint64_t id);
+
+/* Host credentials callback. The kernel calls `callback` once per
+ * authenticated request (retries included, no kernel cache). The callback adds
+ * headers with kernel_auth_headers_add (usually `Authorization` plus any extra
+ * headers), which replace custom headers of the same name, and returns 0. Any
+ * other return fails that request with
+ * KernelStatusCode_Unauthenticated and no retry; call
+ * kernel_auth_headers_set_error first to give the reason (no credentials). The
+ * kernel copies every string before the callback returns. Values with CR, LF or
+ * NUL fail the request; User-Agent, Content-Type, Content-Length, Host,
+ * Transfer-Encoding, Connection, Accept-Encoding, x-databricks-org-id and the
+ * per-request x-databricks-metadata-operation-type,
+ * x-databricks-sea-can-run-fully-sync and
+ * x-databricks-require-thrift-native-metadata are ignored. The
+ * kernel's token-federation exchange does not run unless explicitly enabled by
+ * kernel_session_config_set_auth_external_federation. The separate
+ * set_identity_federation_client_id setter does not apply to external auth.
+ *
+ * The context-aware callback receives the call's context ID, or zero for calls
+ * without an ID, kernel-owned closes, cleanup and other background work.
+ * kernel_session_close and kernel_executed_async_statement_close keep the
+ * caller's ID. The automatic close after a drain carries the ID of the call
+ * that reached the end of the stream. kernel_executed_statement_close_wait sends
+ * the DELETE with the caller's ID, or waits for that automatic close, and returns
+ * after the DELETE completes. If it fails, freeing the handle retries the close
+ * once in the background with ID zero. kernel_executed_statement_close on a
+ * statement that was not drained, and the drop fallback, use zero. Result-stream
+ * work the kernel spawns
+ * (prefetch, link fetch and refresh) carries the ID active when it was spawned,
+ * and may outlive the call or the stream. Keep IDs registered for the life of
+ * a result stream and handle expired IDs safely, including after stream close
+ * or a timed-out call.
+ * The callback runs on kernel threads, possibly concurrently, and must not call
+ * kernel entry points other than kernel_auth_headers_*. `release` (may be NULL)
+ * is called exactly once with `user_data` when the kernel no longer needs it:
+ * after the session is closed and dropped, when the config is freed without
+ * opening, or when a later set_auth_* call replaces this one. */
+typedef struct KernelAuthHeaders KernelAuthHeaders;
+typedef int32_t (*KernelAuthHeadersCallback)(void* user_data, KernelAuthHeaders* headers);
+typedef int32_t (*KernelAuthHeadersContextCallback)(void* user_data, uint64_t call_context,
+                                                     KernelAuthHeaders* headers);
+typedef void (*KernelAuthReleaseCallback)(void* user_data);
+KernelStatusCode kernel_session_config_set_auth_external(KernelSessionConfig* config,
+                                                         KernelAuthHeadersCallback callback,
+                                                         KernelAuthReleaseCallback release,
+                                                         void* user_data);
+KernelStatusCode kernel_session_config_set_auth_external_with_context(
+    KernelSessionConfig* config, KernelAuthHeadersContextCallback callback,
+    KernelAuthReleaseCallback release, void* user_data);
+/* Enable native JWT-bearer federation for a previously registered external
+ * callback. The optional client ID selects SP-wide federation; NULL or empty
+ * selects account-wide federation. Foreign bearer JWTs are exchanged through
+ * the session HTTP client; successes are cached until 40 seconds before expiry,
+ * and failures use the original token for up to 60 seconds. An exchanged token
+ * with a lifetime of 40 seconds or less is used once but not reused. The cache
+ * holds at most 1024 source tokens and evicts the oldest when full, so an evicted
+ * source may be exchanged again sooner. Other headers pass through. Returns
+ * InvalidArgument if external auth has not been registered. Calling
+ * kernel_session_config_set_auth_external or
+ * kernel_session_config_set_auth_external_with_context again replaces the
+ * registration and turns federation off; call this setter again afterwards. */
+KernelStatusCode kernel_session_config_set_auth_external_federation(
+    KernelSessionConfig* config, const char* identity_federation_client_id);
+KernelStatusCode kernel_auth_headers_add(KernelAuthHeaders* headers, const char* name,
+                                         const char* value);
+KernelStatusCode kernel_auth_headers_set_error(KernelAuthHeaders* headers, const char* message);
 
 /* Optional SP-wide Workload Identity Federation client id used by mandatory
  * token exchange. Unset selects BYOT / account-wide WIF. */
@@ -369,7 +478,9 @@ KernelStatusCode kernel_session_config_set_sea_response_compression_enabled(
 /* Configure the total timeout for one HTTP request, from connection start
  * through response-body completion. A separate 30s connection timeout also
  * applies, so connection establishment is bounded by the shorter limit.
- * `request_timeout_ms == 0` keeps the kernel default (120s). */
+ * `request_timeout_ms == 0` keeps the kernel default (120s). For Volume file
+ * transfers it is an idle limit: a transfer fails after this long without
+ * progress. */
 KernelStatusCode kernel_session_config_set_request_timeout(KernelSessionConfig* config,
                                                            uint64_t request_timeout_ms);
 
@@ -404,7 +515,8 @@ KernelStatusCode kernel_init_logging(const char* level, const char* file_path);
  * that kernel operation. Hosts that need asynchronous logging can copy the
  * record into their own bounded queue and return. Strings are valid only during
  * the callback. Calls may be concurrent; copy retained strings and synchronize
- * the destination. `user_data` is the pointer supplied at initialization. */
+ * the destination. `user_data` is the pointer supplied at initialization.
+ * Kernel threads run with SIGPIPE blocked; callbacks must not unblock it. */
 typedef void (*KernelLogCallback)(const char* level, const char* target,
                                   const char* message, void* user_data);
 
@@ -434,12 +546,25 @@ KernelStatusCode kernel_init_logging_callback(const char* level,
  * override.
  */
 
-/* Route traffic through an HTTP/HTTPS proxy. `url` is required (e.g.
- * "http://proxy.corp:8080"); `username` / `password` / `bypass_hosts`
- * (comma-separated) are optional — pass NULL to omit. */
+/* Route traffic through an HTTP/HTTPS or SOCKS proxy. `url` is required
+ * (e.g. "http://proxy.corp:8080" or "socks5h://proxy.corp:1080"; schemes
+ * http, https, socks4, socks4a, socks5, socks5h); `username` / `password` /
+ * `bypass_hosts` (comma-separated) are optional — pass NULL to omit. */
 KernelStatusCode kernel_session_config_set_proxy(KernelSessionConfig* config, const char* url,
                                                  const char* username, const char* password,
                                                  const char* bypass_hosts);
+
+/* Authenticate to the `set_proxy` proxy with Kerberos (`Proxy-Authorization:
+ * Negotiate` on each CONNECT), using the ambient credential cache or logon
+ * session. The target is `service@host`, or `service/host@realm` when `realm`
+ * is set. NULL or "" selects `HTTP` and the proxy host. Session open fails
+ * before any request when no token can be created, the proxy has Basic
+ * credentials or is not http://, `set_proxy` was not called, or the kernel was
+ * built without the `proxy-negotiate` feature. A later call replaces the
+ * target, and no call clears it. */
+KernelStatusCode kernel_session_config_set_proxy_negotiate(KernelSessionConfig* config,
+                                                           const char* service, const char* host,
+                                                           const char* realm);
 
 /* Add a PEM-encoded CA-certificate bundle (`pem`/`len` bytes) to the TLS
  * trust store on top of the system roots (corporate re-signing proxy /
@@ -467,6 +592,32 @@ KernelStatusCode kernel_session_config_set_tls_skip_hostname_verification(Kernel
 KernelStatusCode kernel_session_config_set_tls_client_certificate(
     KernelSessionConfig* config, const uint8_t* cert_pem, size_t cert_len,
     const uint8_t* key_pem, size_t key_len);
+
+/* Enable or disable TLS certificate-revocation checking (default: off).
+ *
+ * Supported only on Windows with the tls-rustls backend, where Windows CryptoAPI
+ * checks the revocation of the chain it builds for the server certificate, after
+ * webpki has verified the chain. A revoked certificate is always rejected.
+ * `accept_undetermined` governs a status that cannot be determined (a fetch
+ * failure or timeout, an offline status, a partial chain): false rejects it
+ * (strict), true accepts it. `check_revocation` false disables the check whatever
+ * `accept_undetermined` says. Revocation is also skipped when the self-signed
+ * setter is set.
+ *
+ * CRL and OCSP retrieval uses Windows networking and proxy settings, not the
+ * kernel's proxy configuration, and Windows caches the results. The check is
+ * synchronous: it blocks the calling thread's TLS handshake until CryptoAPI
+ * returns, so a connect or operation timeout can be exceeded by up to the
+ * revocation budget (about 10 s for CRL and OCSP retrieval in total, shared by a
+ * handshake's one or two chain builds; AIA and other chain-building fetches are
+ * bounded per URL, not in total). Session
+ * resumption is disabled while checking is on.
+ *
+ * Requesting it on any other platform, or on tls-native, makes opening a session
+ * fail with InvalidArgument, and the error names the unsupported platform or
+ * backend. So does requesting it for a host that is not https. */
+KernelStatusCode kernel_session_config_set_tls_certificate_revocation(
+    KernelSessionConfig* config, bool check_revocation, bool accept_undetermined);
 
 /* Configure the HTTP retry / backoff policy. `min_wait_ms` / `max_wait_ms`
  * are the backoff-wait bounds between attempts (the wait is exponential
@@ -582,10 +733,8 @@ KernelStatusCode kernel_session_config_set_u2m_token_cache_config(KernelSessionC
  *
  * Counterpart to kernel_session_config_set_session_conf: that one carries
  * SERVER session confs (ANSI_MODE, TIMEZONE, ...) to the SEA wire; this one
- * sets CLIENT-SIDE knobs that tune how the kernel fetches, buffers, and
- * post-processes results and are NEVER sent to the server. The two channels
- * are deliberately separate (conflating them is what made a client flag
- * masquerade as a rejected server conf).
+ * configures how the kernel requests, fetches, buffers, and post-processes
+ * results. These keys are kept out of the server session configuration.
  *
  * Key/value (rather than one typed setter per knob) so the signature never
  * changes as new result knobs are added, and so a host that already has DSN
@@ -596,6 +745,9 @@ KernelStatusCode kernel_session_config_set_u2m_token_cache_config(KernelSessionC
  * Recognised keys (case-insensitive):
  * - "cloudfetch_enabled" = "true"|"false" — false serves every result
  *   through paged inline delivery without cloud-storage downloads.
+ * - "lz4_compression_enabled" = "true"|"false", for LZ4 compression
+ *   for Arrow results. Sets the session default; defaults to "true".
+ *   The C ABI has no per-statement compression setter.
  * - "cloudfetch_link_prefetch_window" = positive integer.
  * - "cloudfetch_max_chunks_in_memory" = positive integer (bounds peak RSS;
  *   values above the kernel ceiling of 256 are clamped with a warning).
@@ -684,13 +836,25 @@ KernelStatusCode kernel_session_rollback(kernel_session_t* session);
 /* ─── Statement ───────────────────────────────────────────────────────*/
 
 /* Set the statement's SQL text, replacing any previously set SQL. Also clears
- * every previously-bound parameter (raw and the typed positional binders below),
+ * every previously-bound parameter (raw, typed, and native parameter sets),
  * so a reused statement handle starts each query with a fresh parameter set. */
 KernelStatusCode kernel_statement_set_sql(kernel_statement_t* stmt, const char* sql);
 
+/* Snapshot current scalar bindings as the next ordered native parameter set,
+ * then clear the scalar bindings. Repeat bind + add_parameter_set for each set,
+ * then use kernel_statement_execute to submit the entire batch in one request.
+ * The caller selects eligible SQL; the server validates the parameter sets.
+ * Scalar bindings and batch sets cannot be submitted together.
+ * kernel_statement_set_sql clears all snapshots. Execute retains them.
+ * num_modified_rows reports the aggregate affected count, or -1 if unavailable.
+ *
+ * Errors reading the batch's affected-row count are non-retryable because
+ * the rows may already be committed. */
+KernelStatusCode kernel_statement_add_parameter_set(kernel_statement_t* stmt);
+
 /* Typed positional parameter binding (1-based ordinal); the kernel infers the
  * SEA wire type from the C type. These are the "typed params" the
- * kernel_statement_bind_parameter contract refers to: within one statement they
+ * kernel_statement_bind_parameter contract refers to: within one parameter set they
  * cannot be combined with kernel_statement_bind_parameter (raw binds) — pick one
  * binding style. The conflict is reported at kernel_statement_execute, not here. */
 KernelStatusCode kernel_statement_bind_null(kernel_statement_t* stmt, size_t ordinal);
@@ -710,14 +874,14 @@ KernelStatusCode kernel_statement_bind_string(kernel_statement_t* stmt, size_t o
  * non-empty (an empty type is rejected here with InvalidArgument).
  *
  * Lifecycle: raw binds ACCUMULATE (each call appends a marker in push order);
- * they carry no ordinal to overwrite by. kernel_statement_set_sql is the sole
- * reset point — it clears ALL prior binds (raw AND the typed positional binders
- * below) so each set_sql begins a fresh parameter set. kernel_statement_execute
- * does NOT clear them, so a host reusing one statement handle across queries must
- * call set_sql before re-binding, or the prior query's markers persist and the
+ * they carry no ordinal to overwrite by. kernel_statement_add_parameter_set
+ * snapshots and clears current binds. kernel_statement_set_sql clears ALL
+ * scalar binds and parameter sets. kernel_statement_execute does NOT clear
+ * them, so a host reusing one statement handle across queries must call
+ * set_sql before re-binding, or the prior query's markers persist and the
  * server sees the wrong parameter count.
  *
- * Two mutual-exclusion rules hold within one statement, both enforced at
+ * Two mutual-exclusion rules hold within each scalar parameter set, enforced at
  * kernel_statement_execute (this call always returns Success on a valid
  * arg — the conflict surfaces later as InvalidArgument from execute):
  *   - positional and named raw params cannot be mixed;
@@ -743,6 +907,19 @@ KernelStatusCode kernel_statement_bind_parameter(kernel_statement_t* stmt,
  */
 KernelStatusCode kernel_statement_set_query_tags(kernel_statement_t* stmt,
                                                  const char* query_tags);
+
+/*
+ * Set the local directories Volume transfers of `stmt` may use. With them,
+ * executing a Volume PUT, GET or REMOVE also runs its file transfer, and the
+ * execution fails if the transfer does. `allowed_paths_json`: JSON array of
+ * local directories a transfer may use; the local path, with symlinks
+ * resolved, must be inside one of them. NULL clears them, so a Volume
+ * statement returns its instruction row without transferring. The setting
+ * survives kernel_statement_set_sql. This API takes no upload bytes, so
+ * `PUT '__input_stream__'` fails.
+ */
+KernelStatusCode kernel_statement_set_volume_allowed_paths(kernel_statement_t* stmt,
+                                                           const char* allowed_paths_json);
 
 /*
  * Wait-for-result execution without an overall client polling deadline.
@@ -901,6 +1078,10 @@ KernelStatusCode kernel_executed_statement_get_result_stream(kernel_executed_sta
  */
 int64_t kernel_executed_statement_num_modified_rows(const kernel_executed_statement_t* exec);
 
+/* Whether the server marked the statement as a Volume PUT, GET or REMOVE. */
+KernelStatusCode kernel_executed_statement_is_volume_operation(
+    const kernel_executed_statement_t* exec, bool* out);
+
 /*
  * Server statement (query) id of a successfully executed statement, as a
  * NUL-terminated C string — the success-path counterpart to the query id on
@@ -913,6 +1094,12 @@ int64_t kernel_executed_statement_num_modified_rows(const kernel_executed_statem
 const char* kernel_executed_statement_query_id(const kernel_executed_statement_t* exec);
 
 KernelStatusCode kernel_executed_statement_close(kernel_executed_statement_t* exec);
+/* Wait for the server-side close and free exec, even on failure. If the parent
+ * invalidated an undrained handle, returns InvalidStatementHandle instead of
+ * claiming that its detached cleanup has completed. If an automatic close
+ * fails after the handle is dropped without waiting, it is logged but not
+ * retried. */
+KernelStatusCode kernel_executed_statement_close_wait(kernel_executed_statement_t* exec);
 
 /* ─── Executed statement (caller-driven async) ─────────────────── */
 
@@ -930,9 +1117,17 @@ KernelStatusCode kernel_executed_async_statement_status(
  * state returns KernelStatusCode_InvalidArgument rather than blocking (v0
  * collapses invalid-state into that code). This is single-consumption:
  * a second successful take is rejected. Close the stream with
- * kernel_result_stream_close. */
+ * kernel_result_stream_close. For a statement the server marks as a Volume
+ * PUT, GET or REMOVE, it runs the file transfer before returning. */
 KernelStatusCode kernel_executed_async_statement_get_result_stream(
     kernel_executed_async_statement_t* exec, kernel_result_stream_t** out);
+
+/* Whether the last status poll reported success for a statement the server
+ * marks as a Volume PUT, GET or REMOVE. False before that poll and once the
+ * result stream is taken. Returns KernelStatusCode_InvalidStatementHandle
+ * after the parent statement is re-executed or closed. */
+KernelStatusCode kernel_executed_async_statement_is_volume_operation(
+    const kernel_executed_async_statement_t* exec, bool* out);
 
 /* Most recently observed DML count, or -1 when unavailable. */
 int64_t kernel_executed_async_statement_num_modified_rows(
@@ -1009,6 +1204,10 @@ KernelStatusCode kernel_result_stream_canceller_cancel(
     kernel_result_stream_canceller_t* canceller);
 KernelStatusCode kernel_result_stream_canceller_free(
     kernel_result_stream_canceller_t* canceller);
+
+/* Whether the server marked this result as a Volume PUT, GET or REMOVE. */
+KernelStatusCode kernel_result_stream_is_volume_operation(const kernel_result_stream_t* stream,
+                                                          bool* out);
 
 /* ─── Metadata ────────────────────────────────────────────────────────
  *
@@ -1091,6 +1290,83 @@ KernelStatusCode kernel_metadata_procedure_columns(kernel_session_t* session, co
                                                    const char* procedure_pattern,
                                                    const char* column_pattern,
                                                    kernel_result_stream_t** out);
+
+/* Submit pollable versions of the eight remote metadata calls above. Inputs are
+ * copied and validated before submit returns; a NULL, invalid UTF-8 or invalid
+ * identifier argument fails submit with the same status code and last error as
+ * the synchronous call. The foreign-keys rule that a foreign_table needs
+ * foreign_catalog and foreign_schema is reported by the operation's terminal
+ * status instead, with that same code and last error. Both the blocking and
+ * submit metadata calls set `*out` to NULL on error when writable.
+ *
+ * Ownership and teardown order: `session` must remain valid throughout submit.
+ * Close every successfully submitted operation (including after failure or
+ * cancellation) and any transferred result stream BEFORE `kernel_session_close`.
+ * Cancel and close do not wait for the background task to stop or for
+ * best-effort server statement cleanup; cleanup may race a subsequent
+ * `kernel_session_close`.
+ *
+ * Concurrency: `kernel_metadata_operation_cancel` may run concurrently with
+ * `kernel_metadata_operation_status`. `kernel_metadata_operation_close` must
+ * not run concurrently with any other call on the same operation. */
+KernelStatusCode kernel_metadata_submit_list_catalogs(kernel_session_t* session,
+                                                      kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_list_schemas(kernel_session_t* session, const char* catalog,
+                                                     const char* schema_pattern,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_list_tables(kernel_session_t* session, const char* catalog,
+                                                    const char* schema_pattern,
+                                                    const char* table_pattern,
+                                                    const char* table_types_csv,
+                                                    kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_list_columns(kernel_session_t* session, const char* catalog,
+                                                     const char* schema_pattern,
+                                                     const char* table_pattern,
+                                                     const char* column_pattern,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_primary_keys(kernel_session_t* session, const char* catalog,
+                                                     const char* schema, const char* table,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_foreign_keys(kernel_session_t* session,
+                                                     const char* parent_catalog,
+                                                     const char* parent_schema,
+                                                     const char* parent_table,
+                                                     const char* foreign_catalog,
+                                                     const char* foreign_schema,
+                                                     const char* foreign_table,
+                                                     kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_procedures(kernel_session_t* session, const char* catalog,
+                                                   const char* schema_pattern,
+                                                   const char* procedure_pattern,
+                                                   kernel_metadata_operation_t** out);
+KernelStatusCode kernel_metadata_submit_procedure_columns(kernel_session_t* session,
+                                                          const char* catalog,
+                                                          const char* schema_pattern,
+                                                          const char* procedure_pattern,
+                                                          const char* column_pattern,
+                                                          kernel_metadata_operation_t** out);
+
+/* Poll without waiting. Pending and Succeeded return Success. Failed and
+ * Cancelled return their error code and set the polling thread's last error.
+ * Cancelled covers a local cancel (SQLSTATE HY008) and a server-side cancel,
+ * which keeps the server's error. Safe to call concurrently with cancel. */
+KernelStatusCode kernel_metadata_operation_status(kernel_metadata_operation_t* op,
+                                                  KernelStatementStatusKind* out);
+/* Transfer the owned lazy result stream once after status reports Succeeded.
+ * The caller owns the returned stream and may drain and close it after closing
+ * the operation (still before `kernel_session_close`). Pending or an
+ * already-taken stream returns InvalidArgument. Failed and Cancelled return the
+ * same code and last error as status. Sets `*out` to NULL on error when
+ * writable. */
+KernelStatusCode kernel_metadata_operation_get_result_stream(kernel_metadata_operation_t* op,
+                                                             kernel_result_stream_t** out);
+/* Cancel a pending operation. Thread-safe with status polling and idempotent;
+ * calls after completion have no effect. Does not wait for background cleanup.
+ * Must not run concurrently with `kernel_metadata_operation_close`. */
+KernelStatusCode kernel_metadata_operation_cancel(kernel_metadata_operation_t* op);
+/* Consume the operation handle and request abort of any pending task without
+ * waiting. Must not run concurrently with any other call on `op`. */
+KernelStatusCode kernel_metadata_operation_close(kernel_metadata_operation_t* op);
 
 #ifdef __cplusplus
 }  /* extern "C" */

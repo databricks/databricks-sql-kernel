@@ -16,6 +16,7 @@ include = [
     "/examples/**",
     "/README.md",
     "/LICENSE",
+    "/NOTICE",
     "/PACKAGING.md",
 ]
 # Keep disabled while this implementation is experimental. Publication requires
@@ -25,18 +26,22 @@ publish = false
 [dependencies]
 adbc_core = "0.24"
 adbc_ffi = { version = "0.24", optional = true }
-arrow-array = "59"
+arrow-array = { version = "59", features = ["chrono-tz"] }
 arrow-buffer = "59"
 arrow-schema = "59"
 # Native Rust integration with the kernel crate in this repository. The
 # version is retained so Cargo can replace the path when packaging after both
-# crates become publishable.
-databricks-sql-kernel = { version = "1.5.0", path = ".." }
+# crates become publishable. `tls-rustls` offers the post-quantum key exchange
+# on every platform, independent of the system TLS library.
+databricks-sql-kernel = { version = "1.7.0", path = "..", default-features = false, features = ["tls-rustls"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
+arrow-ipc = "59"
+base64 = "0.22"
 adbc_driver_manager = "0.24"
+arrow-cast = "59"
 wiremock = "0.6"
 
 [features]

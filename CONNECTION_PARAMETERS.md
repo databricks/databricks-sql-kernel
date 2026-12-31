@@ -10,9 +10,9 @@ by the struct it lives on. `ConnectionConfig` and `AuthConfig` are
 |-------|--------|
 | [`ConnectionConfig`](#connectionconfig--connection-identity-required) | host, warehouse, org id *(required)* |
 | [`AuthConfig`](#authconfig--authentication-required) | PAT / OAuth M2M / OAuth U2M *(required)* |
-| [`DefaultOpts`](#defaultopts--session-defaults-optional) | default catalog / schema, transactions |
+| [`DefaultOpts`](#defaultopts--session-defaults-optional) | default catalog / schema, transactions, Volume directories |
 | [`HttpConfig`](#httpconfig--http-client-optional) | timeouts, connection pool, retries, headers |
-| [`ProxyConfig`](#proxyconfig--httphttps-proxy-optional) | HTTP/HTTPS proxy |
+| [`ProxyConfig`](#proxyconfig--httphttps-proxy-optional) | HTTP/HTTPS/SOCKS proxy |
 | [`TlsConfig`](#tlsconfig--tls--ssl-optional) | cert validation, custom CA, mTLS |
 | [`ResultConfig`](#resultconfig--result-handling-optional) | CloudFetch tuning, type rendering |
 | [`geospatial_result_representation`](#geospatial_result_representation--geospatial-result-encoding-optional) | GEOMETRY / GEOGRAPHY result encoding |
@@ -31,6 +31,46 @@ warehouse id and org id out of a `/sql/1.0/warehouses/{id}` path).
 | `host` | Workspace URL, e.g. `https://my-workspace.databricks.com`. Bare hostnames get `https://` prepended and any trailing `/` stripped. | **(required)** |
 | `warehouse_id` | Warehouse id, e.g. `abc123`. Accepts `/sql/1.0/warehouses/{id}` and legacy `/sql/1.0/endpoints/{id}` forms via `from_http_path`. | **(required)** |
 | `org_id` | Workspace organization id for multi-tenant routing; sent as the `x-databricks-org-id` header. Auto-populated from the `?o=` query parameter of the HTTP path. | `None` |
+
+### Connection port
+
+A connection port is an input, not a field: the kernel folds it into `host`
+as `scheme://host:port`, and the transport connects there. Set it with
+`ConnectionConfig::with_port(port)` in Rust, the pyo3 `port=` keyword, the
+napi `port` option, or `kernel_session_config_set_port` in the C ABI. Bindings
+no longer build the port into the host string themselves.
+
+| Port | Effect |
+|------|--------|
+| `0` (or omitted) | Unset. The host is unchanged. |
+| The scheme default (`443` for `https`, `80` for `http`) | Unchanged, with no validation. |
+| Any other port | Appended to the host, which otherwise stays as written. |
+
+The host is parsed with the same URL parser the transport uses. A non-default
+port is rejected with `InvalidArgument` when:
+
+- the host has credentials (`user:pw@host`);
+- the host has a path, query or fragment;
+- the parser rejects the host: an empty host, a bad embedded port, or an IPv6
+  address without brackets (write `[2001:db8::1]`, not `2001:db8::1`).
+
+Error text never repeats the host, so credentials or tokens in it stay out of
+errors and logs.
+
+A non-default port already in the host (`host:N` or `[v6]:N`) is kept and
+wins over the requested port, and the kernel logs a `WARN` when they differ. A
+default port written in the host (`host:443`) counts as no port, so the
+requested port is used. A requested port equal to the scheme default is
+treated as unset, so it never warns. Only `http` and `https` hosts are
+accepted. The applied port is reported as `host_info.port` in connection
+telemetry.
+
+The C ABI validates eagerly. A bad host/port combination returns
+`InvalidArgument` from whichever of `kernel_session_config_set_port`,
+`kernel_session_config_set_warehouse` or `kernel_session_config_set_http_path`
+is called second, and the config is unchanged. The port number itself is
+checked once, in the kernel (`config::port_from_value`), for every binding,
+before any network I/O.
 
 ## `AuthConfig` — authentication (required)
 
@@ -111,9 +151,64 @@ binding additionally exposes `azure-sp-m2m` via `auth_type="azure-sp-m2m"` with
 the `azure_client_id` / `azure_client_secret` / `azure_tenant_id` (optional)
 kwargs.
 
-Two further variants are reserved but not usable in v0:
+**`External`** — a caller-supplied credentials provider
+(`Box<dyn TokenProvider>`). The kernel calls `TokenProvider::headers` once per
+authenticated request, retries included, with no kernel cache; the default
+returns `Authorization: Bearer <token()>`, and a provider may return extra
+headers or omit `Authorization`. Its headers replace configured custom headers
+of the same name (case-insensitive). Values with CR, LF or NUL fail the request,
+and `User-Agent`, `Content-Type`, `Content-Length`, `Host`, `Transfer-Encoding`,
+`Connection`, `Accept-Encoding`, `x-databricks-org-id` and the per-request
+`x-databricks-metadata-operation-type`, `x-databricks-sea-can-run-fully-sync`,
+and `x-databricks-require-thrift-native-metadata` are ignored. A provider error
+fails the request with `Unauthenticated`, without a retry. Calls can overlap, and
+the kernel puts no timeout on a provider call; a provider that needs one should
+enforce it. External authentication is async-only; the kernel's token-federation
+exchange does not run for this variant. The Rust `ExternalFederation` variant or
+C `kernel_session_config_set_auth_external_federation` opts into native
+federation of foreign-issuer bearer JWTs through the session's HTTP client.
+It uses the JWT-bearer grant, caches exchanged tokens until 40 seconds before
+expiry, and falls back to the source token for up to 60 seconds after an exchange
+failure. Tokens with a lifetime of 40 seconds or less are used once but not
+reused. The cache holds at most 1024 source tokens; adding another evicts the
+oldest cached entry, so an evicted source may be exchanged again sooner. Its optional
+identity-federation client ID selects SP-wide federation; without it the request
+uses account-wide federation. This opt-in is available only to Rust and C;
+Python and Node external providers do not expose it.
+
+Federation preflight validates the underlying provider; token exchange takes
+place on the first authenticated request, not during preflight, for all auth
+modes.
+Bindings: pyo3
+`auth_type="external"` + `header_provider` (a callable returning a
+`dict[str, str]`); napi `authMode: External` + an async `headerProvider`
+(second `openSession` argument) returning `HeaderEntry[]`; C ABI
+`kernel_session_config_set_auth_external` with a `KernelAuthHeadersCallback`,
+or `kernel_session_config_set_auth_external_with_context` with a
+`KernelAuthHeadersContextCallback`.
+For the C ABI, set `kernel_set_call_context` before kernel calls on this OS
+thread that can authenticate or start result work, including
+`kernel_result_stream_try_next_batch`, and reset it afterwards on the same OS
+thread. Only the context-aware callback receives that ID, or zero for
+kernel-owned work, including inline cleanup.
+`kernel_session_close` and `kernel_executed_async_statement_close` keep the
+caller's ID. The automatic close after a drain carries the ID of the call that
+reached the end of the stream. `kernel_executed_statement_close_wait` sends the
+DELETE with the caller's ID, or waits for that automatic close, and returns after
+the DELETE completes. If the parent invalidated an undrained handle, it returns
+`InvalidStatementHandle` rather than reporting success for detached cleanup.
+`kernel_executed_statement_close` on a statement that was
+not drained, and the drop fallback, use zero. Result-stream prefetch, link fetch and
+refresh carry the ID active when each task was spawned, including one set for a
+later result call.
+Keep IDs registered for the life of a result stream; work may outlive stream
+closure or a timed-out call, so expired IDs must be handled safely.
+The Python and Node bindings reject conflicting token, OAuth, JWT, Azure,
+federation and token-cache options with External authentication.
+
+One further variant is reserved but not usable in v0:
 `OAuthFederation` (RFC 8693 token exchange — returns `InvalidArgument`
-until implemented) and `External` (a caller-supplied `TokenProvider`).
+until implemented).
 
 ## `DefaultOpts` — session defaults (optional)
 
@@ -122,12 +217,13 @@ until implemented) and `External` (a caller-supplied `TokenProvider`).
 | `catalog` | Default catalog for statements on this session. | `None` (server default) |
 | `schema` | Default schema for statements on this session. | `None` (server default) |
 | `ignore_transactions` | When `true`, transaction-control calls (`set_autocommit(false)`, `commit()`, `rollback()`) are silently no-oped. Mirrors JDBC `IgnoreTransactions=1`. Set `false` to opt into real multi-statement transactions (Private Preview; requires catalog-managed tables). | `true` |
+| `volume_allowed_paths` | Local directories a Volume `PUT` may read from and `GET` may write to, for statements that set no `StatementSpec::volume_allowed_paths` and for statements read through `attach_async_statement`. With them, a Volume statement also runs its file transfer; `[]` allows no local file, so only `REMOVE` and `PUT '__input_stream__'` run. | `None` (no transfer) |
 
 ## `HttpConfig` — HTTP client (optional)
 
 | Field | Description | Default |
 |-------|-------------|---------|
-| `request_timeout` | Per-request timeout (connect + body). | `120s` |
+| `request_timeout` | Per-request timeout (connect + body). For Volume file transfers, an idle limit: a transfer fails after this long without progress. | `120s` |
 | `overall_timeout` | Maximum total time across retries for one logical RPC. | `900s` |
 | `pool_max_idle_per_host` | Connection-pool size (max idle warm sockets per host). Raise for bursty concurrent workloads. | `100` |
 | `retry_min_wait` | Minimum backoff between retries; also the floor for a server `Retry-After` and the base of exponential backoff (`min_wait × 2^attempt`). | `1s` |
@@ -138,15 +234,33 @@ until implemented) and `External` (a caller-supplied `TokenProvider`).
 ## `ProxyConfig` — HTTP/HTTPS proxy (optional)
 
 When `url` is `None`, the kernel does not configure a proxy and
-`reqwest`'s standard `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` env-var
-behaviour applies. Setting `url` **overrides** those env vars.
+`reqwest`'s standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`
+env-var behaviour applies. Those variables are used only with the `http`,
+`https`, `socks4`, `socks4a`, `socks5` and `socks5h` schemes. A value with
+any other scheme, such as bare `socks://`, is ignored, so the kernel falls
+back to `ALL_PROXY` or connects directly. Setting `url` **overrides** those
+env vars, and an unsupported scheme in `url` fails with `InvalidArgument`.
+
+SOCKS: `socks5://` and `socks4://` resolve the target host locally;
+`socks5h://` and `socks4a://` let the proxy resolve it. SOCKS5 credentials
+use RFC 1929 username/password authentication. When credentials are set,
+that is the only method offered, so a proxy that allows only
+unauthenticated access rejects the connection. SOCKS4 has no password, and
+the kernel does not yet send a SOCKS4 user ID, so a SOCKS4 proxy that checks
+the user ID refuses the connection. An unreachable proxy fails the request
+after the retry policy's attempts; a rejected SOCKS5 authentication fails it
+at once, without resending the credentials. The kernel never falls back to a
+direct connection. TLS is still negotiated with, and verified against, the target
+host through the tunnel. Proxy URLs are logged and reported in errors with
+userinfo replaced by `***`.
 
 | Field | Description | Default |
 |-------|-------------|---------|
-| `url` | Proxy endpoint, e.g. `http://proxy.corp.example.com:8080`. Must be `http://` or `https://`. | `None` (env-var behaviour) |
-| `username` | Proxy basic-auth username. Overrides credentials embedded in `url`. | `None` |
+| `url` | Proxy endpoint, e.g. `http://proxy.corp.example.com:8080` or `socks5h://proxy.corp.example.com:1080`. Scheme must be `http`, `https`, `socks4`, `socks4a`, `socks5` or `socks5h`. | `None` (env-var behaviour) |
+| `username` | Proxy basic-auth (SOCKS5: RFC 1929) username. Overrides credentials embedded in `url`. | `None` |
 | `password` | Proxy basic-auth password. Ignored unless `username` is set. Redacted in `Debug`. | `None` |
 | `bypass_hosts` | Comma-separated hosts/domains to bypass the proxy, e.g. `localhost,*.internal.corp,.example.com`. | `None` |
+| `auth` | `ProxyAuth::Default` (Basic from `username` or the URL, or none), `ProxyAuth::Negotiate { service, host, realm }` (Kerberos with the ambient credentials; target `HTTP@<proxy host>` by default, `service/host@realm` when `realm` is set) or `ProxyAuth::NegotiateCallback` (tokens from a caller callback). Negotiate sends a fresh token on every `CONNECT` to the proxy and never to the server. It needs an `http://` `url` and no Basic credentials (`InvalidArgument`). Session open fails with `Unauthenticated` when no token can be created. A proxy 407 fails the request, with no fallback. `Negotiate` needs the cargo feature `proxy-negotiate`. C ABI: `kernel_session_config_set_proxy_negotiate`. Python: `proxy_negotiate_token`. | `Default` |
 
 ## `TlsConfig` — TLS / SSL (optional)
 
@@ -166,11 +280,20 @@ production.
 Setting only one of `client_cert_pem` / `client_key_pem` is rejected at
 `Session::open` with `InvalidArgument`.
 
+### Key exchange
+
+`tls-rustls` builds offer the post-quantum key exchange `X25519MLKEM768` first.
+Set `DATABRICKS_KERNEL_DISABLE_PQC=1` to offer only classical groups, for
+networks that drop the larger ClientHello. A host application that uses its own
+rustls crypto provider must install it before opening the first session. That
+provider then takes precedence, and the variable has no effect.
+
 ## `ResultConfig` — result handling (optional)
 
 | Field | Description | Default |
 |-------|-------------|---------|
 | `cloudfetch_enabled` | Opt into CloudFetch (cloud-storage-backed download of large results via presigned URLs). Set `false` to force the inline-Arrow path (mirrors JDBC `EnableQueryResultDownload=0`). | `true` |
+| `lz4_compression_enabled` | Request LZ4 compression for Arrow results, including inline and CloudFetch delivery. Statements can override this default via `StatementSpec::lz4_compression`. | `true` |
 | `cloudfetch_link_prefetch_window` | Number of presigned URLs to prefetch ahead of the consumer. | `10` |
 | `cloudfetch_max_chunks_in_memory` | Max decompressed CloudFetch chunks held in memory at once (bounds download parallelism and peak RSS). | `16` |
 | `inline_max_chunks_in_memory` | Prefetch window for the inline-Arrow path (used when CloudFetch is disabled). `1` disables prefetching. | `4` |
@@ -257,12 +380,12 @@ Each key mirrors a field of [`ResultConfig`](#resultconfig--result-handling-opti
 | Key | Description | Default |
 |-----|-------------|---------|
 | `cloudfetch_enabled` | Same knob as `ResultConfig::cloudfetch_enabled` — opt into CloudFetch (`false` forces the inline-Arrow path). | `true` |
+| `lz4_compression_enabled` | Same knob as `ResultConfig::lz4_compression_enabled` — request LZ4 compression for Arrow results. | `true` |
 | `cloudfetch_link_prefetch_window` | Same knob as `ResultConfig::cloudfetch_link_prefetch_window` — number of presigned URLs to prefetch ahead of the consumer. | `10` |
 | `cloudfetch_max_chunks_in_memory` | Same knob as `ResultConfig::cloudfetch_max_chunks_in_memory` — max decompressed CloudFetch chunks held in memory at once. Values above `256` are clamped (with a warning) rather than rejected (peak RSS scales with this, so the ceiling bounds OOM risk). | `16` |
 | `inline_max_chunks_in_memory` | Same knob as `ResultConfig::inline_max_chunks_in_memory` — prefetch window for the inline-Arrow path. `1` disables prefetching. | `4` |
 | `complex_types_as_json` | Same knob as `ResultConfig::complex_types_as_json` — render complex columns as compact JSON strings instead of native Arrow nested types. | `false` |
 | `intervals_as_string` | Same knob as `ResultConfig::intervals_as_string` — render `INTERVAL` / `DURATION` columns as canonical Databricks text instead of native Arrow interval types. | `false` |
 
-Compression (LZ4) is **not** a parameter: the kernel detects it from the
-server's result manifest (`result_compression`) and decompresses
-`LZ4_FRAME` payloads automatically.
+The kernel reads the codec from the server's result manifest
+(`result_compression`) and decompresses `LZ4_FRAME` payloads automatically.

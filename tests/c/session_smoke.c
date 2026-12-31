@@ -77,6 +77,22 @@ static void test_null_guards(void) {
 
   rc = kernel_statement_set_query_tags(NULL, "team:eng");
   CHECK(rc == KernelStatusCode_InvalidArgument, "statement_set_query_tags(NULL) → InvalidArgument");
+  rc = kernel_statement_set_volume_allowed_paths(NULL, "[]");
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "statement_set_volume_allowed_paths(NULL) → InvalidArgument");
+  CHECK(kernel_get_last_error_code() == NULL && kernel_get_last_error_local_os_error() == 0 &&
+            kernel_get_last_error_local_path() == NULL,
+        "last error without a code or local file carries none");
+  bool marked = true;
+  rc = kernel_executed_statement_is_volume_operation(NULL, &marked);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "executed_statement_is_volume_operation(NULL) → InvalidArgument");
+  rc = kernel_result_stream_is_volume_operation(NULL, &marked);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "result_stream_is_volume_operation(NULL) → InvalidArgument");
+  rc = kernel_executed_async_statement_is_volume_operation(NULL, &marked);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "executed_async_statement_is_volume_operation(NULL) → InvalidArgument");
   kernel_executed_statement_t* exec = (kernel_executed_statement_t*)0x1;
   rc = kernel_statement_execute_with_timeout_ms(NULL, 1, &exec);
   CHECK(rc == KernelStatusCode_InvalidArgument,
@@ -133,6 +149,146 @@ static void test_open_unreachable_host_errors(void) {
   CHECK(err.message != NULL, "error has a message");
 }
 
+/* Host credentials callback. Session open asks for the auth headers before
+ * any network I/O, so a failing or invalid callback fails open fast. */
+typedef struct {
+  int calls;
+  int releases;
+  const char* mode; /* "fail" or "crlf" */
+  uint64_t call_context;
+} ExternalProbe;
+
+static int32_t probe_headers(void* user_data, uint64_t call_context, KernelAuthHeaders* headers) {
+  ExternalProbe* probe = (ExternalProbe*)user_data;
+  probe->calls++;
+  probe->call_context = call_context;
+  if (strcmp(probe->mode, "fail") == 0) {
+    (void)kernel_auth_headers_set_error(headers, "probe provider says no");
+    return 1;
+  }
+  (void)kernel_auth_headers_add(headers, "Authorization", "Bearer tok\r\nX-Injected: 1");
+  return 0;
+}
+
+static int32_t probe_headers_legacy(void* user_data, KernelAuthHeaders* headers) {
+  return probe_headers(user_data, 0, headers);
+}
+
+static void probe_release(void* user_data) { ((ExternalProbe*)user_data)->releases++; }
+
+static void test_auth_external_setter(void) {
+  KernelSessionConfig* config = NULL;
+  ExternalProbe probe = {0, 0, "fail", 0};
+
+  /* Rejected calls never take ownership of user_data. */
+  KernelStatusCode rc = kernel_session_config_set_auth_external(NULL, probe_headers_legacy,
+                                                                probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_auth_external(NULL cfg) → InvalidArgument");
+  (void)kernel_session_config_new(&config);
+  rc = kernel_session_config_set_auth_external(config, NULL, probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "set_auth_external(NULL callback) → InvalidArgument");
+  CHECK(probe.releases == 0, "rejected set_auth_external does not release user_data");
+
+  /* Replacing the callback releases it exactly once. */
+  rc = kernel_session_config_set_auth_external(config, probe_headers_legacy, probe_release, &probe);
+  CHECK(rc == KernelStatusCode_Success, "set_auth_external succeeds");
+  rc = kernel_session_config_set_auth_pat(config, "dapi-not-a-real-token");
+  CHECK(probe.releases == 1, "a later set_auth_* releases the callback once");
+  kernel_session_config_free(config);
+  CHECK(probe.releases == 1 && probe.calls == 0, "replaced callback is never called");
+
+  /* The context-aware setter has the same ownership rules. */
+  probe.releases = 0;
+  rc = kernel_session_config_set_auth_external_with_context(NULL, probe_headers, probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "context setter rejects NULL config");
+  (void)kernel_session_config_new(&config);
+  rc = kernel_session_config_set_auth_external_with_context(config, NULL, probe_release, &probe);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "context setter rejects NULL callback");
+  CHECK(probe.releases == 0, "rejected context registrations retain user_data");
+  rc = kernel_session_config_set_auth_external_with_context(config, probe_headers, probe_release, &probe);
+  CHECK(rc == KernelStatusCode_Success, "context setter succeeds");
+  rc = kernel_session_config_set_auth_pat(config, "dapi-not-a-real-token");
+  CHECK(probe.releases == 1, "replacing context callback releases once");
+  kernel_session_config_free(config);
+  CHECK(probe.releases == 1, "replaced context callback is not released again");
+
+  /* Federation can be enabled with either setter without taking ownership twice. */
+  for (int context = 0; context < 2; context++) {
+    probe.releases = 0;
+    (void)kernel_session_config_new(&config);
+    rc = kernel_session_config_set_auth_external_federation(config, NULL);
+    CHECK(rc == KernelStatusCode_InvalidArgument, "federation requires external auth");
+    rc = context ? kernel_session_config_set_auth_external_with_context(config, probe_headers, probe_release, &probe)
+                 : kernel_session_config_set_auth_external(config, probe_headers_legacy, probe_release, &probe);
+    CHECK(rc == KernelStatusCode_Success, "external registration succeeds");
+    rc = kernel_session_config_set_auth_external_federation(config, NULL);
+    CHECK(rc == KernelStatusCode_Success, "federation accepts NULL client ID");
+    rc = kernel_session_config_set_auth_external_federation(config, "");
+    CHECK(rc == KernelStatusCode_Success, "federation accepts empty client ID");
+    rc = kernel_session_config_set_auth_external_federation(config, "client-id");
+    CHECK(rc == KernelStatusCode_Success, "federation accepts client ID");
+    CHECK(probe.releases == 0, "enabling federation retains callback ownership");
+    kernel_session_config_free(config);
+    CHECK(probe.releases == 1, "federated callback is released exactly once");
+  }
+
+  /* A failing callback fails open with its message, once, without retry. */
+  config = NULL;
+  probe.releases = 0;
+  (void)kernel_session_config_new(&config);
+  (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
+  (void)kernel_session_config_set_auth_external_with_context(config, probe_headers, probe_release, &probe);
+  kernel_session_t* session = NULL;
+  kernel_set_call_context(42);
+  rc = kernel_session_open(config, &session);
+  kernel_set_call_context(0);
+  CHECK(probe.call_context == 42, "callback receives the call context");
+  CHECK(rc == KernelStatusCode_Unauthenticated, "failing callback → Unauthenticated");
+  CHECK(session == NULL, "session stays null when the callback fails");
+  KernelError err;
+  memset(&err, 0, sizeof(err));
+  CHECK(kernel_get_last_error(&err) && err.message != NULL &&
+            strstr(err.message, "probe provider says no") != NULL,
+        "open error carries the callback's message");
+  CHECK(probe.calls == 1, "failing callback is called once (fail fast, no retry)");
+  CHECK(probe.releases == 1, "failed open releases user_data once");
+
+  /* A header value with CR/LF is rejected and never echoed. */
+  config = NULL;
+  probe = (ExternalProbe){0, 0, "crlf", 999};
+  (void)kernel_session_config_new(&config);
+  (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
+  (void)kernel_session_config_set_auth_external_with_context(config, probe_headers, probe_release, &probe);
+  rc = kernel_session_open(config, &session);
+  CHECK(rc == KernelStatusCode_Unauthenticated, "CR/LF header value → Unauthenticated");
+  CHECK(probe.call_context == 0, "reset call context defaults to zero");
+  memset(&err, 0, sizeof(err));
+  CHECK(kernel_get_last_error(&err) && err.message != NULL &&
+            strstr(err.message, "X-Injected") == NULL,
+        "CR/LF rejection does not echo the value");
+  CHECK(probe.releases == 1, "CR/LF failure releases user_data once");
+
+  /* A host built against the released two-argument ABI still receives headers. */
+  config = NULL;
+  probe = (ExternalProbe){0, 0, "fail", 999};
+  (void)kernel_session_config_new(&config);
+  (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
+  (void)kernel_session_config_set_auth_external(config, probe_headers_legacy, probe_release, &probe);
+  kernel_set_call_context(43);
+  rc = kernel_session_open(config, &session);
+  kernel_set_call_context(0);
+  CHECK(rc == KernelStatusCode_Unauthenticated, "legacy callback failure propagates");
+  memset(&err, 0, sizeof(err));
+  CHECK(kernel_get_last_error(&err) && err.message != NULL &&
+            strstr(err.message, "probe provider says no") != NULL,
+        "legacy callback receives a valid headers pointer");
+  CHECK(probe.calls == 1 && probe.releases == 1, "legacy callback runs and releases once");
+
+  rc = kernel_auth_headers_add(NULL, "Authorization", "Bearer x");
+  CHECK(rc == KernelStatusCode_InvalidArgument, "auth_headers_add(NULL) → InvalidArgument");
+}
+
 /* http_path + M2M setters accept valid input. */
 static void test_http_path_and_m2m_setters(void) {
   KernelSessionConfig* config = NULL;
@@ -151,6 +307,44 @@ static void test_http_path_and_m2m_setters(void) {
   rc = kernel_session_config_set_oauth_scopes(
       config, "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default");
   CHECK(rc == KernelStatusCode_Success, "set_oauth_scopes succeeds");
+  kernel_session_config_free(config);
+}
+
+/* Connection port: set before the host, a host that cannot take a port is
+ * rejected at set_warehouse (eager), the error never echoes the password, and
+ * clearing the port (0) makes the same host acceptable again. */
+static void test_port_setter(void) {
+  KernelSessionConfig* config = NULL;
+  (void)kernel_session_config_new(&config);
+
+  KernelStatusCode rc = kernel_session_config_set_port(config, 8443);
+  CHECK(rc == KernelStatusCode_Success, "set_port before host succeeds");
+
+  rc = kernel_session_config_set_warehouse(
+      config, "https://user:s3cret@example.databricks.com", "wh123");
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "set_warehouse with credentials + port → InvalidArgument");
+
+  KernelError err;
+  memset(&err, 0, sizeof(err));
+  CHECK(kernel_get_last_error(&err) && err.message != NULL,
+        "port rejection populates last error");
+  CHECK(err.message != NULL && strstr(err.message, "s3cret") == NULL,
+        "port rejection message does not echo the password");
+
+  rc = kernel_session_config_set_port(config, 0);
+  CHECK(rc == KernelStatusCode_Success, "set_port(0) clears the port");
+  rc = kernel_session_config_set_warehouse(
+      config, "https://user:s3cret@example.databricks.com", "wh123");
+  CHECK(rc == KernelStatusCode_Success, "set_warehouse with no port succeeds");
+
+  rc = kernel_session_config_set_port(NULL, 8443);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_port(NULL cfg) → InvalidArgument");
+  rc = kernel_session_config_set_port(config, 70000);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_port(70000) → InvalidArgument");
+  rc = kernel_session_config_set_port(config, -1);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_port(-1) → InvalidArgument");
+
   kernel_session_config_free(config);
 }
 
@@ -222,6 +416,39 @@ static void test_proxy_and_tls_setters(void) {
   kernel_session_config_free(config);
 }
 
+/* A socks5h:// proxy passes the scheme check and a dead one fails the open
+ * at the SOCKS transport;
+ * bare socks:// fails the open with an error that names the accepted schemes
+ * and hides the userinfo. */
+static void test_socks_proxy_url(void) {
+  const char* urls[] = {"socks5h://127.0.0.1:1", "socks://user:s3cret@127.0.0.1:1"};
+  for (int i = 0; i < 2; i++) {
+    KernelSessionConfig* config = NULL;
+    (void)kernel_session_config_new(&config);
+    (void)kernel_session_config_set_warehouse(config, "https://example.databricks.com", "wh123");
+    (void)kernel_session_config_set_auth_pat(config, "dapi-not-a-real-token");
+    (void)kernel_session_config_set_retry_config(config, 1, 1, 0, 0);
+    KernelStatusCode rc = kernel_session_config_set_proxy(config, urls[i], NULL, NULL, NULL);
+    CHECK(rc == KernelStatusCode_Success, "set_proxy(socks URL) succeeds");
+
+    kernel_session_t* session = NULL;
+    rc = kernel_session_open(config, &session); /* consumes config */
+    CHECK(rc != KernelStatusCode_Success && session == NULL, "open through a dead/invalid SOCKS proxy fails");
+    KernelError err;
+    memset(&err, 0, sizeof(err));
+    CHECK(kernel_get_last_error(&err) && err.message != NULL, "SOCKS open failure populates last error");
+    if (i == 1) {
+      CHECK(err.message != NULL && strstr(err.message, "socks5h://") != NULL,
+            "socks:// error names the accepted schemes");
+      CHECK(err.message != NULL && strstr(err.message, "s3cret") == NULL,
+            "socks:// error redacts the proxy userinfo");
+    } else {
+      CHECK(err.message != NULL && strstr(err.message, "error connecting to socks proxy") != NULL,
+            "socks5h:// reaches the SOCKS transport and fails connecting to the dead proxy");
+    }
+  }
+}
+
 /* U2M + custom-header setters accept valid input; header requires args. */
 static void test_u2m_and_header_setters(void) {
   KernelSessionConfig* config = NULL;
@@ -269,6 +496,8 @@ static void test_client_conf_setter(void) {
   KernelStatusCode rc =
       kernel_session_config_set_client_conf(config, "cloudfetch_enabled", "false");
   CHECK(rc == KernelStatusCode_Success, "set_client_conf cloudfetch_enabled=false succeeds");
+  rc = kernel_session_config_set_client_conf(config, "lz4_compression_enabled", "false");
+  CHECK(rc == KernelStatusCode_Success, "set_client_conf lz4_compression_enabled=false succeeds");
   rc = kernel_session_config_set_client_conf(config, "cloudfetch_max_chunks_in_memory", "32");
   CHECK(rc == KernelStatusCode_Success, "set_client_conf max_chunks=32 succeeds");
   rc = kernel_session_config_set_client_conf(config, "complex_types_as_json", "true");
@@ -308,6 +537,25 @@ static void test_enable_geospatial_support_setter(void) {
   rc = kernel_session_config_set_enable_geospatial_support(NULL, true);
   CHECK(rc == KernelStatusCode_InvalidArgument,
         "set_enable_geospatial_support(NULL cfg) -> InvalidArgument");
+}
+
+/* TLS certificate-revocation setter: strict, accept-undetermined and off all
+ * succeed; a null config is rejected. */
+static void test_tls_certificate_revocation_setter(void) {
+  KernelSessionConfig* config = NULL;
+  (void)kernel_session_config_new(&config);
+  KernelStatusCode rc = kernel_session_config_set_tls_certificate_revocation(config, true, false);
+  CHECK(rc == KernelStatusCode_Success, "set_tls_certificate_revocation(check, strict) succeeds");
+  rc = kernel_session_config_set_tls_certificate_revocation(config, true, true);
+  CHECK(rc == KernelStatusCode_Success,
+        "set_tls_certificate_revocation(check, accept undetermined) succeeds");
+  rc = kernel_session_config_set_tls_certificate_revocation(config, false, false);
+  CHECK(rc == KernelStatusCode_Success, "set_tls_certificate_revocation(off) succeeds");
+  kernel_session_config_free(config);
+
+  rc = kernel_session_config_set_tls_certificate_revocation(NULL, true, false);
+  CHECK(rc == KernelStatusCode_InvalidArgument,
+        "set_tls_certificate_revocation(NULL cfg) -> InvalidArgument");
 }
 
 static void capture_log(const char* level, const char* target,
@@ -380,14 +628,48 @@ static void test_executed_null_handle_rejected(void) {
   CHECK(n == -1, "num_modified_rows(NULL exec) → -1");
 }
 
+/* Negotiate proxy setter; invalid combinations fail at open with
+ * InvalidArgument before any network I/O. */
+static void test_proxy_negotiate_setter(void) {
+  KernelStatusCode rc = kernel_session_config_set_proxy_negotiate(NULL, NULL, NULL, NULL);
+  CHECK(rc == KernelStatusCode_InvalidArgument, "set_proxy_negotiate(NULL config) → InvalidArgument");
+
+  const char* proxy_user[] = {"u", NULL};
+  const char* expected[] = {"Basic", "set_proxy"};
+  for (int i = 0; i < 2; i++) {
+    KernelSessionConfig* config = NULL;
+    (void)kernel_session_config_new(&config);
+    (void)kernel_session_config_set_warehouse(config, "https://192.0.2.1", "wh123");
+    (void)kernel_session_config_set_auth_pat(config, "dapi-not-a-real-token");
+    rc = kernel_session_config_set_proxy_negotiate(config, "HTTP", "proxy.corp", "CORP.EXAMPLE");
+    CHECK(rc == KernelStatusCode_Success, "set_proxy_negotiate succeeds");
+    if (proxy_user[i] != NULL) {
+      (void)kernel_session_config_set_proxy(config, "http://192.0.2.1:3128", proxy_user[i], "p", NULL);
+    }
+    kernel_session_t* session = NULL;
+    rc = kernel_session_open(config, &session);
+    CHECK(rc == KernelStatusCode_InvalidArgument, "invalid Negotiate proxy open → InvalidArgument");
+    KernelError err;
+    memset(&err, 0, sizeof(err));
+    CHECK(kernel_get_last_error(&err) && err.message != NULL &&
+              strstr(err.message, expected[i]) != NULL,
+          "invalid Negotiate proxy error names the cause");
+  }
+}
+
 int main(void) {
   test_config_lifecycle();
   test_null_guards();
   test_open_requires_connection_and_auth();
   test_open_unreachable_host_errors();
+  test_auth_external_setter();
   test_http_path_and_m2m_setters();
+  test_port_setter();
   test_setter_null_arg_rejected();
   test_proxy_and_tls_setters();
+  test_tls_certificate_revocation_setter();
+  test_proxy_negotiate_setter();
+  test_socks_proxy_url();
   test_u2m_and_header_setters();
   test_identity_federation_client_id_setter();
   test_client_conf_setter();

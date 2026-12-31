@@ -272,9 +272,12 @@ impl InlineStreamingProvider {
                 next_chunk_index: initial_next_idx,
                 next_row_offset: initial_next_row,
             };
-            Some(runtime_handle.spawn(async move {
-                task.run().await;
-            }))
+            Some(crate::auth::call_context::spawn_in_call_context(
+                &runtime_handle,
+                async move {
+                    task.run().await;
+                },
+            ))
         } else {
             // Single-chunk result: no prefetch task to spawn. Drop
             // the sender so the receiver sees channel-closed

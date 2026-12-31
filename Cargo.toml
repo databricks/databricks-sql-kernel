@@ -14,7 +14,7 @@
 
 [package]
 name = "databricks-sql-kernel"
-version = "1.5.0"
+version = "1.7.0"
 edition = "2021"
 authors = ["Databricks"]
 license = "Apache-2.0"
@@ -34,7 +34,7 @@ include = [
     "/CHANGELOG.md",
     "/CONNECTION_PARAMETERS.md",
     "/LICENSE",
-    "/NOTICE.txt",
+    "/NOTICE",
 ]
 
 [dependencies]
@@ -72,10 +72,19 @@ arrow-ipc = "59"
 # OpenSSL 3.x, and dynamically linking against the system's OpenSSL 1.1
 # (which `native-tls` pulls in on Linux) collides with Node's symbols at
 # module load time and segfaults the process before any Rust code runs.
-# `rustls` is pure Rust + ring and avoids the conflict entirely.
-reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "stream"] }
+# `rustls` uses aws-lc-rs, which compiles AWS-LC into the binary with
+# version-prefixed symbols, so nothing collides with Node's OpenSSL.
+#
+# `socks` adds SOCKS4/4a/5/5h proxies. From 0.12.28 it is implemented by
+# hyper-util (already a dependency) and pulls in no extra crate.
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "gzip", "stream", "socks"] }
+# Enforce the SOCKS4/4a fix for consumers with their own lockfiles: hyper-util
+# 0.1.20 writes a malformed SOCKS4 CONNECT request.
+hyper-util = { version = "0.1.21", default-features = false }
 native-tls = { version = "0.2", optional = true }
-rustls = { version = "0.23.41", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+# aws-lc-rs provides the post-quantum key exchange. `prefer-post-quantum`
+# offers X25519MLKEM768 first.
+rustls = { version = "0.23.41", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 # Enforce TLS dependency minimums for consumers with their own lockfiles.
 rustls-webpki = { version = "0.103.16", optional = true, default-features = false }
 webpki-roots = { version = "1.0.11", optional = true, default-features = false }
@@ -98,6 +107,9 @@ lz4_flex = "0.14"
 
 # Random number generation (retry jitter)
 rand = "0.10"
+
+# Temporary files for Volume GET downloads
+tempfile = "3.27"
 
 # Concurrent data structures
 dashmap = "6"
@@ -139,30 +151,48 @@ zeroize = "1.9"                                                                 
 # JWT private-key client-credentials auth (service-principal M2M with a
 # signed client assertion instead of a client secret). Mirrors the JDBC
 # driver's JwtPrivateKeyClientCredentials. We sign with `jsonwebtoken`
-# (RS/PS/ES families, backed by `ring` — already in the graph via rustls,
-# so this adds no new heavyweight dependency) and load PEM/PKCS#8 keys
+# (RS/PS/ES families, backed by `ring`) and load PEM/PKCS#8 keys
 # with the RustCrypto `pkcs8`/`sec1` family. This deliberately avoids the
-# `openssl` crate to preserve the pure-Rust/rustls posture the napi
-# binding depends on (see the `reqwest` / `[features]` TLS notes above);
-# the one accepted gap vs. JDBC/BouncyCastle is ES512 (P-521), which
+# `openssl` crate, which would link the system OpenSSL into the napi
+# binding (see the `reqwest` / `[features]` TLS notes above). The one
+# accepted gap vs. JDBC/BouncyCastle is ES512 (P-521), which
 # `ring` does not support. All crates are dual Apache-2.0/MIT.
 #
 # Pinned to 9.x deliberately. jsonwebtoken 10.x dropped the built-in
 # `ring` backend and forces an explicit crypto backend, both of which
 # regress us: `rust_crypto` pulls `rsa` (RUSTSEC-2023-0071, Marvin) into
-# the RUNTIME crate, and `aws_lc_rs` links a C library (AWS-LC) that
-# breaks the pure-Rust posture and adds a recurring C-CVE maintenance
-# tail. 9.x's advisory GHSA-h395-gr6q-cpjc is in the DECODE/validation
-# path, which the kernel never exercises (it only signs), so it is
-# suppressed with justification in `osv-scanner.toml` rather than paying
-# the 10.x cost. Revisit if jsonwebtoken ships a ring-backed 10.x.
+# the RUNTIME crate, and `aws_lc_rs` would link AWS-LC, a C library with
+# its own CVE upkeep, into the `tls-native` builds, which otherwise don't
+# carry it (`tls-rustls` builds already link it for TLS). 9.x's advisory
+# GHSA-h395-gr6q-cpjc is in the DECODE/validation path, which the kernel
+# never exercises (it only signs), so it is suppressed with justification
+# in `osv-scanner.toml` rather than paying the 10.x cost. Revisit if
+# jsonwebtoken ships a ring-backed 10.x.
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] } # JWT signing (RS256/384/512, PS256/384/512, ES256/384); use_pem = PEM key loading (adds pem + simple_asn1, no TLS)
 pkcs8 = { version = "0.10", features = ["encryption", "pem", "std"] }            # PKCS#8 PEM parsing + PBES2 passphrase decryption
+mimalloc = { version = "0.1.52", optional = true }
+
+# Windows CryptoAPI for TLS certificate revocation (`src/client/tls_revocation.rs`).
+# `windows-sys` is already in the lock file; no new packages.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+# `tls-rustls` on Windows only. Loads the OS trust store for the revocation verifier (see
+# `src/client/tls_revocation.rs`), the same store reqwest's `rustls-tls-native-roots` loads.
+rustls-native-certs = { version = "0.8", optional = true }
+# `proxy-negotiate` on Windows: Kerberos tokens through SSPI. MIT/Apache-2.0.
+cross-krb5 = { version = "0.5", optional = true, default-features = false }
+
+# `pthread_sigmask` for kernel-owned runtime threads (`src/util/runtime.rs`).
+# Already in the graph through tokio, so no new crate is added.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+# `proxy-negotiate` on Unix: Kerberos tokens through GSSAPI (MIT Kerberos
+# `libgssapi_krb5` on Linux, GSS.framework on macOS). MIT.
+libgssapi = { version = "0.11", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
 wiremock = "0.6"
-tempfile = "3"
 log = "0.4"
 # Generate JWT test keys in-process to avoid PEM fixtures and an external
 # `openssl` dependency. `ring` already backs runtime JWT signing.
@@ -172,8 +202,8 @@ ring = "0.17"
 # at runtime, then serve HTTPS with mandatory client-certificate verification.
 # This avoids committed credentials, external processes, and live workspaces.
 rcgen = "0.14.9"
-rustls = { version = "0.23.41", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23.41", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 # TLS backend selection.
 #
@@ -210,23 +240,36 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring
 [features]
 default = ["tls-native"]
 tls-native = ["reqwest/native-tls", "dep:native-tls"]
-# `rustls-tls` alone is `reqwest/rustls-tls-webpki-roots` — the bundled Mozilla
+# `reqwest/rustls-tls-webpki-roots-no-provider` alone is the bundled Mozilla
 # root set only, which does NOT read the OS system trust store. `tls-native`
 # (native-tls → OpenSSL) DOES read `/etc/ssl/...`, so a `tls-rustls` build behind
 # a private/internal CA installed only in the OS store fails a handshake that the
-# `tls-native` build completes. Enabling `rustls-tls-native-roots` alongside makes
-# reqwest load the OS trust store AND the Mozilla bundled roots into one
-# `RootCertStore` (both `tls_built_in_certs_*` default true → additive, no
+# `tls-native` build completes. Enabling `rustls-tls-native-roots-no-provider`
+# alongside makes reqwest load the OS trust store AND the Mozilla bundled roots
+# into one `RootCertStore` (both `tls_built_in_certs_*` default true → additive, no
 # fallback lost). This gives the aarch64 cross-build — the only Linux arch on
 # `tls-rustls` — system-CA parity with the x86_64/i686 OpenSSL builds. See
-# odbc#323.
+# odbc#323. The `-no-provider` features leave the crypto provider to the
+# kernel, which installs aws-lc-rs (`src/client/tls_provider.rs`).
 tls-rustls = [
-    "reqwest/rustls-tls",
-    "reqwest/rustls-tls-native-roots",
+    "reqwest/rustls-tls-webpki-roots-no-provider",
+    "reqwest/rustls-tls-native-roots-no-provider",
     "dep:rustls",
     "dep:rustls-webpki",
     "dep:webpki-roots",
+    "dep:rustls-native-certs",
 ]
+# Kerberos (`Proxy-Authorization: Negotiate`) proxy authentication for
+# `ProxyAuth::Negotiate`; without it `Negotiate` is rejected as unsupported.
+# `ProxyAuth::NegotiateCallback` works either way. Links `libgssapi` on Unix
+# and `cross-krb5` (SSPI) on Windows. Unix builds with this feature need the
+# GSSAPI headers (`libkrb5-dev` on Debian/Ubuntu) and libclang, because
+# `libgssapi` generates its bindings at build time.
+proxy-negotiate = ["dep:libgssapi", "dep:cross-krb5"]
+# Sets the Rust global allocator, so it conflicts with any other `#[global_allocator]`
+# in the final binary. C dependencies keep the libc allocator. mimalloc uses
+# initial-exec TLS, so enable this only in builds linked into an executable.
+mimalloc = ["dep:mimalloc"]
 
 [lib]
 name = "databricks_sql_kernel"

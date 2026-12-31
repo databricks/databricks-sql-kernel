@@ -33,11 +33,15 @@ use napi::bindgen_prelude::Buffer;
 #[cfg(test)]
 type Buffer = Vec<u8>;
 
+use databricks_sql_kernel::config::{port_from_value, HeaderProviderFn, PortValue};
 use databricks_sql_kernel::{
-    AuthConfig, DefaultOpts, DriverSystemConfiguration, Error as KernelError,
+    AuthConfig, ConnectionConfig, DefaultOpts, DriverSystemConfiguration, Error as KernelError,
     GeospatialResultRepresentation, HttpConfig, ProxyConfig, ResultConfig, Session,
     TelemetryConfig, TlsConfig, TokenCacheConfig,
 };
+use napi::bindgen_prelude::Promise;
+use napi::threadsafe_function::ThreadsafeFunction;
+use napi::Status;
 
 /// NodeJS-driver-appropriate default for `pool_max_idle_per_host`.
 ///
@@ -66,9 +70,8 @@ use crate::util::guarded;
 /// `'OAuthM2m'`, `'OAuthU2m'`, `'AzureSpM2m'`).
 ///
 /// Mirrors the kernel [`AuthConfig`] variants this binding supports.
-/// `OAuthFederation` / `External` are intentionally not exposed yet — the
-/// kernel marks federation as not-yet-implemented and `External` is a
-/// Rust-trait escape hatch with no JS-callback bridge.
+/// `OAuthFederation` is intentionally not exposed yet — the kernel marks
+/// federation as not-yet-implemented.
 #[napi(string_enum)]
 #[derive(Default, Clone, Copy)]
 pub enum AuthMode {
@@ -91,6 +94,97 @@ pub enum AuthMode {
     /// `azureWorkspaceResourceId` is set — additionally sends the SP
     /// management token for an RBAC-only service principal.
     AzureSpM2m,
+    /// Caller-supplied credentials: the `headerProvider` passed to
+    /// `openSession`, called once per authenticated request.
+    External,
+}
+
+/// The JS `headerProvider` callback: an async function, called with no
+/// arguments, that resolves to the request headers. Weak (unref'd), like the
+/// log sink, so an idle connection does not keep the Node event loop alive;
+/// the pending napi call of an in-flight request keeps it alive meanwhile.
+pub type HeaderProvider =
+    ThreadsafeFunction<(), Promise<Vec<HeaderEntry>>, (), Status, false, true>;
+
+/// Map the auth options plus the optional `headerProvider` onto the kernel
+/// [`AuthConfig`]. `External` requires a provider; any other mode rejects one.
+fn resolve_auth_config(
+    options: &ConnectionOptions,
+    header_provider: Option<HeaderProvider>,
+) -> napi::Result<AuthConfig> {
+    match (options.auth_mode.unwrap_or_default(), header_provider) {
+        (AuthMode::External, Some(provider)) => {
+            validate_external_auth_options(options)?;
+            Ok(external_auth_config(provider))
+        }
+        (_, Some(_)) => Err(napi_err_from_kernel(
+            KernelError::invalid_argument().message("headerProvider requires authMode External"),
+        )),
+        (_, None) => build_auth_config(options),
+    }
+}
+
+/// Reject credential settings that External would otherwise ignore.
+fn validate_external_auth_options(options: &ConnectionOptions) -> napi::Result<()> {
+    let conflicts = [
+        ("token", options.token.is_some()),
+        ("oauthClientId", options.oauth_client_id.is_some()),
+        ("oauthClientSecret", options.oauth_client_secret.is_some()),
+        ("oauthRedirectPort", options.oauth_redirect_port.is_some()),
+        ("oauthScopes", options.oauth_scopes.is_some()),
+        ("tokenUrl", options.token_url.is_some()),
+        ("tokenCacheEnabled", options.token_cache_enabled.is_some()),
+        (
+            "tokenCachePassphrase",
+            options.token_cache_passphrase.is_some(),
+        ),
+        ("jwtKeyFile", options.jwt_key_file.is_some()),
+        ("jwtKid", options.jwt_kid.is_some()),
+        ("jwtPassphrase", options.jwt_passphrase.is_some()),
+        ("jwtAlgorithm", options.jwt_algorithm.is_some()),
+        (
+            "identityFederationClientId",
+            options.identity_federation_client_id.is_some(),
+        ),
+        ("azureClientId", options.azure_client_id.is_some()),
+        ("azureClientSecret", options.azure_client_secret.is_some()),
+        ("azureTenantId", options.azure_tenant_id.is_some()),
+        (
+            "azureWorkspaceResourceId",
+            options.azure_workspace_resource_id.is_some(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, present)| present.then_some(name))
+    .collect::<Vec<_>>();
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(napi_err_from_kernel(
+            KernelError::invalid_argument().message(format!(
+                "authMode External cannot be combined with {}",
+                conflicts.join(", ")
+            )),
+        ))
+    }
+}
+
+/// `AuthConfig::External` over the JS callback. The kernel awaits the
+/// callback from its runtime thread; the JS thread is never blocked. A
+/// rejection fails that request with `Unauthenticated` carrying its message.
+/// No caching or federation is added: the Node driver passes its own chain.
+fn external_auth_config(provider: HeaderProvider) -> AuthConfig {
+    let provider = Arc::new(provider);
+    AuthConfig::External(Box::new(HeaderProviderFn(move || {
+        let provider = Arc::clone(&provider);
+        async move {
+            // The kernel adds the "Custom credentials provider failed" prefix.
+            let to_kernel = |e: napi::Error| KernelError::unauthenticated().message(e.reason);
+            let pending = provider.call_async_catch(()).await.map_err(to_kernel)?;
+            let headers = pending.await.map_err(to_kernel)?;
+            Ok(headers.into_iter().map(|h| (h.name, h.value)).collect())
+        }
+    })))
 }
 
 /// A single extra HTTP header as an explicit `{ name, value }` pair.
@@ -108,13 +202,14 @@ pub struct HeaderEntry {
     pub value: String,
 }
 
-/// Programmatic HTTP/HTTPS proxy configuration, mirroring the kernel's
+/// Programmatic HTTP/HTTPS/SOCKS proxy configuration, mirroring the kernel's
 /// internal [`ProxyConfig`]. Supplied as a structured object rather than a
 /// flattened URL so credentials never have to be percent-encoded into the URL
 /// and the bypass-host list can be expressed.
 ///
 /// - `url` — proxy endpoint, e.g. `"http://proxy.corp.example.com:8080"`. Must
-///   use the `http://` or `https://` scheme.
+///   use the `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://` or
+///   `socks5h://` scheme.
 /// - `username` / `password` — optional proxy basic-auth, applied via
 ///   `reqwest`'s `Proxy::basic_auth` (not embedded in the URL).
 /// - `bypassHosts` — optional comma-separated host/domain list that should
@@ -154,11 +249,19 @@ pub struct ConnectionOptions {
     /// JDBC-style HTTP path, e.g. `/sql/1.0/warehouses/abc123`. The
     /// kernel parses out the warehouse id.
     pub http_path: String,
+    /// Connection port. Omitted, `0`, or the scheme default (443 for
+    /// `https`, 80 for `http`) changes nothing. Any other port is folded
+    /// into the host by the kernel, so the connection goes to `host:port`.
+    /// The host must not carry credentials, a path, a query or a fragment,
+    /// an IPv6 address needs brackets, and a non-default port already in the
+    /// host wins over this one. A value that is not an integer in
+    /// `0..=65535` is an `InvalidArgument` error.
+    pub port: Option<f64>,
     /// Authentication mode. Omitted ⇒ [`AuthMode::Pat`] (back-compat:
     /// existing PAT callers pass only `token`).
     pub auth_mode: Option<AuthMode>,
     /// Personal access token. Required (and non-empty) for
-    /// [`AuthMode::Pat`]; ignored otherwise.
+    /// [`AuthMode::Pat`]; rejected for [`AuthMode::External`], ignored otherwise.
     pub token: Option<String>,
     /// OAuth client id. Required for [`AuthMode::OAuthM2m`]; optional for
     /// [`AuthMode::OAuthU2m`] (defaults to `databricks-sql-connector`).
@@ -457,12 +560,28 @@ pub struct ConnectionOptions {
     /// long a single HTTP round-trip may block waiting on the server
     /// before the request errors out. Maps onto the kernel
     /// [`HttpConfig::request_timeout`] (the internal reqwest
-    /// `Client::timeout`).
+    /// `Client::timeout`), which is also the idle limit for Volume file
+    /// transfers. `0` keeps the kernel default.
     ///
     /// Omitted ⇒ kernel default (120 000 ms / 120 s). Napi-rs
     /// serialises `u32` as JS `number`; the largest representable value
     /// (~49.7 days) far exceeds any sensible socket timeout.
     pub socket_timeout_ms: Option<u32>,
+}
+
+/// Build the kernel [`ConnectionConfig`] from `hostName`, `httpPath` and
+/// the optional `port`. A JS number is passed to the kernel as a float
+/// ([`PortValue::Float`]), so the kernel's [`port_from_value`] rejects a
+/// fraction, `NaN` or an infinity instead of truncating it; the kernel then
+/// folds the port into the host ([`ConnectionConfig::with_port`]). Pure
+/// (borrows `options`) so it can be tested without opening a session.
+fn build_connection(options: &ConnectionOptions) -> napi::Result<ConnectionConfig> {
+    port_from_value(options.port.map(PortValue::Float))
+        .and_then(|port| {
+            ConnectionConfig::from_http_path(options.host_name.clone(), &options.http_path)?
+                .with_port(port)
+        })
+        .map_err(napi_err_from_kernel)
 }
 
 /// Map the JS `ConnectionOptions` auth fields onto the kernel
@@ -560,6 +679,11 @@ fn build_auth_config(options: &ConnectionOptions) -> napi::Result<AuthConfig> {
             options.identity_federation_client_id.clone(),
         )
         .map_err(napi_err_from_kernel),
+        // The callback arrives as `openSession`'s second argument; see
+        // `resolve_auth_config`.
+        AuthMode::External => Err(napi_err_from_kernel(
+            KernelError::invalid_argument().message("authMode External requires a headerProvider"),
+        )),
     }
 }
 
@@ -655,8 +779,8 @@ fn build_http_config(options: &mut ConnectionOptions) -> HttpConfig {
     }
     // Per-connection socket read timeout. Maps onto the kernel's
     // `request_timeout` (the reqwest `Client::timeout`). Omitted ⇒ kernel
-    // default (120 s).
-    if let Some(ms) = options.socket_timeout_ms {
+    // default (120 s), and so does `0`.
+    if let Some(ms) = options.socket_timeout_ms.filter(|&ms| ms != 0) {
         http.request_timeout = std::time::Duration::from_millis(u64::from(ms));
     }
     http
@@ -796,6 +920,13 @@ fn geospatial_result_representation(enabled: Option<bool>) -> GeospatialResultRe
 /// `options.auth_mode` (PAT / OAuth M2M / OAuth U2M) — see
 /// [`build_auth_config`].
 ///
+/// `headerProvider` is required for, and only allowed with, `authMode`
+/// `External`. It is an async function returning `HeaderEntry[]` (usually an
+/// `Authorization` entry plus any extra headers), called once per
+/// authenticated request with no caching; the kernel's token-federation
+/// exchange does not run for it. A rejection fails that request. Conflicting
+/// token, OAuth, JWT, Azure, federation or token-cache options are rejected.
+///
 /// The JS-visible name is `openSession` (napi-rs converts snake_case
 /// to camelCase for free functions).
 #[allow(
@@ -803,7 +934,11 @@ fn geospatial_result_representation(enabled: Option<bool>) -> GeospatialResultRe
     reason = "exported via napi macro codegen; not called from Rust"
 )]
 #[napi]
-pub async fn open_session(mut options: ConnectionOptions) -> napi::Result<Connection> {
+pub async fn open_session(
+    mut options: ConnectionOptions,
+    #[napi(ts_arg_type = "(() => Promise<Array<HeaderEntry>>) | undefined | null")]
+    header_provider: Option<HeaderProvider>,
+) -> napi::Result<Connection> {
     guarded(async move {
         // Cache the napi-rs tokio Handle on the very first async call
         // so Drop impls (which run on the V8 GC thread, outside any
@@ -813,7 +948,10 @@ pub async fn open_session(mut options: ConnectionOptions) -> napi::Result<Connec
 
         // Resolve auth before the builder moves `host_name` / `http_path`
         // out of `options` (validation can fail fast, before any network).
-        let auth_config = build_auth_config(&options)?;
+        let auth_config = resolve_auth_config(&options, header_provider)?;
+        // Resolve host + port + http path before the builder moves them out
+        // of `options`, so a bad port fails fast, before any network I/O.
+        let connection = build_connection(&options)?;
         // Build the TLS config before the builder moves fields out of
         // `options`. Always wired (even at defaults) because the
         // permissive-by-default stance needs the relaxation flags set —
@@ -830,12 +968,9 @@ pub async fn open_session(mut options: ConnectionOptions) -> napi::Result<Connec
 
         // SessionConfig is `#[non_exhaustive]` — go through the
         // builder, which is the only public path that constructs it.
-        // `http_path()` is the convenience setter that maps a bare
-        // hostname + `/sql/1.0/warehouses/{id}` path into the kernel's
-        // `ConnectionConfig`.
-        let mut builder = Session::builder()
-            .http_path(options.host_name, options.http_path)
-            .auth(auth_config);
+        // `connection` is the `ConnectionConfig` built (with the port
+        // folded in) by `build_connection` above.
+        let mut builder = Session::builder().connection(connection).auth(auth_config);
         // Only wire `DefaultOpts` when at least one of catalog / schema
         // was provided; otherwise leave the config's `defaults` field
         // `None` so the kernel can distinguish "no defaults" from
@@ -905,12 +1040,23 @@ pub async fn open_session(mut options: ConnectionOptions) -> napi::Result<Connec
 mod tests {
     use super::*;
 
+    #[test]
+    fn socket_timeout_zero_keeps_the_request_default() {
+        let mut options = base();
+        options.socket_timeout_ms = Some(0);
+        assert_eq!(
+            build_http_config(&mut options).request_timeout,
+            build_http_config(&mut base()).request_timeout
+        );
+    }
+
     /// Minimal options with only the required transport fields set;
     /// auth fields default to "absent" so each test sets what it needs.
     fn base() -> ConnectionOptions {
         ConnectionOptions {
             host_name: "adb-1.azuredatabricks.net".to_owned(),
             http_path: "/sql/1.0/warehouses/abc".to_owned(),
+            port: None,
             auth_mode: None,
             token: None,
             oauth_client_id: None,
@@ -1005,6 +1151,58 @@ mod tests {
         assert!(
             reason.contains(substr),
             "expected message to contain {substr:?}, got: {reason}"
+        );
+    }
+
+    #[test]
+    fn external_mode_requires_a_header_provider() {
+        let mut o = base();
+        o.auth_mode = Some(AuthMode::External);
+        o.token = Some("dapi-xxx".to_owned());
+        assert_invalid_arg(
+            resolve_auth_config(&o, None).unwrap_err(),
+            "requires a headerProvider",
+        );
+    }
+
+    #[test]
+    fn external_mode_rejects_conflicting_auth_options() {
+        assert!(validate_external_auth_options(&base()).is_ok());
+        macro_rules! conflict {
+            ($field:ident, $value:expr, $name:literal) => {{
+                let mut o = base();
+                o.$field = Some($value);
+                assert_invalid_arg(validate_external_auth_options(&o).unwrap_err(), $name);
+            }};
+        }
+        conflict!(token, "secret".into(), "token");
+        conflict!(oauth_client_id, "id".into(), "oauthClientId");
+        conflict!(oauth_client_secret, "secret".into(), "oauthClientSecret");
+        conflict!(oauth_redirect_port, 8030, "oauthRedirectPort");
+        conflict!(oauth_scopes, vec!["sql".into()], "oauthScopes");
+        conflict!(token_url, "url".into(), "tokenUrl");
+        conflict!(token_cache_enabled, false, "tokenCacheEnabled");
+        conflict!(
+            token_cache_passphrase,
+            "secret".into(),
+            "tokenCachePassphrase"
+        );
+        conflict!(jwt_key_file, "file".into(), "jwtKeyFile");
+        conflict!(jwt_kid, "kid".into(), "jwtKid");
+        conflict!(jwt_passphrase, "secret".into(), "jwtPassphrase");
+        conflict!(jwt_algorithm, "RS256".into(), "jwtAlgorithm");
+        conflict!(
+            identity_federation_client_id,
+            "id".into(),
+            "identityFederationClientId"
+        );
+        conflict!(azure_client_id, "id".into(), "azureClientId");
+        conflict!(azure_client_secret, "secret".into(), "azureClientSecret");
+        conflict!(azure_tenant_id, "tenant".into(), "azureTenantId");
+        conflict!(
+            azure_workspace_resource_id,
+            "workspace".into(),
+            "azureWorkspaceResourceId"
         );
     }
 
@@ -1372,6 +1570,30 @@ mod tests {
         let tls = build_tls_config(&o);
         assert!(tls.accept_self_signed);
         assert!(tls.skip_hostname_verification);
+    }
+
+    #[test]
+    fn build_connection_rejects_a_bad_port_number_as_invalid_arg() {
+        // The rules live in the kernel's `port_from_value`; this checks the JS
+        // number reaches it as a float and the error maps to InvalidArg.
+        for bad in [-1.0, 65536.0, 8443.5, f64::NAN, f64::INFINITY] {
+            let mut o = base();
+            o.port = Some(bad);
+            let err = build_connection(&o).unwrap_err();
+            assert_eq!(err.status, napi::Status::InvalidArg, "port={bad}");
+        }
+    }
+
+    #[test]
+    fn build_connection_folds_a_port_and_leaves_the_host_without_one() {
+        let c = build_connection(&base()).unwrap();
+        assert_eq!(c.host, "https://adb-1.azuredatabricks.net");
+
+        let mut o = base();
+        o.port = Some(8443.0);
+        let c = build_connection(&o).unwrap();
+        assert_eq!(c.host, "https://adb-1.azuredatabricks.net:8443");
+        assert_eq!(c.warehouse_id, "abc");
     }
 
     #[test]

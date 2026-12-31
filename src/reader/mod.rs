@@ -86,7 +86,7 @@ impl ResultReaderFactory {
 
     /// Readers hold a strong reference so an open result stream keeps the
     /// transport alive for its own chunk fetches.
-    fn transport(&self) -> Result<Arc<dyn Transport>> {
+    pub(crate) fn transport(&self) -> Result<Arc<dyn Transport>> {
         self.client.upgrade().ok_or_else(|| {
             Error::invalid_state()
                 .message("transport was dropped before the result reader was created")
@@ -1485,6 +1485,7 @@ mod tests {
             chunks: None,
             result_compression: None,
             is_native_metadata_result: None,
+            is_volume_operation: false,
         }
     }
 
@@ -1933,6 +1934,7 @@ mod tests {
     // compiles. We use a panicking stub.
     // ──────────────────────────────────────────────────────────────
 
+    use crate::client::transport::ExecutionParams;
     use crate::client::{
         ChunkLinkFetchResult, DatabricksHttpClient, ExecuteResponse, ExecuteResult,
         ExecuteResultData, ExecutionTimeout, HttpClientConfig, InlineChunkFetchResult, SessionInfo,
@@ -1940,7 +1942,7 @@ mod tests {
     };
     use crate::kernel_error::ErrorCode;
     use crate::reader::post_processor::PostProcessOptions;
-    use crate::types::sea::{ExecuteParams, ServiceError, StatementStatus};
+    use crate::types::sea::{ServiceError, StatementStatus};
     use std::collections::HashMap;
 
     /// Transport stub that panics on every method. Adequate for
@@ -1966,7 +1968,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: &ExecuteParams,
+            _: &ExecutionParams,
             _: ExecutionTimeout,
         ) -> Result<ExecuteResult> {
             unreachable!()
@@ -1975,7 +1977,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: &ExecuteParams,
+            _: &ExecutionParams,
         ) -> Result<ExecuteResponse> {
             unreachable!()
         }
@@ -1983,7 +1985,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: &ExecuteParams,
+            _: &ExecutionParams,
         ) -> Result<crate::client::DirectOutcome> {
             unreachable!()
         }
@@ -2162,6 +2164,7 @@ mod tests {
             chunks: None,
             result_compression: None,
             is_native_metadata_result: None,
+            is_volume_operation: false,
         }
     }
 

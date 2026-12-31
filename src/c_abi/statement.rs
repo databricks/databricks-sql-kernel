@@ -177,7 +177,7 @@ unsafe fn statement_mut<'a>(stmt: *mut kernel_statement_t) -> Option<&'a mut Sta
 // ─── SQL + parameter binding ─────────────────────────────────────────────────
 
 /// Set the statement's SQL text, replacing any previously set SQL. Also clears
-/// every previously-bound parameter (raw and typed), so a reused statement
+/// every previously-bound parameter (raw, typed, and batch), so a reused statement
 /// handle begins each query with a fresh parameter set — see
 /// [`crate::statement::spec::StatementSpec::sql`].
 ///
@@ -197,6 +197,21 @@ pub unsafe extern "C" fn kernel_statement_set_sql(
             .to_str()
             .map_err(|_| Error::invalid_argument().message("sql is not valid UTF-8"))?;
         stmt.spec().sql(sql);
+        Ok(())
+    })
+}
+
+/// Snapshot current bindings as the next ordered native parameter set and clear
+/// scalar bindings. Execute submits all snapshots together; set_sql clears them.
+///
+/// # Safety
+/// `stmt` must be a live statement handle.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_statement_add_parameter_set(
+    stmt: *mut kernel_statement_t,
+) -> KernelStatusCode {
+    with_statement(stmt, |stmt| {
+        stmt.spec().add_parameter_set();
         Ok(())
     })
 }
@@ -429,6 +444,46 @@ pub unsafe extern "C" fn kernel_statement_set_query_tags(
             .insert("query_tags".to_string(), tags.to_string());
         Ok(())
     })
+}
+
+/// Set the local directories Volume transfers of `stmt` may use; see
+/// `StatementSpec::volume_allowed_paths`. With them, executing a Volume PUT, GET
+/// or REMOVE also runs its file transfer, and the execution fails if the
+/// transfer does. `allowed_paths_json` is a JSON array of directories; NULL
+/// clears them, so a Volume statement returns its instruction row without
+/// transferring. The setting survives [`kernel_statement_set_sql`]. This API
+/// takes no upload bytes, so `PUT '__input_stream__'` fails.
+///
+/// # Safety
+/// `stmt` must be a live statement handle; `allowed_paths_json` must be NULL or
+/// a NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_statement_set_volume_allowed_paths(
+    stmt: *mut kernel_statement_t,
+    allowed_paths_json: *const c_char,
+) -> KernelStatusCode {
+    with_statement(stmt, |stmt| {
+        let json = (!allowed_paths_json.is_null()).then(|| CStr::from_ptr(allowed_paths_json));
+        stmt.spec()
+            .volume_allowed_paths(volume_allowed_paths(json)?);
+        Ok(())
+    })
+}
+
+fn volume_allowed_paths(
+    allowed_paths_json: Option<&CStr>,
+) -> Result<Option<Vec<std::path::PathBuf>>, Error> {
+    let Some(json) = allowed_paths_json else {
+        return Ok(None);
+    };
+    let roots = json
+        .to_str()
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<std::path::PathBuf>>(text).ok())
+        .ok_or_else(|| {
+            Error::invalid_argument().message("allowed_paths_json must be a JSON array of strings")
+        })?;
+    Ok(Some(roots))
 }
 
 // ─── Execute (sync) ──────────────────────────────────────────────────────────
@@ -803,6 +858,38 @@ pub unsafe extern "C" fn kernel_executed_statement_num_modified_rows(
     handle.exec.num_modified_rows().unwrap_or(-1)
 }
 
+/// Whether the server marked the statement as a Volume PUT, GET or REMOVE.
+///
+/// # Safety
+/// `exec` must be a live executed handle and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_executed_statement_is_volume_operation(
+    exec: *const kernel_executed_statement_t,
+    out: *mut bool,
+) -> KernelStatusCode {
+    catch_ffi(|| {
+        let Some(handle) = (exec as *const ExecutedHandle).as_ref() else {
+            return store_invalid_arg(
+                "kernel_executed_statement_is_volume_operation: exec must not be null",
+            );
+        };
+        if out.is_null() {
+            return store_invalid_arg(
+                "kernel_executed_statement_is_volume_operation: out must not be null",
+            );
+        }
+        std::ptr::write(out, false);
+        if !handle.exec.is_valid() {
+            return store_and_code(Error::new(
+                crate::kernel_error::ErrorCode::InvalidStatementHandle,
+                "executed statement was invalidated by a re-execute or close on its parent statement",
+            ));
+        }
+        std::ptr::write(out, handle.exec.result_stream().is_volume_operation());
+        KernelStatusCode::Success
+    })
+}
+
 /// The server statement (query) id of a successfully executed statement, as a
 /// NUL-terminated C string. This is the success-path counterpart to the query id
 /// on `KernelError` (which crosses only on failure): a host driver uses it for
@@ -861,6 +948,37 @@ pub unsafe extern "C" fn kernel_executed_statement_close(
     handle.alive.invalidate();
     drop(handle);
     KernelStatusCode::Success
+}
+
+/// Close the sync statement, waiting for its server-side close, and free the
+/// handle. A drain-triggered automatic close is joined if one was started.
+///
+/// # Safety
+/// `exec` must have been returned by [`kernel_statement_execute`] and not
+/// previously closed.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_executed_statement_close_wait(
+    exec: *mut kernel_executed_statement_t,
+) -> KernelStatusCode {
+    catch_ffi(|| {
+        if exec.is_null() {
+            return store_invalid_arg(
+                "kernel_executed_statement_close_wait: exec must not be null",
+            );
+        }
+        let mut handle = Box::from_raw(exec as *mut ExecutedHandle);
+        handle.alive.invalidate();
+        let exec_ptr: *mut ExecutedStatement = &mut handle.exec;
+        let result = block_on_ffi(move || {
+            let exec = unsafe { &mut *exec_ptr };
+            Box::pin(async move { exec.close_wait().await })
+        });
+        drop(handle);
+        match result {
+            Ok(()) => KernelStatusCode::Success,
+            Err(code) => code,
+        }
+    })
 }
 
 // ─── ExecutedAsyncStatement (async) ──────────────────────────────────────────
@@ -1067,6 +1185,38 @@ pub unsafe extern "C" fn kernel_executed_async_statement_get_result_stream(
     })
 }
 
+/// Whether the last status poll reported success for a statement the server
+/// marks as a Volume PUT, GET or REMOVE, whose result read runs the transfer.
+///
+/// # Safety
+/// `exec` must be a valid pointer and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_executed_async_statement_is_volume_operation(
+    exec: *const kernel_executed_async_statement_t,
+    out: *mut bool,
+) -> KernelStatusCode {
+    catch_ffi(|| {
+        let Some(handle) = (exec as *const ExecutedAsyncHandle).as_ref() else {
+            return store_invalid_arg(
+                "kernel_executed_async_statement_is_volume_operation: exec must not be null",
+            );
+        };
+        if out.is_null() {
+            return store_invalid_arg(
+                "kernel_executed_async_statement_is_volume_operation: out must not be null",
+            );
+        }
+        std::ptr::write(out, false);
+        match handle.exec.is_volume_operation() {
+            Ok(volume) => {
+                std::ptr::write(out, volume);
+                KernelStatusCode::Success
+            }
+            Err(error) => store_and_code(error),
+        }
+    })
+}
+
 /// Rows modified by the statement, or `-1` if unavailable / on error.
 ///
 /// # Safety
@@ -1256,6 +1406,25 @@ mod tests {
         // `statement::mutable`.)
         let rc =
             unsafe { kernel_statement_set_query_tags(std::ptr::null_mut(), c"team:eng".as_ptr()) };
+        assert_eq!(rc, KernelStatusCode::InvalidArgument);
+    }
+
+    #[test]
+    fn volume_allowed_paths_parse_a_json_array_of_directories() {
+        assert_eq!(
+            volume_allowed_paths(Some(cr#"["/data","/tmp"]"#)).unwrap(),
+            Some(["/data", "/tmp"].map(std::path::PathBuf::from).to_vec())
+        );
+        assert!(volume_allowed_paths(None).unwrap().is_none());
+        for invalid in [c"/data", cr#"{"path":"/data"}"#] {
+            assert_eq!(
+                volume_allowed_paths(Some(invalid)).unwrap_err().code,
+                crate::ErrorCode::InvalidArgument
+            );
+        }
+        let rc = unsafe {
+            kernel_statement_set_volume_allowed_paths(std::ptr::null_mut(), c"[]".as_ptr())
+        };
         assert_eq!(rc, KernelStatusCode::InvalidArgument);
     }
 

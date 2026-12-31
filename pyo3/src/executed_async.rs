@@ -20,6 +20,7 @@
 //! `await_result()` / `fetch_result()`. Mirrors the kernel's
 //! `executed_async.rs` one-to-one.
 
+use crate::auth::ProviderLink;
 use crate::errors::to_py_err;
 use crate::result_stream::ResultStream;
 use crate::runtime::KernelRuntime;
@@ -28,6 +29,7 @@ use databricks_sql_kernel::{
     ExecutedAsyncStatement as KExecutedAsyncStatement, ExecutedStatementHandle, StatementStatus,
 };
 use pyo3::prelude::*;
+use pyo3::{PyTraverseError, PyVisit};
 use std::sync::Arc;
 
 #[pyclass(name = "ExecutedAsyncStatement")]
@@ -35,6 +37,7 @@ pub(crate) struct ExecutedAsyncStatement {
     inner: Option<ExecutedAsyncInner>,
     /// Cached statement id so callers can read it after `close()`.
     statement_id: String,
+    provider: ProviderLink,
 }
 
 struct ExecutedAsyncInner {
@@ -43,17 +46,30 @@ struct ExecutedAsyncInner {
 }
 
 impl ExecutedAsyncStatement {
-    pub(crate) fn new(exec: KExecutedAsyncStatement, runtime: Arc<KernelRuntime>) -> Self {
+    pub(crate) fn new(
+        exec: KExecutedAsyncStatement,
+        runtime: Arc<KernelRuntime>,
+        provider: ProviderLink,
+    ) -> Self {
         let statement_id = exec.statement_id().to_owned();
         Self {
             statement_id,
             inner: Some(ExecutedAsyncInner { exec, runtime }),
+            provider,
         }
     }
 }
 
 #[pymethods]
 impl ExecutedAsyncStatement {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.provider.traverse(&visit)
+    }
+
+    fn __clear__(&mut self) {
+        self.provider.clear();
+    }
+
     #[getter]
     fn statement_id(&self) -> &str {
         &self.statement_id
@@ -77,6 +93,7 @@ impl ExecutedAsyncStatement {
         Ok(AsyncStatementReader {
             inner: inner.exec.reader().map_err(|error| to_py_err(py, error))?,
             runtime: Arc::clone(&inner.runtime),
+            provider: self.provider.clone_ref(py),
         })
     }
 
@@ -113,7 +130,11 @@ impl ExecutedAsyncStatement {
         let inner = alive!(self, "ExecutedAsyncStatement");
         let runtime = inner.runtime.clone();
         let stream = run_kernel!(py, runtime, inner.exec.await_result())?;
-        Ok(ResultStream::new(stream, runtime))
+        Ok(ResultStream::new(
+            stream,
+            runtime,
+            self.provider.clone_ref(py),
+        ))
     }
 
     /// Fetch the result without polling. Raises `KernelError(code=
@@ -123,7 +144,11 @@ impl ExecutedAsyncStatement {
         let inner = alive!(self, "ExecutedAsyncStatement");
         let runtime = inner.runtime.clone();
         let stream = run_kernel!(py, runtime, inner.exec.fetch_result())?;
-        Ok(ResultStream::new(stream, runtime))
+        Ok(ResultStream::new(
+            stream,
+            runtime,
+            self.provider.clone_ref(py),
+        ))
     }
 
     /// Cancel the in-flight statement on the server.
@@ -164,10 +189,19 @@ impl ExecutedAsyncStatement {
 pub(crate) struct AsyncStatementReader {
     inner: KAsyncStatementReader,
     runtime: Arc<KernelRuntime>,
+    provider: ProviderLink,
 }
 
 #[pymethods]
 impl AsyncStatementReader {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.provider.traverse(&visit)
+    }
+
+    fn __clear__(&mut self) {
+        self.provider.clear();
+    }
+
     #[getter]
     fn statement_id(&self) -> &str {
         self.inner.statement_id()
@@ -192,14 +226,22 @@ impl AsyncStatementReader {
     fn await_result(&self, py: Python<'_>) -> PyResult<ResultStream> {
         let runtime = Arc::clone(&self.runtime);
         let stream = run_kernel!(py, runtime, self.inner.await_result())?;
-        Ok(ResultStream::new(stream, runtime))
+        Ok(ResultStream::new(
+            stream,
+            runtime,
+            self.provider.clone_ref(py),
+        ))
     }
 
     /// Return a fresh result stream; raises InvalidState if execution is not terminal.
     fn fetch_result(&self, py: Python<'_>) -> PyResult<ResultStream> {
         let runtime = Arc::clone(&self.runtime);
         let stream = run_kernel!(py, runtime, self.inner.fetch_result())?;
-        Ok(ResultStream::new(stream, runtime))
+        Ok(ResultStream::new(
+            stream,
+            runtime,
+            self.provider.clone_ref(py),
+        ))
     }
 }
 

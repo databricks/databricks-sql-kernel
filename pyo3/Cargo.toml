@@ -32,7 +32,7 @@ members = ["."]
 
 [package]
 name = "databricks-sql-kernel-pyo3"
-version = "1.5.0"
+version = "1.7.0"
 edition = "2021"
 authors = ["Databricks"]
 license = "Apache-2.0"
@@ -66,9 +66,9 @@ extension-module = ["pyo3/extension-module"]
 # Disable the kernel's `default` feature (which selects `tls-native`)
 # and opt into `tls-rustls` instead — same as the napi crate. The
 # wheel is built inside a manylinux container that ships no OpenSSL,
-# so `native-tls` (system OpenSSL via `openssl-sys`) fails to compile;
-# the pure-Rust rustls backend needs no system library and keeps the
-# published wheel self-contained / portable.
+# so `native-tls` (system OpenSSL via `openssl-sys`) fails to compile.
+# The rustls backend compiles aws-lc-rs into the wheel, so it needs no
+# system library and keeps the published wheel self-contained / portable.
 #
 # Direct-Rust users + the C-ABI (future ODBC) keep `tls-native` via the
 # kernel's default feature.
@@ -83,6 +83,7 @@ pyo3 = { version = "0.29", features = ["abi3-py39"] }
 
 # Multi-thread runtime — one per Session, owned on the Rust side.
 tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio-util = "0.7"
 
 # Arrow handoff. Pinned to 59 to match the kernel's arrow-* deps so we
 # share the same RecordBatch / Schema types and never have to convert.

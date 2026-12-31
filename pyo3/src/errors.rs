@@ -105,6 +105,17 @@ fn attach_attrs(
     Ok(())
 }
 
+/// A local file error also carries the OS error number (errno, or a Windows
+/// error code on Windows) and path, so the
+/// connector can raise the matching `OSError`; both are `None` otherwise.
+fn attach_local_error(
+    bound: &Bound<'_, PyAny>,
+    local: Option<&databricks_sql_kernel::LocalFileError>,
+) -> PyResult<()> {
+    bound.setattr("local_os_error", local.and_then(|local| local.raw_os_error))?;
+    bound.setattr("local_path", local.map(|local| local.path.as_str()))
+}
+
 /// Convert a kernel `Error` into a `KernelError` Python exception
 /// with the structured fields attached as attributes. Python sees
 /// `err.code`, `err.message`, `err.sql_state`, etc.; `str(err)` is
@@ -138,7 +149,9 @@ pub(crate) fn to_py_err(py: Python<'_>, err: KError) -> PyErr {
         err.display_message.as_deref(),
         err.diagnostic_info.as_deref(),
         err.error_details_json.as_deref(),
-    ) {
+    )
+    .and_then(|()| attach_local_error(bound.as_any(), err.local_error.as_deref()))
+    {
         // Attribute attachment is best-effort. If something goes wrong
         // (extremely unlikely for plain string/int setattrs — but
         // marginally less so now that `error_details_json` can be a
@@ -182,7 +195,9 @@ pub(crate) fn closed_err(handle_name: &str) -> PyErr {
             None,
             None,
             None,
-        ) {
+        )
+        .and_then(|()| attach_local_error(bound.as_any(), None))
+        {
             return setattr_err;
         }
         py_err

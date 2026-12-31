@@ -26,12 +26,24 @@
 
 use crate::kernel_error::Result;
 use crate::reader::ResultReader;
-use crate::telemetry::ExecutionResultFormat;
+use crate::telemetry::{ExecutionResultFormat, StatementTelemetry};
 use crate::types::cloudfetch::CloudFetchLink;
-use crate::types::sea::{ExecuteParams, ResultManifest, StatementStatus};
+use crate::types::sea::{ExecuteParams, ResultManifest, StatementParameterSet, StatementStatus};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExecutionParams {
+    pub scalar: ExecuteParams,
+    pub parameter_sets: Vec<StatementParameterSet>,
+    /// Records the status polls `execute_statement` issues before it returns.
+    pub status_poll_telemetry: Option<StatementTelemetry>,
+    pub lz4_compression: Option<bool>,
+    /// Arm best-effort server cleanup if the execution future is dropped before
+    /// returning an `ExecuteResult` (used by metadata namespace lookups).
+    pub abort_cleanup: bool,
+}
 
 // ─── Transport-shared config ────────────────────────────────────────
 
@@ -55,9 +67,8 @@ impl ExecutionTimeout {
 /// Backend-agnostic configuration for [`Transport`] implementations.
 ///
 /// Contains polling settings shared across SEA REST, SEA gRPC, and
-/// Thrift backends. CloudFetch tuning lives on
-/// [`crate::reader::ResultReaderFactory`] instead — the transport
-/// never reads it.
+/// Thrift backends. Result-reader buffering lives on
+/// [`crate::reader::ResultReaderFactory`].
 #[derive(Debug, Clone)]
 pub(crate) struct TransportConfig {
     /// Default polling ceiling for async and metadata execution (600s).
@@ -70,6 +81,8 @@ pub(crate) struct TransportConfig {
     /// When false, session creation requests paged inline results without
     /// cloud-storage downloads. The value is fixed for the session lifetime.
     pub cloudfetch_enabled: bool,
+    /// Session default for LZ4 compression of Arrow results.
+    pub lz4_compression_enabled: bool,
 }
 
 impl Default for TransportConfig {
@@ -79,6 +92,7 @@ impl Default for TransportConfig {
             poll_interval: Duration::from_millis(500),
             // Mirror `ResultConfig::default().cloudfetch_enabled`.
             cloudfetch_enabled: true,
+            lz4_compression_enabled: true,
         }
     }
 }
@@ -190,6 +204,18 @@ pub(crate) struct ExecuteResultData {
     pub(crate) inline_next_chunk_index: Option<i64>,
 }
 
+impl ExecuteResponse {
+    /// Whether this response carries its entire result inline, so reading it
+    /// needs no further requests.
+    pub(crate) fn has_entire_result_inline(&self) -> bool {
+        self.result.as_ref().is_some_and(|result| {
+            let links = result.external_links.as_deref().unwrap_or_default();
+            let inline = result.inline_arrow_data.as_deref().unwrap_or_default();
+            links.is_empty() && !inline.is_empty() && result.inline_next_chunk_index.is_none()
+        })
+    }
+}
+
 /// Result of fetching chunk links.
 #[derive(Debug, Clone)]
 pub(crate) struct ChunkLinkFetchResult {
@@ -297,12 +323,12 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        params: &ExecutionParams,
         timeout: ExecutionTimeout,
     ) -> Result<ExecuteResult>;
 
     /// Execute a SQL statement relying on the server's default inline wait
-    /// (the caller's `ExecuteParams` omit `wait_timeout`/`on_wait_timeout` unless
+    /// (the caller's `ExecutionParams` omit `wait_timeout`/`on_wait_timeout` unless
     /// a `query_timeout_secs` was set), returning WITHOUT the internal poll loop
     /// — the Thrift/JDBC directResults model.
     ///
@@ -314,7 +340,7 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        params: &ExecutionParams,
     ) -> Result<DirectOutcome>;
 
     /// Submit a SQL statement without polling for completion.
@@ -336,7 +362,7 @@ pub(crate) trait Transport: Send + Sync + std::fmt::Debug {
         &self,
         session_id: &str,
         sql: &str,
-        params: &ExecuteParams,
+        params: &ExecutionParams,
     ) -> Result<ExecuteResponse>;
 
     /// Materialise a reader from an observed terminal response.

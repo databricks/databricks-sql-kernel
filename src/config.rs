@@ -80,6 +80,12 @@ pub struct ConnectionConfig {
     /// parameter when constructing via
     /// [`ConnectionConfig::from_http_path`].
     pub org_id: Option<String>,
+
+    /// The effective port applied by [`ConnectionConfig::with_port`]: the
+    /// requested port, or the port already embedded in the host when that
+    /// one wins. `None` when no port was applied. Crate-internal; connection
+    /// telemetry reports it as `host_info.port`.
+    pub(crate) applied_port: Option<u16>,
 }
 
 impl ConnectionConfig {
@@ -97,6 +103,7 @@ impl ConnectionConfig {
             host: normalise_host(host.into()),
             warehouse_id: warehouse_id.into(),
             org_id: None,
+            applied_port: None,
         }
     }
 
@@ -127,8 +134,187 @@ impl ConnectionConfig {
             host: normalise_host(host.into()),
             warehouse_id,
             org_id: parse_org_id(http_path),
+            applied_port: None,
         })
     }
+
+    /// Fold a connection `port` into [`Self::host`], so the transport
+    /// connects to it.
+    ///
+    /// `port` `0` means unset and is a no-op. A `port` equal to the
+    /// scheme's default (443 for `https`, 80 for `http`) leaves the host
+    /// unchanged and validates nothing. Any other port is written into the
+    /// host as `scheme://host:port`. A host that already carries a
+    /// non-default port keeps it, and that port is what the connection uses.
+    /// `Err(ErrorCode::InvalidArgument)` covers credentials, a path, query or
+    /// fragment, and a host the URL parser rejects (an empty host, a bad
+    /// port, an unbracketed IPv6 address). Error text never repeats the host.
+    pub fn with_port(mut self, port: u16) -> crate::kernel_error::Result<Self> {
+        let host = host_with_port(&self.host, port)?;
+        // Port 0 changes nothing, so it keeps a port an earlier call already applied to the host.
+        if port != 0 {
+            self.applied_port = Some(effective_port(&host));
+        }
+        self.host = host;
+        Ok(self)
+    }
+}
+
+/// A connection port as a binding received it, before validation. A binding only maps its
+/// language's value onto this; [`port_from_value`] holds the rules, so every binding accepts the
+/// same ports and reports a bad one with the same message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum PortValue {
+    /// An integer, such as a Python `int`.
+    Integer(i64),
+    /// A floating-point number, such as a JavaScript `number`.
+    Float(f64),
+    /// Any other type, such as a Python `bool` or `str`, or an integer too large for `i64`.
+    Unsupported,
+}
+
+/// Validate a connection port given to a binding, for [`ConnectionConfig::with_port`].
+///
+/// `None` means unset and gives `0`. An integer must be in `0..=65535`. A float must also be
+/// finite and whole, so `8443.5`, `NaN` and infinities are rejected rather than truncated or
+/// wrapped. Any other type is rejected. The error is `InvalidArgument`.
+pub fn port_from_value(value: Option<PortValue>) -> crate::kernel_error::Result<u16> {
+    let port = match value {
+        None => return Ok(0),
+        Some(PortValue::Integer(n)) => u16::try_from(n).ok(),
+        Some(PortValue::Float(f))
+            if f.is_finite() && f.fract() == 0.0 && (0.0..=65535.0).contains(&f) =>
+        {
+            Some(f as u16)
+        }
+        Some(_) => None,
+    };
+    port.ok_or_else(|| {
+        crate::kernel_error::Error::invalid_argument()
+            .message("port must be an integer between 0 and 65535")
+    })
+}
+
+/// Fold `port` into a normalised `host` (`http` or `https` scheme, as
+/// [`normalise_host`] produces), parsing it with the URL parser the transport
+/// uses ([`reqwest::Url`]). Rules, in order:
+///
+/// - `port == 0`, or `port` equal to the scheme's default (443 for `https`,
+///   80 for `http`): `host` is returned unchanged, with no validation.
+/// - Otherwise `host` must be an `http` or `https` URL with no credentials and
+///   no path, query or fragment. An IPv6 address must be bracketed (`[::1]`).
+/// - A non-default port already in the host wins: the host is kept, and a
+///   warning names both ports when they differ. A default port written in the
+///   host (`h:443`) counts as no port, as the URL parser drops it.
+/// - Otherwise the result is `scheme://host:port`, with the host as written
+///   (its case is kept).
+///
+/// Every error is `InvalidArgument`. Neither the errors nor the warning repeat
+/// the host, so a credential or token in it never reaches error or log text.
+///
+/// This is the logging wrapper over [`fold_host_port`], which holds the
+/// rules; the config-time check in the C ABI calls `fold_host_port` directly
+/// so that it does not log a warning the open-time fold would log again.
+pub(crate) fn host_with_port(host: &str, port: u16) -> crate::kernel_error::Result<String> {
+    let (folded, conflicting_port) = fold_host_port(host, port)?;
+    if let Some(embedded_port) = conflicting_port {
+        crate::klog::warn!(
+            "connection port {port} ignored: the host already sets port {embedded_port}, \
+             and the host's port is used"
+        );
+    }
+    Ok(folded)
+}
+
+/// The rules of [`host_with_port`], without logging. Returns the folded host,
+/// and the host's own port when it differs from `port` (the caller warns).
+pub(crate) fn fold_host_port(
+    host: &str,
+    port: u16,
+) -> crate::kernel_error::Result<(String, Option<u16>)> {
+    if port == 0 {
+        return Ok((host.to_owned(), None));
+    }
+    let (default_port, rest) = match host.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (443, rest),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (80, rest),
+        _ => {
+            return Err(invalid_port(
+                port,
+                "the host must use an http or https scheme",
+            ))
+        }
+    };
+    if port == default_port {
+        return Ok((host.to_owned(), None));
+    }
+    // The parser ignores trailing spaces and control characters, so drop them here too: the
+    // result is built from the host text and must not carry them.
+    let host = host.trim_end_matches(|c: char| c <= ' ');
+    let rest = rest.trim_end_matches(|c: char| c <= ' ');
+    // Checked before parsing: a password may contain `/`, `?` or `#`, which the
+    // parser would read as the end of the authority rather than as credentials.
+    if host.contains('@') {
+        return Err(invalid_port(
+            port,
+            "credentials (userinfo) cannot be combined with a port",
+        ));
+    }
+    // Checked on the raw text: the parser would normalise a path such as `/a/..` away, and it
+    // reads `\` as a path separator too. A trailing `/` is already stripped by normalise_host.
+    if rest.contains(['/', '?', '#', '\\']) {
+        return Err(invalid_port(
+            port,
+            "a port cannot be combined with a host that has a path, query or fragment",
+        ));
+    }
+    let url = reqwest::Url::parse(host).map_err(|_| {
+        invalid_port(
+            port,
+            "the host is not a valid host name or IP address (an IPv6 address needs brackets)",
+        )
+    })?;
+    match url.port() {
+        Some(0) => Err(invalid_port(
+            port,
+            "the port in the host must be 1 to 65535",
+        )),
+        Some(embedded) => Ok((host.to_owned(), (embedded != port).then_some(embedded))),
+        // The port is appended to the host as written; the parser's own output would also
+        // lowercase and normalise the host. An empty or default port the parser dropped
+        // (`h:`, `h:443`) is removed first.
+        None => {
+            let scheme = &host[..host.len() - rest.len()];
+            let authority = match rest.rfind(':') {
+                Some(i) if !rest[i..].contains(']') => &rest[..i],
+                _ => rest,
+            };
+            Ok((format!("{scheme}{authority}:{port}"), None))
+        }
+    }
+}
+
+/// Effective port of a host that [`host_with_port`] has accepted: its explicit
+/// port, or the scheme's default.
+fn effective_port(host: &str) -> u16 {
+    if let Some(port) = reqwest::Url::parse(host)
+        .ok()
+        .and_then(|url| url.port_or_known_default())
+    {
+        return port;
+    }
+    match host.split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => 80,
+        _ => 443,
+    }
+}
+
+/// The `InvalidArgument` error for a rejected port. The host is not repeated,
+/// so credentials or tokens in it never reach the message.
+fn invalid_port(port: u16, reason: &str) -> crate::kernel_error::Error {
+    crate::kernel_error::Error::invalid_argument()
+        .message(format!("cannot apply connection port {port}: {reason}"))
 }
 
 /// Normalise a workspace host: prepend `https://` if no scheme is
@@ -136,7 +322,7 @@ impl ConnectionConfig {
 /// and strip any trailing `/`. Other explicit schemes are preserved so
 /// later configuration validation can reject them rather than disguising
 /// them as part of an HTTPS host.
-fn normalise_host(host: String) -> String {
+pub(crate) fn normalise_host(host: String) -> String {
     let with_scheme = match host.split_once("://") {
         Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => {
             format!("http://{rest}")
@@ -196,6 +382,13 @@ pub struct DefaultOpts {
     /// multi-statement transactions (a Private Preview feature; requires
     /// catalog-managed tables server-side).
     pub ignore_transactions: bool,
+
+    /// Local directories Volume transfers may use, for statements that set no
+    /// [`StatementSpec::volume_allowed_paths`](crate::StatementSpec::volume_allowed_paths)
+    /// and for statements read through
+    /// [`Session::attach_async_statement`](crate::Session::attach_async_statement).
+    /// `None` (the default) runs no transfer.
+    pub volume_allowed_paths: Option<Vec<PathBuf>>,
 }
 
 impl Default for DefaultOpts {
@@ -206,6 +399,7 @@ impl Default for DefaultOpts {
             // Match the reference/JDBC default of IgnoreTransactions=1:
             // transaction control is no-oped unless a caller opts in.
             ignore_transactions: true,
+            volume_allowed_paths: None,
         }
     }
 }
@@ -444,10 +638,21 @@ pub enum AuthConfig {
         audience: String,
     },
 
-    /// Caller-supplied token provider for custom auth flows. The
-    /// kernel calls [`TokenProvider::token`] whenever it needs an
-    /// Authorization header.
+    /// Caller-supplied credentials provider for custom auth flows. The
+    /// kernel calls [`TokenProvider::headers`] (by default `Authorization:
+    /// Bearer <token()>`) on every authenticated request and does not cache
+    /// the result. The kernel's token-federation exchange does not wrap this
+    /// variant: a host that federates does so inside its own provider.
     External(Box<dyn TokenProvider>),
+
+    /// Caller-supplied headers with native federation of foreign bearer JWTs.
+    ExternalFederation {
+        /// The source of the per-request headers.
+        provider: Box<dyn TokenProvider>,
+        /// Optional SP-wide identity-federation client ID; `None` or an empty
+        /// string selects account-wide federation.
+        identity_federation_client_id: Option<String>,
+    },
 }
 
 impl AuthConfig {
@@ -583,6 +788,10 @@ impl AuthConfig {
             | Self::AzureServicePrincipal {
                 identity_federation_client_id,
                 ..
+            }
+            | Self::ExternalFederation {
+                identity_federation_client_id,
+                ..
             } => identity_federation_client_id.as_deref(),
             // JWT private-key M2M does not thread an SP-wide federation
             // client id yet (the flow already proves identity via the
@@ -638,16 +847,64 @@ impl AuthConfig {
 /// mechanism (Azure AD MSAL, GCP ADC, AWS STS exchange, …) into the
 /// kernel without the kernel needing to know the protocol details.
 ///
-/// The kernel calls `token` whenever it needs to populate an
-/// `Authorization: Bearer …` header. Implementations should cache
-/// the token themselves and respect their own expiry; the kernel
-/// does not cache across calls.
+/// The kernel calls [`headers`](Self::headers) once per authenticated
+/// HTTP request. Implementations should cache the token themselves and
+/// respect their own expiry; the kernel does not cache across calls.
 #[async_trait::async_trait]
 pub trait TokenProvider: Send + Sync {
-    /// Return a fresh access token. Called once per HTTP request
-    /// that needs authentication; implementations are expected to
-    /// cache and refresh internally.
+    /// Return a fresh access token. Used by the default
+    /// [`headers`](Self::headers); implementations are expected to cache
+    /// and refresh internally.
     async fn token(&self) -> crate::kernel_error::Result<String>;
+
+    /// Return the headers for one authenticated request: usually
+    /// `Authorization`, plus any extra headers the provider sends with it.
+    /// Defaults to `Authorization: Bearer <token()>`.
+    ///
+    /// Names are case-insensitive, and these headers replace configured
+    /// custom headers of the same name. Values containing CR, LF or NUL fail the
+    /// request. Headers the kernel manages (`User-Agent`, `Content-Type`,
+    /// `Content-Length`, `Host`, `Transfer-Encoding`, `Connection`,
+    /// `Accept-Encoding`, `x-databricks-org-id`, and the per-request SEA routing
+    /// headers `x-databricks-metadata-operation-type`,
+    /// `x-databricks-sea-can-run-fully-sync`, and
+    /// `x-databricks-require-thrift-native-metadata`) are ignored. An error fails
+    /// the request without a retry. External authentication is async-only.
+    async fn headers(&self) -> crate::kernel_error::Result<Vec<(String, String)>> {
+        let token = self.token().await?;
+        Ok(vec![(
+            "Authorization".to_string(),
+            format!("Bearer {token}"),
+        )])
+    }
+}
+
+/// A [`TokenProvider`] from a closure that returns the request headers, for
+/// bindings that bridge a host-language callback. `token()` returns the
+/// `Authorization: Bearer` value of those headers.
+pub struct HeaderProviderFn<F>(pub F);
+
+#[async_trait::async_trait]
+impl<F, Fut> TokenProvider for HeaderProviderFn<F>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = crate::kernel_error::Result<Vec<(String, String)>>> + Send,
+{
+    async fn token(&self) -> crate::kernel_error::Result<String> {
+        self.headers()
+            .await?
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, value)| value.strip_prefix("Bearer ").map(str::to_owned))
+            .ok_or_else(|| {
+                crate::kernel_error::Error::unauthenticated()
+                    .message("custom credentials provider returned no bearer token")
+            })
+    }
+
+    async fn headers(&self) -> crate::kernel_error::Result<Vec<(String, String)>> {
+        (self.0)().await
+    }
 }
 
 impl std::fmt::Debug for AuthConfig {
@@ -739,6 +996,17 @@ impl std::fmt::Debug for AuthConfig {
                 .field("audience", audience)
                 .finish(),
             Self::External(_) => f.write_str("External(<token provider>)"),
+            Self::ExternalFederation {
+                identity_federation_client_id,
+                ..
+            } => f
+                .debug_struct("ExternalFederation")
+                .field("provider", &"<token provider>")
+                .field(
+                    "identity_federation_client_id",
+                    identity_federation_client_id,
+                )
+                .finish(),
         }
     }
 }
@@ -755,6 +1023,8 @@ pub struct HttpConfig {
     /// Total timeout for one HTTP request, from connection start through
     /// response-body completion. A separate 30-second connection timeout also
     /// applies, so connection establishment is bounded by the shorter limit.
+    /// For a Volume file transfer it is an idle limit instead: the transfer
+    /// fails after this long without progress.
     pub request_timeout: Duration,
 
     /// Maximum total time across retries for a single logical RPC.
@@ -851,12 +1121,12 @@ impl Default for HttpConfig {
 
 // ─── HTTP proxy ───────────────────────────────────────────────────────────
 
-/// Programmatic HTTP/HTTPS proxy configuration.
+/// Programmatic HTTP/HTTPS or SOCKS proxy configuration.
 ///
 /// When [`url`](Self::url) is `None` (the default), the kernel does **not**
 /// configure a proxy explicitly and `reqwest`'s standard behaviour applies —
-/// the `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` environment variables are
-/// honoured automatically. Setting [`url`](Self::url) **overrides** those env
+/// the `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` environment
+/// variables (SOCKS URLs included) are honoured automatically. Setting [`url`](Self::url) **overrides** those env
 /// vars with the supplied proxy, routing all (`http://` and `https://`)
 /// traffic through it.
 ///
@@ -877,12 +1147,17 @@ impl Default for HttpConfig {
 #[derive(Clone, Default)]
 pub struct ProxyConfig {
     /// Proxy URL, e.g. `http://proxy.corp.example.com:8080` or
-    /// `http://user:pass@proxy:8080`. Must use the `http://` or
-    /// `https://` scheme. `None` ⇒ env-var behaviour (no override).
+    /// `socks5h://user:pass@proxy:1080`. The scheme must be `http`,
+    /// `https`, `socks4`, `socks4a`, `socks5` or `socks5h`; `socks5` and
+    /// `socks4` resolve the target locally, `socks5h` and `socks4a` at the
+    /// proxy. `None` ⇒ env-var behaviour (no override).
     pub url: Option<String>,
 
-    /// Username for proxy basic-auth. Overrides any credentials
-    /// embedded in [`url`](Self::url) when set.
+    /// Username for proxy basic-auth (SOCKS5: RFC 1929). Overrides any
+    /// credentials embedded in [`url`](Self::url) when set. With SOCKS5
+    /// credentials only username/password authentication is offered, so the
+    /// proxy can't downgrade to no authentication. SOCKS4 ignores credentials:
+    /// it has no password, and the user ID is not sent yet.
     pub username: Option<String>,
 
     /// Password for proxy basic-auth. Secret material — redacted in
@@ -893,6 +1168,10 @@ pub struct ProxyConfig {
     /// (e.g. `"localhost,*.internal.corp,.example.com"`). Only applied
     /// when [`url`](Self::url) is set.
     pub bypass_hosts: Option<String>,
+
+    /// Proxy authentication scheme. [`ProxyAuth::Default`] keeps Basic
+    /// credentials (from [`username`](Self::username) or the URL) or none.
+    pub auth: ProxyAuth,
 }
 
 impl std::fmt::Debug for ProxyConfig {
@@ -905,7 +1184,78 @@ impl std::fmt::Debug for ProxyConfig {
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("bypass_hosts", &self.bypass_hosts)
+            .field("auth", &self.auth)
             .finish()
+    }
+}
+
+/// How the kernel authenticates to the HTTP proxy in [`ProxyConfig::url`].
+///
+/// The Negotiate variants send `Proxy-Authorization: Negotiate <token>` on
+/// each `CONNECT` to the proxy, with a fresh token for every new proxy
+/// connection, and never to the server. They need an `http://` proxy URL and
+/// no Basic credentials. `Session::open` creates one token first and fails
+/// with `Unauthenticated` when it cannot. A proxy 407 fails the request.
+/// Negotiate never falls back to Basic, a direct connection or an
+/// environment proxy.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub enum ProxyAuth {
+    /// Basic credentials from the URL or `username` / `password`, or none.
+    #[default]
+    Default,
+    /// Kerberos with the ambient credentials (the credential cache, or the
+    /// Windows logon session). The target is `<service>@<host>`, by default
+    /// `HTTP@<proxy host>`, or `<service>/<host>@<realm>` when `realm` is set.
+    /// Requires the `proxy-negotiate` cargo feature.
+    Negotiate {
+        /// Service part of the target name. Default `HTTP`.
+        service: Option<String>,
+        /// Host part of the target name. Default: the proxy URL's host.
+        host: Option<String>,
+        /// Realm of the target name. Default: the Kerberos default realm.
+        realm: Option<String>,
+    },
+    /// Tokens from a caller callback (the Python binding). Needs no cargo
+    /// feature.
+    NegotiateCallback(NegotiateTokenCallback),
+}
+
+impl std::fmt::Debug for ProxyAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProxyAuth::Default => f.write_str("Default"),
+            ProxyAuth::Negotiate {
+                service,
+                host,
+                realm,
+            } => f
+                .debug_struct("Negotiate")
+                .field("service", service)
+                .field("host", host)
+                .field("realm", realm)
+                .finish(),
+            ProxyAuth::NegotiateCallback(_) => f.write_str("NegotiateCallback"),
+        }
+    }
+}
+
+/// Callback returning one raw (not base64) Kerberos or SPNEGO token for the
+/// proxy. It is called on a blocking thread for every new proxy connection,
+/// possibly concurrently, and must return a new token each time. An `Err` or
+/// an empty token fails that connection. The message must not contain token
+/// bytes.
+#[derive(Clone)]
+pub struct NegotiateTokenCallback(
+    pub(crate) std::sync::Arc<dyn Fn() -> std::result::Result<Vec<u8>, String> + Send + Sync>,
+);
+
+impl NegotiateTokenCallback {
+    /// Wrap a token-producing closure.
+    pub fn new(
+        f: impl Fn() -> std::result::Result<Vec<u8>, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(f))
     }
 }
 
@@ -1020,13 +1370,9 @@ pub struct TlsConfig {
     /// an explicitly non-HTTPS scheme is rejected before any request
     /// is sent.
     ///
-    /// **Validation timing differs by backend.** Under `tls-native`,
-    /// `from_pkcs8_pem` validates the cert/key pair at `Session::open`,
-    /// so a malformed or mismatched pair surfaces synchronously as
-    /// `ErrorCode::InvalidArgument`. Under `tls-rustls`, the cert and
-    /// key are stored and only exercised during the TLS handshake, so
-    /// the same problem surfaces later as a connection error on the
-    /// first request rather than at `Session::open`.
+    /// Both backends validate the cert/key pair at `Session::open`, so a
+    /// malformed or mismatched pair is rejected with
+    /// `ErrorCode::InvalidArgument`.
     pub client_cert_pem: Option<Vec<u8>>,
 
     /// PEM-encoded private key for the mTLS client certificate.
@@ -1038,9 +1384,49 @@ pub struct TlsConfig {
     ///   KEY`) — `reqwest::Identity::from_pkcs8_pem` is PKCS#8-only.
     ///
     /// For portability across both backends, supply a PKCS#8 key. See
-    /// [`Self::client_cert_pem`] for pairing rules and the
-    /// backend-specific validation timing.
+    /// [`Self::client_cert_pem`] for pairing rules.
     pub client_key_pem: Option<Vec<u8>>,
+
+    /// Check the revocation status of the server certificate chain with Windows
+    /// CryptoAPI. Default off. Revoked certificates are always rejected.
+    ///
+    /// Supported only on Windows with the `tls-rustls` backend. Elsewhere, on
+    /// `tls-native`, or for a host that is not `https`, opening a session with this on
+    /// fails with `InvalidArgument`. Disabled by [`Self::accept_self_signed`].
+    ///
+    /// Trust, name and signatures are still decided by webpki, as with checking off.
+    /// CryptoAPI then checks every certificate in the chain it builds except the root.
+    /// Only the revocation bits are read. The trust bits are ignored. A trust anchor is not
+    /// revocation-checked, and neither are the certificates above it. A custom CA on the chain is
+    /// an anchor, including a self-signed server certificate configured as a custom CA and a custom
+    /// intermediate anchor, even when Windows can build past it to an installed root. This follows
+    /// RFC 5280, the JDK PKIX path validator and CryptoAPI's exclude-root flag. The leaf and the
+    /// certificates below an anchor are checked. A chain with an invalid signature on any
+    /// element is undetermined, never good. A non-empty stapled OCSP response from the server is
+    /// attached to the leaf, so CryptoAPI can use it without a fetch. rustls's client requests
+    /// OCSP stapling by default, and an empty or refused response is ignored. CRL and OCSP
+    /// retrieval uses Windows networking and proxy settings, not [`ProxyConfig`], and
+    /// Windows caches the results. The check is synchronous and runs inside the TLS
+    /// handshake, so it blocks the calling task until CryptoAPI returns, even on a
+    /// multi-thread runtime. A connect or operation timeout on that task can be exceeded
+    /// by up to the revocation budget (about 10 s for CRL and OCSP retrieval in total, shared
+    /// by the one or two chain builds of a handshake; AIA and other chain-building fetches are
+    /// bounded per URL, not in total). On a
+    /// `current_thread` runtime the whole runtime waits. Session resumption is disabled
+    /// while checking is on.
+    pub check_certificate_revocation: Option<bool>,
+
+    /// With [`Self::check_certificate_revocation`] on, accept a chain whose status
+    /// cannot be determined (a fetch failure or timeout, an offline status, a partial
+    /// chain). Default off. Matches Simba's strict and accept-undetermined modes.
+    ///
+    /// In strict mode (this option unset or false), an undetermined status is a
+    /// certificate error, and the kernel treats it as permanent: it is not retried.
+    /// That is by design, so a fetch outage fails the connection at once rather than
+    /// after retries. To tolerate transient revocation-service outages, set this option
+    /// (the ODBC driver's `AcceptUndeterminedRevocation=1`). A revoked status is
+    /// permanent in both modes.
+    pub accept_undetermined_certificate_revocation: Option<bool>,
 }
 
 impl std::fmt::Debug for TlsConfig {
@@ -1071,19 +1457,21 @@ impl std::fmt::Debug for TlsConfig {
                 "client_key_pem",
                 &self.client_key_pem.as_ref().map(|_| "<redacted>"),
             )
+            .field(
+                "check_certificate_revocation",
+                &self.check_certificate_revocation,
+            )
+            .field(
+                "accept_undetermined_certificate_revocation",
+                &self.accept_undetermined_certificate_revocation,
+            )
             .finish()
     }
 }
 
 // ─── Result management (CloudFetch + future result knobs) ───────────────────
 
-/// Result-stream tuning. Today this is exclusively CloudFetch knobs;
-/// future non-CloudFetch result-management options (chunk-size hints,
-/// decompression strategy, max-row buffer, etc.) slot in here too — the
-/// name is intentionally general.
-///
-/// Renamed from `CloudFetchConfig` so the type doesn't fossilise around
-/// one transport feature.
+/// Result delivery, compression, buffering, and representation settings.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct ResultConfig {
@@ -1094,6 +1482,9 @@ pub struct ResultConfig {
     /// This connection-level setting requests paged inline Arrow results.
     /// Servers without this capability may reject session creation or the first statement.
     pub cloudfetch_enabled: bool,
+
+    /// Request LZ4 compression for Arrow results. Default: `true`.
+    pub lz4_compression_enabled: bool,
 
     /// Number of presigned URLs to prefetch ahead of the consumer.
     pub cloudfetch_link_prefetch_window: usize,
@@ -1157,6 +1548,7 @@ impl Default for ResultConfig {
     fn default() -> Self {
         Self {
             cloudfetch_enabled: true,
+            lz4_compression_enabled: true,
             cloudfetch_link_prefetch_window: 10,
             cloudfetch_max_chunks_in_memory: 16,
             inline_max_chunks_in_memory: 4,
@@ -1188,6 +1580,7 @@ pub(crate) const CLOUDFETCH_MAX_CHUNKS_CEILING: usize = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientConfKey {
     CloudfetchEnabled,
+    Lz4CompressionEnabled,
     CloudfetchLinkPrefetchWindow,
     CloudfetchMaxChunksInMemory,
     InlineMaxChunksInMemory,
@@ -1200,6 +1593,7 @@ impl ClientConfKey {
     /// and to pin parity with [`ResultConfig`]'s fields in tests.
     pub(crate) const ALL: &'static [ClientConfKey] = &[
         Self::CloudfetchEnabled,
+        Self::Lz4CompressionEnabled,
         Self::CloudfetchLinkPrefetchWindow,
         Self::CloudfetchMaxChunksInMemory,
         Self::InlineMaxChunksInMemory,
@@ -1211,6 +1605,7 @@ impl ClientConfKey {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::CloudfetchEnabled => "cloudfetch_enabled",
+            Self::Lz4CompressionEnabled => "lz4_compression_enabled",
             Self::CloudfetchLinkPrefetchWindow => "cloudfetch_link_prefetch_window",
             Self::CloudfetchMaxChunksInMemory => "cloudfetch_max_chunks_in_memory",
             Self::InlineMaxChunksInMemory => "inline_max_chunks_in_memory",
@@ -1238,11 +1633,9 @@ impl ResultConfig {
     /// DSN / connection-string attributes as key/value pairs). The key is
     /// resolved via [`ClientConfKey::parse`] (case-insensitive).
     ///
-    /// Unlike the server `session_conf` map, these knobs are **client-side**
-    /// and never reach the SEA wire — so this deliberately does NOT accept
-    /// server conf keys (`ANSI_MODE`, `TIMEZONE`, …); those remain in
-    /// `session_conf` and pass through unchanged. Keeping the two channels
-    /// separate is the point (see #226).
+    /// These knobs configure the client. Server keys such as `ANSI_MODE`
+    /// and `TIMEZONE` belong in `session_conf`, which sends them as server
+    /// settings.
     ///
     /// # Errors
     /// Returns `ErrorCode::InvalidArgument` when:
@@ -1298,6 +1691,9 @@ impl ResultConfig {
         match known {
             ClientConfKey::CloudfetchEnabled => {
                 self.cloudfetch_enabled = parse_bool(value)?;
+            }
+            ClientConfKey::Lz4CompressionEnabled => {
+                self.lz4_compression_enabled = parse_bool(value)?;
             }
             ClientConfKey::CloudfetchLinkPrefetchWindow => {
                 self.cloudfetch_link_prefetch_window = parse_positive_usize(value)?;
@@ -2118,6 +2514,204 @@ mod tests {
         assert_eq!(c.host, "https://workspace.databricks.com");
     }
 
+    // ─── Connection port folding ───────────────────────────────────
+
+    use crate::kernel_error::ErrorCode;
+
+    #[test]
+    fn host_with_port_accepts_and_folds() {
+        let cases: &[(&str, u16, &str)] = &[
+            // Port 0 and the scheme default change nothing and validate nothing.
+            ("https://h", 0, "https://h"),
+            ("https://user:pw@h/path?q", 443, "https://user:pw@h/path?q"),
+            ("http://h", 80, "http://h"),
+            // A custom port folds in; over http, 443 is not the default.
+            ("https://h", 8443, "https://h:8443"),
+            ("http://h", 443, "http://h:443"),
+            ("https://10.0.0.1", 8443, "https://10.0.0.1:8443"),
+            ("https://[2001:db8::1]", 8443, "https://[2001:db8::1]:8443"),
+            // The host is kept as written, case included.
+            (
+                "https://MyWS.Example.com",
+                8443,
+                "https://MyWS.Example.com:8443",
+            ),
+            // A non-default port in the host wins; an empty or default one counts as no port.
+            ("https://H:9000", 8443, "https://H:9000"),
+            ("https://h:443", 8443, "https://h:8443"),
+            ("https://h:", 8443, "https://h:8443"),
+            (
+                "https://[2001:db8::1]:443",
+                8443,
+                "https://[2001:db8::1]:8443",
+            ),
+            // Trailing whitespace, which the parser ignores, is not carried into the result.
+            ("https://h ", 8443, "https://h:8443"),
+            ("https://h:443\t\n", 8443, "https://h:8443"),
+            ("https://H:9000 ", 8443, "https://H:9000"),
+        ];
+        for &(host, port, want) in cases {
+            assert_eq!(
+                host_with_port(host, port).unwrap(),
+                want,
+                "host={host} port={port}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_with_port_rejects_bad_combinations() {
+        for host in [
+            "https://",
+            "https://h/path",
+            "https://h/private/..",
+            "https://h?x=1",
+            "https://h#frag",
+            "https://h\\path",
+            "https://user:pw@h",
+            "https://h:0",
+            "https://h:99999",
+            "https://::1",
+            "https://[::1",
+            "ftp://h",
+            "h",
+        ] {
+            let err = host_with_port(host, 8443).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "host={host}");
+        }
+    }
+
+    #[test]
+    fn host_with_port_errors_never_repeat_the_host() {
+        for host in [
+            "https://user:s3cret@h",
+            "https://user:s3cret?pw@h",
+            "https://h?access_token=s3cret",
+            "https://h#s3cret",
+            "h?token=s3cret&next=https://x",
+        ] {
+            let err = host_with_port(host, 8443).unwrap_err();
+            assert!(!err.message.contains("s3cret"), "leaked: {}", err.message);
+            assert!(
+                err.message
+                    .starts_with("cannot apply connection port 8443: "),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn port_from_value_accepts_unset_and_whole_numbers_in_range() {
+        assert_eq!(port_from_value(None).unwrap(), 0);
+        for (value, port) in [
+            (PortValue::Integer(65535), 65535),
+            (PortValue::Float(8443.0), 8443),
+        ] {
+            assert_eq!(port_from_value(Some(value)).unwrap(), port, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn port_from_value_rejects_out_of_range_fractions_and_other_types() {
+        for value in [
+            PortValue::Integer(-1),
+            PortValue::Integer(65536),
+            PortValue::Float(8443.5),
+            PortValue::Float(f64::NAN),
+            PortValue::Float(f64::INFINITY),
+            PortValue::Unsupported,
+        ] {
+            let err = port_from_value(Some(value)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{value:?}");
+            assert_eq!(err.message, "port must be an integer between 0 and 65535");
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run `f` under a thread-local WARN-level subscriber and return its
+    /// result with everything logged meanwhile.
+    fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let sink = CapturedLogs::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        (out, logged)
+    }
+
+    #[test]
+    fn host_with_port_warns_only_when_the_host_port_overrides_another() {
+        let (result, logged) = capture_warnings(|| host_with_port("https://h:9000", 8443));
+        assert_eq!(result.unwrap(), "https://h:9000");
+        assert_eq!(
+            logged.matches("connection port 8443 ignored").count(),
+            1,
+            "{logged}"
+        );
+        assert!(
+            logged.contains("9000") && !logged.contains("https://h"),
+            "{logged}"
+        );
+        // The same port, or the scheme default, is silent.
+        for port in [9000, 443] {
+            let (_, logged) = capture_warnings(|| host_with_port("https://h:9000", port));
+            assert!(logged.is_empty(), "port={port}: {logged}");
+        }
+    }
+
+    #[test]
+    fn with_port_records_the_port_the_connection_uses() {
+        let folded = ConnectionConfig::new("workspace.databricks.com", "abc")
+            .with_port(8443)
+            .unwrap();
+        assert_eq!(folded.host, "https://workspace.databricks.com:8443");
+        assert_eq!(folded.applied_port, Some(8443));
+        // A non-default port in the host wins.
+        let kept = ConnectionConfig::new("https://[2001:db8::1]:9000", "abc")
+            .with_port(8443)
+            .unwrap();
+        assert_eq!(kept.applied_port, Some(9000));
+        // A default port validates nothing; the host's own port is reported past userinfo.
+        let default = ConnectionConfig::new("https://u:pw@h:9000", "abc")
+            .with_port(443)
+            .unwrap();
+        assert_eq!(default.host, "https://u:pw@h:9000");
+        assert_eq!(default.applied_port, Some(9000));
+        // Port 0 keeps a port an earlier call applied.
+        let again = folded.with_port(0).unwrap();
+        assert_eq!(again.host, "https://workspace.databricks.com:8443");
+        assert_eq!(again.applied_port, Some(8443));
+    }
+
+    #[test]
+    fn with_port_applies_after_from_http_path() {
+        let c = ConnectionConfig::from_http_path("h", "/sql/1.0/warehouses/abc123?o=42")
+            .expect("parse")
+            .with_port(8443)
+            .expect("fold");
+        assert_eq!(c.host, "https://h:8443");
+        assert_eq!(c.warehouse_id, "abc123");
+        assert_eq!(c.org_id, Some("42".to_string()));
+    }
+
     // ─── AuthConfig Debug redaction ────────────────────────────────
 
     #[test]
@@ -2208,6 +2802,24 @@ mod tests {
         assert!(
             s.contains("bytes>"),
             "expected cert byte-count summary, got: {s}"
+        );
+    }
+
+    #[test]
+    fn tls_config_debug_shows_revocation_policy() {
+        let tls = TlsConfig {
+            check_certificate_revocation: Some(true),
+            accept_undetermined_certificate_revocation: Some(false),
+            ..TlsConfig::default()
+        };
+        let s = format!("{tls:?}");
+        assert!(
+            s.contains("check_certificate_revocation: Some(true)"),
+            "revocation check missing from Debug: {s}"
+        );
+        assert!(
+            s.contains("accept_undetermined_certificate_revocation: Some(false)"),
+            "accept-undetermined missing from Debug: {s}"
         );
     }
 }

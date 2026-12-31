@@ -320,39 +320,6 @@ fn csharp_precision_scale(type_name: &str, original_size: i32, original_scale: i
     }
 }
 
-fn append_global_temp_schema(batches: &mut Vec<RecordBatch>, schema: &Arc<Schema>) -> Result<()> {
-    for batch in batches.iter() {
-        for row in 0..batch.num_rows() {
-            if optional_string(batch, "TABLE_SCHEM", row)?.as_deref() == Some("global_temp") {
-                return Ok(());
-            }
-        }
-    }
-    let columns = schema
-        .fields()
-        .iter()
-        .map(|field| match (field.name().as_str(), field.data_type()) {
-            ("TABLE_SCHEM", DataType::Utf8) => {
-                Ok(Arc::new(StringArray::from(vec!["global_temp"])) as ArrayRef)
-            }
-            ("TABLE_CATALOG", DataType::Utf8) => {
-                Ok(Arc::new(StringArray::from(vec![""])) as ArrayRef)
-            }
-            ("TABLE_SCHEM", DataType::LargeUtf8) => {
-                Ok(Arc::new(arrow_array::LargeStringArray::from(vec!["global_temp"])) as ArrayRef)
-            }
-            ("TABLE_CATALOG", DataType::LargeUtf8) => {
-                Ok(Arc::new(arrow_array::LargeStringArray::from(vec![""])) as ArrayRef)
-            }
-            (name, data_type) => Err(invalid(format!(
-                "unexpected GetSchemas field {name} with type {data_type}"
-            ))),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    batches.push(RecordBatch::try_new(Arc::clone(schema), columns)?);
-    Ok(())
-}
-
 fn csharp_key_schema(schema: &Arc<Schema>) -> Arc<Schema> {
     Arc::new(Schema::new_with_metadata(
         schema
@@ -463,6 +430,14 @@ pub(crate) fn execute_statement_command(
     };
     let source_schema = stream.schema();
     let batches = drain(runtime, stream)?;
+    statement_result_reader(command, source_schema, batches)
+}
+
+fn statement_result_reader(
+    command: &str,
+    source_schema: Arc<Schema>,
+    batches: Vec<RecordBatch>,
+) -> Result<Reader> {
     if command.eq_ignore_ascii_case("GetPrimaryKeys")
         || command.eq_ignore_ascii_case("GetCrossReference")
     {
@@ -475,16 +450,6 @@ pub(crate) fn execute_statement_command(
             })
             .collect::<Result<Vec<_>>>()?;
         return Ok(batches_reader(output_schema, batches));
-    }
-    if command.eq_ignore_ascii_case("GetSchemas") {
-        let mut batches = batches;
-        if schema
-            .as_deref()
-            .is_none_or(|schema| like_match(schema, "global_temp"))
-        {
-            append_global_temp_schema(&mut batches, &source_schema)?;
-        }
-        return Ok(batches_reader(source_schema, batches));
     }
     if !command.eq_ignore_ascii_case("GetColumns") {
         return Ok(batches_reader(source_schema, batches));
@@ -1542,30 +1507,38 @@ mod tests {
     }
 
     #[test]
-    fn get_schemas_extension_appends_global_temp_once() {
+    fn get_schemas_statement_preserves_server_rows() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("TABLE_SCHEM", DataType::Utf8, false),
             Field::new("TABLE_CATALOG", DataType::Utf8, false),
         ]));
-        let mut batches = vec![RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringArray::from(vec!["default"])),
-                Arc::new(StringArray::from(vec!["main"])),
-            ],
-        )
-        .unwrap()];
-        append_global_temp_schema(&mut batches, &schema).unwrap();
-        append_global_temp_schema(&mut batches, &schema).unwrap();
-        assert_eq!(batches.len(), 2);
-        assert_eq!(
-            required_string(&batches[1], "TABLE_SCHEM", 0).unwrap(),
-            "global_temp"
-        );
-        assert_eq!(
-            required_string(&batches[1], "TABLE_CATALOG", 0).unwrap(),
-            ""
-        );
+        for (schemas, catalogs) in [
+            (vec![], vec![]),
+            (vec!["default"], vec!["main"]),
+            (vec!["default", "global_temp"], vec!["main", ""]),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(schemas.clone())),
+                    Arc::new(StringArray::from(catalogs.clone())),
+                ],
+            )
+            .unwrap();
+            for command in ["GetSchemas", "getschemas"] {
+                let mut reader =
+                    statement_result_reader(command, Arc::clone(&schema), vec![batch.clone()])
+                        .unwrap();
+                assert_eq!(reader.schema(), schema);
+                let actual = reader.next().unwrap().unwrap();
+                assert_eq!(actual, batch);
+                assert!(reader.next().is_none());
+            }
+        }
+        let mut reader =
+            statement_result_reader("GetSchemas", Arc::clone(&schema), vec![]).unwrap();
+        assert_eq!(reader.schema(), schema);
+        assert!(reader.next().is_none());
     }
 
     #[test]

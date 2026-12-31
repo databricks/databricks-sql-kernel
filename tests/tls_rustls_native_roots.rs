@@ -103,11 +103,10 @@ struct OneShotHttpsServer {
 impl OneShotHttpsServer {
     fn start(pki: &ServerPki) -> Self {
         // Server presents only its leaf; no client-cert verification.
-        // `builder_with_provider` (not the bare `builder`) so the test does
-        // not depend on a process-level default `CryptoProvider` being
-        // installed — the crate's `rustls` is `default-features = false` +
-        // `ring`, so there is no `aws-lc-rs` default provider to fall back on.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // `builder_with_provider` gives the server its provider directly, so it
+        // does not depend on the process-level default the kernel installs when
+        // it builds a client.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

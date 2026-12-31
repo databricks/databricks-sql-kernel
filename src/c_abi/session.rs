@@ -17,8 +17,9 @@
 //! Auth over the C ABI: **PAT, OAuth M2M (shared-secret and JWT
 //! private-key), OAuth U2M** (interactive browser flow), and **Azure Entra
 //! service-principal M2M** are all exposed (`set_auth_pat` / `set_auth_m2m` /
-//! `set_auth_m2m_jwt` / `set_auth_u2m` / `set_auth_azure_sp`). A host may also
-//! drive its own token flow and inject it via PAT.
+//! `set_auth_m2m_jwt` / `set_auth_u2m` / `set_auth_azure_sp`). A host that
+//! drives its own token flow supplies headers per request with
+//! `set_auth_external`.
 //!
 //! Transaction control (autocommit / commit / rollback) is exposed via
 //! `kernel_session_set_autocommit` / `_get_autocommit` / `_commit` /
@@ -27,15 +28,15 @@
 
 use super::{block_on_ffi, KernelStatusCode};
 use crate::config::{
-    AuthConfig, ConnectionConfig, GeospatialResultRepresentation, HttpConfig, ProxyConfig,
-    ResultConfig, TelemetryConfig, TlsConfig, TokenCacheConfig,
+    AuthConfig, ConnectionConfig, GeospatialResultRepresentation, HttpConfig, ProxyAuth,
+    ProxyConfig, ResultConfig, TelemetryConfig, TlsConfig, TokenCacheConfig,
 };
 use crate::kernel_error::Error;
 use crate::logging::{LoggingOutcome, LoggingSink};
 use crate::session::Session;
 use crate::telemetry::DriverSystemConfiguration;
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::time::Duration;
 
 /// Opaque session handle. Boxed [`Session`] on the Rust side.
@@ -69,8 +70,9 @@ enum ConnectionSpec {
 }
 
 /// Auth choice captured from the C-side setters. The C ABI wires PAT,
-/// OAuth M2M (shared-secret and JWT private-key), OAuth U2M, and Azure Entra
-/// service-principal M2M; other [`AuthConfig`] variants stay Rust-crate-only.
+/// OAuth M2M (shared-secret and JWT private-key), OAuth U2M, Azure Entra
+/// service-principal M2M and a host credentials callback; `OAuthFederation`
+/// stays Rust-crate-only.
 ///
 /// NOTE (secret handling): `token` / `client_secret` / `jwt_passphrase`
 /// are copied out of the C string into owned `String`s and are not
@@ -121,6 +123,156 @@ enum AuthSpec {
         azure_tenant_id: Option<String>,
         azure_workspace_resource_id: Option<String>,
     },
+    /// Host credentials callback, called once per authenticated request.
+    External(ExternalAuthCallback),
+    /// Host callback with native token federation enabled.
+    ExternalFederation {
+        callback: ExternalAuthCallback,
+        identity_federation_client_id: Option<String>,
+    },
+}
+
+/// Kernel-owned header list that a [`KernelAuthHeadersCallback`] fills through
+/// [`kernel_auth_headers_add`]. Valid only for the duration of the callback.
+pub struct KernelAuthHeaders {
+    headers: Vec<(String, String)>,
+    error: Option<String>,
+}
+
+/// Host callback that supplies the auth headers for one request.
+///
+/// It fills `headers` with [`kernel_auth_headers_add`] (usually one
+/// `Authorization` entry plus any extra headers) and returns `0`. Any other
+/// return value fails the request; the callback may first describe the failure
+/// with [`kernel_auth_headers_set_error`]. The kernel copies every string before
+/// the callback returns. The callback runs on kernel threads, possibly
+/// concurrently, and must not call kernel entry points other than
+/// `kernel_auth_headers_*`.
+pub type KernelAuthHeadersCallback =
+    unsafe extern "C" fn(user_data: *mut c_void, headers: *mut KernelAuthHeaders) -> i32;
+
+/// Context-aware callback with the same contract as [`KernelAuthHeadersCallback`].
+/// `call_context` is the calling thread's ID, or zero for calls without an ID
+/// and kernel-owned cleanup. Spawned result work retains the ID active at spawn
+/// and may outlive the call or result stream.
+pub type KernelAuthHeadersContextCallback = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    call_context: u64,
+    headers: *mut KernelAuthHeaders,
+) -> i32;
+
+/// Optional host callback that releases `user_data` once the kernel no longer
+/// needs it: when the session is closed and dropped, when the config is freed
+/// without opening, or when a later `set_auth_*` call replaces it.
+pub type KernelAuthReleaseCallback = unsafe extern "C" fn(user_data: *mut c_void);
+
+enum ExternalAuthCallbackKind {
+    Legacy(KernelAuthHeadersCallback),
+    Context(KernelAuthHeadersContextCallback),
+}
+
+/// The callback registered by an external authentication setter.
+pub(crate) struct ExternalAuthCallback {
+    callback: ExternalAuthCallbackKind,
+    release: Option<KernelAuthReleaseCallback>,
+    user_data: *mut c_void,
+}
+
+// SAFETY: the setter's contract requires the callback and `user_data` to be
+// usable from any thread; the kernel never dereferences `user_data` itself.
+unsafe impl Send for ExternalAuthCallback {}
+unsafe impl Sync for ExternalAuthCallback {}
+
+impl Drop for ExternalAuthCallback {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            // SAFETY: called once, after the last use of `user_data`.
+            unsafe { release(self.user_data) };
+        }
+    }
+}
+
+impl ExternalAuthCallback {
+    fn call(&self, call_context: u64) -> Result<Vec<(String, String)>, Error> {
+        let mut out = KernelAuthHeaders {
+            headers: Vec::new(),
+            error: None,
+        };
+        // SAFETY: the host's callback contract; `out` outlives the call.
+        let status = unsafe {
+            match self.callback {
+                ExternalAuthCallbackKind::Legacy(callback) => callback(self.user_data, &mut out),
+                ExternalAuthCallbackKind::Context(callback) => {
+                    callback(self.user_data, call_context, &mut out)
+                }
+            }
+        };
+        if status != 0 {
+            let detail = out
+                .error
+                .unwrap_or_else(|| format!("callback returned status {status}"));
+            return Err(Error::unauthenticated().message(detail));
+        }
+        Ok(out.headers)
+    }
+}
+
+/// Add one header to the list a [`KernelAuthHeadersCallback`] is filling. Both
+/// strings are copied.
+///
+/// # Safety
+/// `headers` must be the pointer passed to the running callback; `name` and
+/// `value` must be NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_auth_headers_add(
+    headers: *mut KernelAuthHeaders,
+    name: *const c_char,
+    value: *const c_char,
+) -> KernelStatusCode {
+    on_auth_headers(headers, |h| {
+        let name = required_str(name, "name")?;
+        let value = required_str(value, "value")?;
+        h.headers.push((name, value));
+        Ok(())
+    })
+}
+
+/// Describe why a [`KernelAuthHeadersCallback`] is about to return non-zero.
+/// The message becomes the request's error. It is copied; do not include
+/// credentials.
+///
+/// # Safety
+/// `headers` must be the pointer passed to the running callback; `message` must
+/// be a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_auth_headers_set_error(
+    headers: *mut KernelAuthHeaders,
+    message: *const c_char,
+) -> KernelStatusCode {
+    on_auth_headers(headers, |h| {
+        h.error = Some(required_str(message, "message")?);
+        Ok(())
+    })
+}
+
+/// Shared body of the `kernel_auth_headers_*` functions.
+///
+/// # Safety
+/// `headers` must be null or the pointer passed to the running callback.
+unsafe fn on_auth_headers(
+    headers: *mut KernelAuthHeaders,
+    f: impl FnOnce(&mut KernelAuthHeaders) -> Result<(), Error>,
+) -> KernelStatusCode {
+    super::catch_ffi(|| {
+        let result = match headers.as_mut() {
+            Some(h) => f(h),
+            None => Err(Error::invalid_argument().message("headers must not be null")),
+        };
+        match result {
+            Ok(()) => KernelStatusCode::Success,
+            Err(e) => crate::c_abi::error::store_and_code(e),
+        }
+    })
 }
 
 /// C-side session config builder state.
@@ -136,6 +288,11 @@ enum AuthSpec {
 /// exists nor is needed.
 pub struct KernelSessionConfig {
     connection: Option<ConnectionSpec>,
+    /// Connection port set by `kernel_session_config_set_port` (`0` = unset).
+    /// Folded into the host at open via `ConnectionConfig::with_port`, and
+    /// checked against the host whenever either side changes, so a bad
+    /// combination is reported at config time.
+    port: u16,
     auth: Option<AuthSpec>,
     session_conf: HashMap<String, String>,
     /// Optional client-facing representation for GEOMETRY / GEOGRAPHY results.
@@ -144,6 +301,9 @@ pub struct KernelSessionConfig {
     /// Programmatic HTTP proxy (populated by `..._set_proxy`). `None` ⇒
     /// reqwest's env-var proxy behaviour.
     proxy: Option<ProxySpec>,
+    /// Negotiate proxy auth (populated by `..._set_proxy_negotiate`);
+    /// requires `proxy`.
+    proxy_negotiate: Option<ProxyAuth>,
     /// TLS relaxations / custom trust (populated by the `..._set_tls_*`
     /// setters). Defaults to the kernel's strict validation.
     tls: TlsSpec,
@@ -192,13 +352,8 @@ pub struct KernelSessionConfig {
     /// machine-local derived key. Only U2M auth reads it — PAT and M2M never
     /// touch the cache. See [`TokenCacheConfig`].
     token_cache: TokenCacheConfig,
-    /// Client-side result-management knobs (CloudFetch / inline streaming
-    /// tuning, flat-text rendering). Populated by
-    /// `kernel_session_config_set_client_conf`; defaults to
-    /// [`ResultConfig::default`]. These are **client-side** behaviours
-    /// folded into the kernel's `ResultConfig` at `open()` — they never
-    /// reach the SEA wire (unlike [`Self::session_conf`]). See
-    /// [`ResultConfig`].
+    /// Client-side result settings populated by
+    /// `kernel_session_config_set_client_conf`. See [`ResultConfig`].
     result: ResultConfig,
     /// Telemetry collection/export knobs. Defaults to disabled; populated by
     /// `kernel_session_config_set_telemetry_config`.
@@ -242,6 +397,9 @@ struct TlsSpec {
     client_cert_pem: Option<Vec<u8>>,
     /// PEM-encoded private key for the mTLS client certificate. Never log it.
     client_key_pem: Option<Vec<u8>>,
+    /// Set by `kernel_session_config_set_tls_certificate_revocation`.
+    check_certificate_revocation: Option<bool>,
+    accept_undetermined_certificate_revocation: Option<bool>,
 }
 
 /// Read a required C string argument into an owned `String`, mapping a
@@ -281,10 +439,12 @@ pub unsafe extern "C" fn kernel_session_config_new(
     }
     let config = Box::new(KernelSessionConfig {
         connection: None,
+        port: 0,
         auth: None,
         session_conf: HashMap::new(),
         geospatial_result_representation: None,
         proxy: None,
+        proxy_negotiate: None,
         tls: TlsSpec::default(),
         custom_headers: Vec::new(),
         sea_response_compression_enabled: false,
@@ -334,8 +494,10 @@ pub unsafe extern "C" fn kernel_session_config_set_warehouse(
     warehouse_id: *const c_char,
 ) -> KernelStatusCode {
     set_on_config(config, |c| {
+        let host = required_str(host, "host")?;
+        check_port_fits_host(&host, c.port)?;
         c.connection = Some(ConnectionSpec::HostWarehouse {
-            host: required_str(host, "host")?,
+            host,
             warehouse_id: required_str(warehouse_id, "warehouse_id")?,
         });
         Ok(())
@@ -346,7 +508,8 @@ pub unsafe extern "C" fn kernel_session_config_set_warehouse(
 /// (`/sql/1.0/warehouses/{id}` with an optional `?o={org_id}`).
 /// Mutually exclusive with [`kernel_session_config_set_warehouse`] — the
 /// last one called wins. The path is parsed at [`kernel_session_open`]
-/// so a malformed path surfaces there as `InvalidArgument`.
+/// so a malformed path surfaces there as `InvalidArgument`. A port set with
+/// [`kernel_session_config_set_port`] is checked against this host here.
 ///
 /// # Safety
 /// `config` must be a live config handle; `host` / `http_path` must be
@@ -358,12 +521,82 @@ pub unsafe extern "C" fn kernel_session_config_set_http_path(
     http_path: *const c_char,
 ) -> KernelStatusCode {
     set_on_config(config, |c| {
+        let host = required_str(host, "host")?;
+        check_port_fits_host(&host, c.port)?;
         c.connection = Some(ConnectionSpec::HttpPath {
-            host: required_str(host, "host")?,
+            host,
             http_path: required_str(http_path, "http_path")?,
         });
         Ok(())
     })
+}
+
+/// Set the connection port, folded into the workspace host at
+/// [`kernel_session_open`]. The rules are those of
+/// `ConnectionConfig::with_port`:
+///
+/// - `port` is a signed 64-bit integer so a caller can pass its own integer
+///   type as is; the kernel rejects a value outside `0..=65535` with
+///   `InvalidArgument` (`config::port_from_value`).
+/// - `0` means unset (the default). The scheme default (`443` for `https`,
+///   `80` for `http`) is accepted and changes nothing.
+/// - Any other port is written into the host, so the kernel connects to it.
+///   The host must have no credentials and no path, query or fragment. If it
+///   already carries a non-default port, that port wins, and the kernel logs
+///   a warning when the two differ.
+///
+/// Validation is eager. The port is checked against the host set so far, and
+/// each later [`kernel_session_config_set_warehouse`] or
+/// [`kernel_session_config_set_http_path`] call checks it against its own
+/// host. A bad value or combination returns `InvalidArgument` at that call,
+/// and the config is left unchanged. The `port` may be set before or after
+/// the host. Last call wins, and setting `0` clears a port.
+///
+/// # Safety
+/// `config` must be a live config handle.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_port(
+    config: *mut KernelSessionConfig,
+    port: i64,
+) -> KernelStatusCode {
+    set_on_config(config, |c| {
+        let port = crate::config::port_from_value(Some(crate::config::PortValue::Integer(port)))?;
+        if let Some(spec) = &c.connection {
+            check_port_fits_host(spec_host(spec), port)?;
+        }
+        c.port = port;
+        Ok(())
+    })
+}
+
+/// Build the kernel [`ConnectionConfig`] from the C-side spec, then fold the
+/// connection port into its host (a no-op for port `0`). Runs at
+/// `kernel_session_open`, so the transport dials the folded host.
+fn connection_config(spec: ConnectionSpec, port: u16) -> Result<ConnectionConfig, Error> {
+    let connection = match spec {
+        ConnectionSpec::HostWarehouse { host, warehouse_id } => {
+            ConnectionConfig::new(host, warehouse_id)
+        }
+        ConnectionSpec::HttpPath { host, http_path } => {
+            ConnectionConfig::from_http_path(host, &http_path)?
+        }
+    };
+    connection.with_port(port)
+}
+
+/// The host a connection spec carries, before normalisation.
+fn spec_host(spec: &ConnectionSpec) -> &str {
+    match spec {
+        ConnectionSpec::HostWarehouse { host, .. } | ConnectionSpec::HttpPath { host, .. } => host,
+    }
+}
+
+/// Check that `port` can be folded into `host`, using the kernel's own
+/// normalisation and folding rules, without logging. The config-time checks
+/// run this; the open-time fold runs the full rules and logs.
+fn check_port_fits_host(host: &str, port: u16) -> Result<(), Error> {
+    let normalised = crate::config::normalise_host(host.to_owned());
+    crate::config::fold_host_port(&normalised, port).map(|_| ())
 }
 
 /// Set PAT (personal access token) authentication. Mutually exclusive
@@ -528,6 +761,109 @@ pub unsafe extern "C" fn kernel_session_config_set_auth_azure_sp(
             )?,
         });
         Ok(())
+    })
+}
+
+/// Set a host credentials callback. The kernel calls `callback` once per
+/// authenticated request (retries included, no kernel cache) and sends the
+/// headers it adds, replacing custom headers of the same name; see
+/// [`KernelAuthHeadersCallback`]. A non-zero return fails
+/// that request with `Unauthenticated` and no retry. Values with CR, LF or NUL
+/// fail the request; kernel-managed headers (`User-Agent`, `Content-Type`,
+/// `Content-Length`, `Host`, `Transfer-Encoding`, `Connection`,
+/// `Accept-Encoding`, `x-databricks-org-id`, `x-databricks-metadata-operation-type`,
+/// `x-databricks-sea-can-run-fully-sync`, and
+/// `x-databricks-require-thrift-native-metadata`) are ignored. The kernel's
+/// token-federation exchange runs only when explicitly enabled by
+/// [`kernel_session_config_set_auth_external_federation`]; the separate
+/// `set_identity_federation_client_id` does not apply to it. Mutually exclusive
+/// with the other `set_auth_*` setters — the
+/// last one called wins.
+///
+/// `release`, if non-null, is called exactly once with `user_data` when the
+/// kernel no longer needs it (see [`KernelAuthReleaseCallback`]). If this call
+/// fails, `release` is not called and the caller keeps `user_data`.
+///
+/// # Safety
+/// `config` must be a live config handle. `callback` and `release` must be
+/// safe to call from any thread with `user_data` until `release` runs.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_auth_external(
+    config: *mut KernelSessionConfig,
+    callback: Option<KernelAuthHeadersCallback>,
+    release: Option<KernelAuthReleaseCallback>,
+    user_data: *mut c_void,
+) -> KernelStatusCode {
+    // Built only after the checks pass, so a rejected call never runs `release`
+    // and the caller keeps `user_data`.
+    set_on_config(config, |c| {
+        let callback = callback
+            .ok_or_else(|| Error::invalid_argument().message("callback must not be null"))?;
+        c.auth = Some(AuthSpec::External(ExternalAuthCallback {
+            callback: ExternalAuthCallbackKind::Legacy(callback),
+            release,
+            user_data,
+        }));
+        Ok(())
+    })
+}
+
+/// Register a context-aware host callback, with the same ownership and
+/// behavior as [`kernel_session_config_set_auth_external`].
+///
+/// # Safety
+/// `config` must be a live config handle. `callback` and `release` must be
+/// safe to call from any thread with `user_data` until `release` runs.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_auth_external_with_context(
+    config: *mut KernelSessionConfig,
+    callback: Option<KernelAuthHeadersContextCallback>,
+    release: Option<KernelAuthReleaseCallback>,
+    user_data: *mut c_void,
+) -> KernelStatusCode {
+    set_on_config(config, |c| {
+        let callback = callback
+            .ok_or_else(|| Error::invalid_argument().message("callback must not be null"))?;
+        c.auth = Some(AuthSpec::External(ExternalAuthCallback {
+            callback: ExternalAuthCallbackKind::Context(callback),
+            release,
+            user_data,
+        }));
+        Ok(())
+    })
+}
+
+/// Opt an existing external callback into native token federation. A null or
+/// empty client ID selects account-wide federation.
+///
+/// # Safety
+/// `config` must be live, and `identity_federation_client_id`, if non-null,
+/// must be a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_auth_external_federation(
+    config: *mut KernelSessionConfig,
+    identity_federation_client_id: *const c_char,
+) -> KernelStatusCode {
+    set_on_config(config, |c| {
+        let client_id = optional_str(
+            identity_federation_client_id,
+            "identity_federation_client_id",
+        )?
+        .filter(|s| !s.is_empty());
+        match c.auth.take() {
+            Some(AuthSpec::External(callback))
+            | Some(AuthSpec::ExternalFederation { callback, .. }) => {
+                c.auth = Some(AuthSpec::ExternalFederation {
+                    callback,
+                    identity_federation_client_id: client_id,
+                });
+                Ok(())
+            }
+            other => {
+                c.auth = other;
+                Err(Error::invalid_argument().message("external authentication must be set first"))
+            }
+        }
     })
 }
 
@@ -1179,9 +1515,10 @@ unsafe fn optional_str(ptr: *const c_char, what: &str) -> Result<Option<String>,
         .map_err(|_| Error::invalid_argument().message(format!("{what} is not valid UTF-8")))
 }
 
-/// Configure an HTTP/HTTPS proxy. `url` is required (e.g.
-/// `http://proxy:8080`); `username` / `password` / `bypass_hosts` are
-/// optional (pass NULL to omit). Maps to the kernel's `ProxyConfig`.
+/// Configure an HTTP/HTTPS or SOCKS proxy. `url` is required (e.g.
+/// `http://proxy:8080` or `socks5h://proxy:1080`); `username` /
+/// `password` / `bypass_hosts` are optional (pass NULL to omit). Maps to
+/// the kernel's `ProxyConfig`.
 ///
 /// # Safety
 /// `config` must be a live config handle; `url` must be a NUL-terminated
@@ -1201,6 +1538,35 @@ pub unsafe extern "C" fn kernel_session_config_set_proxy(
             username: optional_str(username, "proxy username")?,
             password: optional_str(password, "proxy password")?,
             bypass_hosts: optional_str(bypass_hosts, "proxy bypass_hosts")?,
+        });
+        Ok(())
+    })
+}
+
+/// Authenticate to the `set_proxy` proxy with Kerberos (`Proxy-Authorization:
+/// Negotiate` on each CONNECT), using the ambient credential cache or logon
+/// session. The target is `service@host`, or `service/host@realm` when `realm`
+/// is set. NULL or "" selects `HTTP` and the proxy host. Session open fails
+/// before any request when no token can be created, the proxy has Basic
+/// credentials or is not http://, `set_proxy` was not called, or the kernel was
+/// built without the `proxy-negotiate` feature. A later call replaces the
+/// target, and no call clears it.
+///
+/// # Safety
+/// `config` must be a live config handle; the args, if non-null, must be
+/// NUL-terminated C strings.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_proxy_negotiate(
+    config: *mut KernelSessionConfig,
+    service: *const c_char,
+    host: *const c_char,
+    realm: *const c_char,
+) -> KernelStatusCode {
+    set_on_config(config, |c| {
+        c.proxy_negotiate = Some(ProxyAuth::Negotiate {
+            service: optional_str(service, "proxy negotiate service")?,
+            host: optional_str(host, "proxy negotiate host")?,
+            realm: optional_str(realm, "proxy negotiate realm")?,
         });
         Ok(())
     })
@@ -1297,6 +1663,30 @@ pub unsafe extern "C" fn kernel_session_config_set_tls_client_certificate(
     })
 }
 
+/// Enable or disable TLS certificate-revocation checking (default: off).
+///
+/// `check_revocation` turns checking on. A revoked certificate is always
+/// rejected. An undetermined status (a fetch failure, an offline status, a
+/// partial chain) is rejected unless `accept_undetermined` is true. Supported
+/// only on Windows with the `tls-rustls` backend: elsewhere, and under
+/// `tls-native`, opening a session with `check_revocation` true fails with
+/// `InvalidArgument`.
+///
+/// # Safety
+/// `config` must be a live config handle.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_tls_certificate_revocation(
+    config: *mut KernelSessionConfig,
+    check_revocation: bool,
+    accept_undetermined: bool,
+) -> KernelStatusCode {
+    set_on_config(config, |c| {
+        c.tls.check_certificate_revocation = Some(check_revocation);
+        c.tls.accept_undetermined_certificate_revocation = Some(accept_undetermined);
+        Ok(())
+    })
+}
+
 /// Set whether transaction control is ignored (no-oped). Pass `true`
 /// (the default) for `IgnoreTransactions=1` semantics — `SQLEndTran` /
 /// commit / rollback / autocommit-off become silent no-ops. Pass `false`
@@ -1363,10 +1753,8 @@ pub unsafe extern "C" fn kernel_session_config_set_u2m_token_cache_config(
 /// This is the client-side counterpart to
 /// `kernel_session_config_set_session_conf`: that one carries **server**
 /// session confs (`ANSI_MODE`, `TIMEZONE`, …) to the SEA wire; this one
-/// sets **client-side** knobs that tune how the kernel fetches, buffers,
-/// and post-processes results and are **never sent to the server**. The two
-/// channels are deliberately separate (see #196 / #226 — conflating them is
-/// what made a client flag masquerade as a rejected server conf).
+/// configures how the kernel requests, fetches, buffers, and post-processes
+/// results. These keys are kept out of the server session configuration.
 ///
 /// A key/value shape (rather than one typed setter per knob) is chosen so
 /// the signature never changes as `ResultConfig` grows new knobs, and so a
@@ -1379,6 +1767,8 @@ pub unsafe extern "C" fn kernel_session_config_set_u2m_token_cache_config(
 /// [`ResultConfig`]:
 /// - `cloudfetch_enabled` = `"true"` / `"false"` — `false` serves every
 ///   result through paged inline delivery without cloud-storage downloads.
+/// - `lz4_compression_enabled` = `"true"` / `"false"`, for LZ4
+///   compression for Arrow results. Defaults to `"true"`.
 /// - `cloudfetch_link_prefetch_window` = positive integer — presigned URLs
 ///   prefetched ahead of the consumer.
 /// - `cloudfetch_max_chunks_in_memory` = positive integer — decompressed
@@ -1633,8 +2023,41 @@ fn auth_spec_to_config(
             azure_workspace_resource_id,
             identity_federation_client_id,
         )?,
+        AuthSpec::External(callback) => external_auth_config(callback, None),
+        AuthSpec::ExternalFederation {
+            callback,
+            identity_federation_client_id,
+        } => external_auth_config(callback, Some(identity_federation_client_id)),
     };
     Ok(auth)
+}
+
+fn external_auth_config(
+    callback: ExternalAuthCallback,
+    federation: Option<Option<String>>,
+) -> AuthConfig {
+    // Dropping the provider drops the last Arc, which runs release.
+    let callback = std::sync::Arc::new(callback);
+    let provider =
+        Box::new(crate::config::HeaderProviderFn(move || {
+            let callback = std::sync::Arc::clone(&callback);
+            async move {
+                let call_context = crate::auth::call_context::current_call_context();
+                match tokio::task::spawn_blocking(move || callback.call(call_context)).await {
+                    Ok(headers) => headers,
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Err(e) => Err(Error::io()
+                        .message(format!("custom credentials callback did not finish: {e}"))),
+                }
+            }
+        }));
+    match federation {
+        Some(identity_federation_client_id) => AuthConfig::ExternalFederation {
+            provider,
+            identity_federation_client_id,
+        },
+        None => AuthConfig::External(provider),
+    }
 }
 
 /// Translate the C-side config into a [`Session`], driving the async
@@ -1644,10 +2067,12 @@ fn auth_spec_to_config(
 fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCode> {
     let KernelSessionConfig {
         connection,
+        port,
         auth,
         session_conf,
         geospatial_result_representation,
         proxy,
+        proxy_negotiate,
         tls,
         custom_headers,
         sea_response_compression_enabled,
@@ -1679,14 +2104,7 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                 )
             })?;
 
-            let connection = match connection {
-                ConnectionSpec::HostWarehouse { host, warehouse_id } => {
-                    ConnectionConfig::new(host, warehouse_id)
-                }
-                ConnectionSpec::HttpPath { host, http_path } => {
-                    ConnectionConfig::from_http_path(host, &http_path)?
-                }
-            };
+            let connection = connection_config(connection, port)?;
 
             let auth = auth_spec_to_config(
                 auth,
@@ -1731,12 +2149,19 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
             }
 
             // Programmatic proxy (env-var behaviour preserved when unset).
+            if proxy.is_none() && proxy_negotiate.is_some() {
+                return Err(Error::invalid_argument().message(
+                    "kernel_session_config_set_proxy_negotiate requires \
+                     kernel_session_config_set_proxy",
+                ));
+            }
             if let Some(p) = proxy {
                 builder = builder.proxy(ProxyConfig {
                     url: Some(p.url),
                     username: p.username,
                     password: p.password,
                     bypass_hosts: p.bypass_hosts,
+                    auth: proxy_negotiate.unwrap_or_default(),
                     ..ProxyConfig::default()
                 });
             }
@@ -1748,6 +2173,7 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                 || tls.accept_self_signed
                 || tls.skip_hostname_verification
                 || tls.client_cert_pem.is_some()
+                || tls.check_certificate_revocation.is_some()
             {
                 builder = builder.tls(TlsConfig {
                     custom_ca_cert: tls.custom_ca_cert,
@@ -1755,6 +2181,9 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                     skip_hostname_verification: tls.skip_hostname_verification,
                     client_cert_pem: tls.client_cert_pem,
                     client_key_pem: tls.client_key_pem,
+                    check_certificate_revocation: tls.check_certificate_revocation,
+                    accept_undetermined_certificate_revocation: tls
+                        .accept_undetermined_certificate_revocation,
                     ..TlsConfig::default()
                 });
             }
@@ -2021,6 +2450,21 @@ mod tests {
     use std::ffi::CString;
 
     #[test]
+    fn auth_headers_catches_panics_and_stores_internal_error() {
+        let mut headers = KernelAuthHeaders {
+            headers: Vec::new(),
+            error: None,
+        };
+        let status = unsafe { on_auth_headers(&mut headers, |_| panic!("header panic")) };
+        assert_eq!(status, KernelStatusCode::Internal);
+        let mut out = std::mem::MaybeUninit::<crate::c_abi::error::KernelError>::uninit();
+        assert!(unsafe { crate::c_abi::error::kernel_get_last_error(out.as_mut_ptr()) });
+        let error = unsafe { out.assume_init() };
+        let message = unsafe { CStr::from_ptr(error.message) }.to_str().unwrap();
+        assert!(message.contains("header panic"));
+    }
+
+    #[test]
     fn tls_client_certificate_setter_stores_both_values() {
         unsafe {
             let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
@@ -2138,6 +2582,106 @@ mod tests {
                 "expected mTLS identity parser error, got: {message}"
             );
         }
+    }
+
+    #[test]
+    fn port_is_checked_against_the_host_in_either_order() {
+        unsafe {
+            let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_config_new(&mut config),
+                KernelStatusCode::Success
+            );
+            let wh = CString::new("wh123").unwrap();
+
+            // Port first: a host with credentials is rejected at set_warehouse,
+            // the spec is not stored, and the error does not echo the password.
+            assert_eq!(
+                kernel_session_config_set_port(config, 8443),
+                KernelStatusCode::Success
+            );
+            let creds = CString::new("https://user:s3cret@h").unwrap();
+            assert_eq!(
+                kernel_session_config_set_warehouse(config, creds.as_ptr(), wh.as_ptr()),
+                KernelStatusCode::InvalidArgument
+            );
+            assert!(config.as_ref().unwrap().connection.is_none());
+            let mut out = std::mem::MaybeUninit::<crate::c_abi::error::KernelError>::uninit();
+            assert!(crate::c_abi::error::kernel_get_last_error(out.as_mut_ptr()));
+            let error = out.assume_init();
+            let message = std::ffi::CStr::from_ptr(error.message).to_str().unwrap();
+            assert!(!message.contains("s3cret"), "password leaked: {message}");
+            assert!(message.contains("credentials"), "{message}");
+
+            // Port set, then a host with a path: rejected at set_http_path.
+            let path_host = CString::new("https://h/path").unwrap();
+            let http_path = CString::new("/sql/1.0/warehouses/abc").unwrap();
+            assert_eq!(
+                kernel_session_config_set_http_path(config, path_host.as_ptr(), http_path.as_ptr()),
+                KernelStatusCode::InvalidArgument
+            );
+            assert!(config.as_ref().unwrap().connection.is_none());
+            assert_eq!(config.as_ref().unwrap().port, 8443);
+
+            // Port cleared: the same host is now accepted, since 0 is a no-op.
+            assert_eq!(
+                kernel_session_config_set_port(config, 0),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_http_path(config, path_host.as_ptr(), http_path.as_ptr()),
+                KernelStatusCode::Success
+            );
+            // Setting a port that the stored host cannot take is rejected at
+            // set_port, and the previous port (0) is kept.
+            assert_eq!(
+                kernel_session_config_set_port(config, 8443),
+                KernelStatusCode::InvalidArgument
+            );
+            assert_eq!(config.as_ref().unwrap().port, 0);
+
+            // The scheme default changes nothing, so it is accepted even for a
+            // host with credentials.
+            assert_eq!(
+                kernel_session_config_set_port(config, 443),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_warehouse(config, creds.as_ptr(), wh.as_ptr()),
+                KernelStatusCode::Success
+            );
+            kernel_session_config_free(config);
+        }
+    }
+
+    #[test]
+    fn connection_config_folds_the_port_for_both_connection_forms() {
+        let http_path = ConnectionSpec::HttpPath {
+            host: "workspace.databricks.com".to_string(),
+            http_path: "/sql/1.0/warehouses/abc".to_string(),
+        };
+        assert_eq!(
+            connection_config(http_path, 8443).unwrap().host,
+            "https://workspace.databricks.com:8443"
+        );
+
+        let warehouse = ConnectionSpec::HostWarehouse {
+            host: "https://[2001:db8::1]".to_string(),
+            warehouse_id: "abc".to_string(),
+        };
+        assert_eq!(
+            connection_config(warehouse, 8443).unwrap().host,
+            "https://[2001:db8::1]:8443"
+        );
+
+        // Port 0 leaves the host exactly as the spec gave it.
+        let unset = ConnectionSpec::HostWarehouse {
+            host: "https://h".to_string(),
+            warehouse_id: "abc".to_string(),
+        };
+        let c = connection_config(unset, 0).unwrap();
+        assert_eq!(c.host, "https://h");
+        assert_eq!(c.applied_port, None);
     }
 
     #[test]
@@ -2397,6 +2941,84 @@ mod tests {
             } => assert_eq!(token_url_override.as_deref(), Some(positional)),
             other => panic!("expected OAuthM2MPrivateKey, got {other:?}"),
         }
+    }
+
+    /// A slow host callback runs on the blocking pool, so it never holds the
+    /// runtime's only worker: another task keeps making progress meanwhile.
+    /// Bounded, so a regression fails instead of hanging.
+    #[test]
+    fn slow_external_callback_does_not_hold_a_runtime_worker() {
+        use std::sync::{mpsc, Mutex};
+
+        struct Gate {
+            entered: Mutex<mpsc::Sender<()>>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        unsafe extern "C" fn slow(
+            user_data: *mut c_void,
+            _call_context: u64,
+            out: *mut KernelAuthHeaders,
+        ) -> i32 {
+            let gate = &*(user_data as *const Gate);
+            let _ = gate.entered.lock().unwrap().send(());
+            let _ = gate
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+            let name = CString::new("Authorization").unwrap();
+            let value = CString::new("Bearer slow").unwrap();
+            assert_eq!(
+                kernel_auth_headers_add(out, name.as_ptr(), value.as_ptr()),
+                KernelStatusCode::Success
+            );
+            0
+        }
+
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let gate = Box::new(Gate {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        });
+        let auth = auth_spec_to_config(
+            AuthSpec::External(ExternalAuthCallback {
+                callback: ExternalAuthCallbackKind::Context(slow),
+                release: None,
+                user_data: &*gate as *const Gate as *mut c_void,
+            }),
+            None,
+            None,
+            None,
+            TokenCacheConfig::default(),
+        )
+        .expect("external");
+        let provider = match auth {
+            AuthConfig::External(provider) => provider,
+            other => panic!("expected External, got {other:?}"),
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let slow_call = rt.spawn(async move { provider.headers().await });
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("callback started");
+        let (progress_tx, progress) = mpsc::channel();
+        rt.spawn(async move {
+            let _ = progress_tx.send(());
+        });
+        let progressed = progress.recv_timeout(Duration::from_secs(5)).is_ok();
+        let _ = release.send(());
+        let headers = rt.block_on(slow_call).unwrap().expect("headers");
+        assert!(progressed, "a slow callback held the only runtime worker");
+        assert_eq!(
+            headers,
+            vec![("Authorization".to_string(), "Bearer slow".to_string())]
+        );
     }
 
     #[test]
@@ -3430,5 +4052,154 @@ mod tests {
         assert_eq!(http.pool_max_idle_per_host, 23);
         assert_eq!(http.request_timeout, default.request_timeout);
         assert_eq!(http.retry_max_retries, default.retry_max_retries);
+    }
+}
+
+#[cfg(all(test, not(all(windows, feature = "tls-rustls"))))]
+mod revocation_open_tests {
+    use super::*;
+    use std::ffi::{CStr, CString};
+
+    /// Revocation on a platform or backend without it (anything but Windows with
+    /// tls-rustls): session open returns InvalidArgument. It is rejected before network I/O, so the host is not dialed.
+    #[test]
+    fn tls_revocation_on_unsupported_platform_open_returns_invalid_argument() {
+        unsafe {
+            let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_config_new(&mut config),
+                KernelStatusCode::Success
+            );
+            let host = CString::new("https://workspace.invalid").unwrap();
+            let http_path = CString::new("/sql/1.0/warehouses/test_wh").unwrap();
+            assert_eq!(
+                kernel_session_config_set_http_path(config, host.as_ptr(), http_path.as_ptr()),
+                KernelStatusCode::Success
+            );
+            let token = CString::new("dapi-test-token").unwrap();
+            assert_eq!(
+                kernel_session_config_set_auth_pat(config, token.as_ptr()),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_tls_certificate_revocation(config, true, false),
+                KernelStatusCode::Success
+            );
+
+            let mut session: *mut kernel_session_t = std::ptr::null_mut();
+            let status = kernel_session_open(config, &mut session);
+            assert_eq!(status, KernelStatusCode::InvalidArgument);
+            assert!(session.is_null());
+
+            let mut out = std::mem::MaybeUninit::<crate::c_abi::error::KernelError>::uninit();
+            assert!(crate::c_abi::error::kernel_get_last_error(out.as_mut_ptr()));
+            let error = out.assume_init();
+            let message = CStr::from_ptr(error.message).to_str().unwrap();
+            assert!(
+                message.contains("TLS certificate revocation checking"),
+                "{message}"
+            );
+        }
+    }
+}
+
+/// Strict revocation through the C ABI, on Windows with tls-rustls. Its own module, because the
+/// unsupported-platform module above is compiled only where this one is not.
+#[cfg(all(test, windows, feature = "tls-rustls"))]
+mod revocation_open_windows_tests {
+    use super::*;
+    use std::ffi::{CStr, CString};
+
+    /// A leaf that its CRL revokes fails session open. The TLS endpoint is a local server, and
+    /// its chain and CRL come from the revocation test fixture. The failure is in the TLS
+    /// handshake, before any HTTP request, so no SEA server is needed.
+    #[test]
+    fn tls_revocation_strict_open_rejects_a_revoked_leaf() {
+        use crate::client::tls_revocation::tests::{fixture, Served};
+
+        let fx = fixture(Some(Served::Revoked), Served::Good, "127.0.0.1");
+        let host = CString::new(format!("https://{}", fx.addr)).unwrap();
+        let http_path = CString::new("/sql/1.0/warehouses/test_wh").unwrap();
+        let token = CString::new("dapi-test-token").unwrap();
+        let root = fx.pki.root_pem.as_bytes();
+        unsafe {
+            let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_config_new(&mut config),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_http_path(config, host.as_ptr(), http_path.as_ptr()),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_auth_pat(config, token.as_ptr()),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_tls_trusted_certs(config, root.as_ptr(), root.len()),
+                KernelStatusCode::Success
+            );
+            // Strict: an undetermined status would also fail, so this asserts the revoked
+            // message specifically.
+            assert_eq!(
+                kernel_session_config_set_tls_certificate_revocation(config, true, false),
+                KernelStatusCode::Success
+            );
+
+            let mut session: *mut kernel_session_t = std::ptr::null_mut();
+            let status = kernel_session_open(config, &mut session);
+            assert_eq!(status, KernelStatusCode::NetworkError);
+            assert!(session.is_null());
+
+            let mut out = std::mem::MaybeUninit::<crate::c_abi::error::KernelError>::uninit();
+            assert!(crate::c_abi::error::kernel_get_last_error(out.as_mut_ptr()));
+            let error = out.assume_init();
+            let message = CStr::from_ptr(error.message).to_str().unwrap();
+            // rustls renders the error as "invalid peer certificate: Revoked".
+            assert!(
+                message.to_ascii_lowercase().contains("revoked"),
+                "{message}"
+            );
+        }
+    }
+
+    /// Revocation on a plain `http://` host is refused at open, before any dial: there is
+    /// no certificate to check, so it must not run unchecked.
+    #[test]
+    fn tls_revocation_rejects_an_http_host() {
+        let host = CString::new("http://127.0.0.1:1").unwrap();
+        let http_path = CString::new("/sql/1.0/warehouses/test_wh").unwrap();
+        let token = CString::new("dapi-test-token").unwrap();
+        unsafe {
+            let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_config_new(&mut config),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_http_path(config, host.as_ptr(), http_path.as_ptr()),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_auth_pat(config, token.as_ptr()),
+                KernelStatusCode::Success
+            );
+            assert_eq!(
+                kernel_session_config_set_tls_certificate_revocation(config, true, false),
+                KernelStatusCode::Success
+            );
+
+            let mut session: *mut kernel_session_t = std::ptr::null_mut();
+            let status = kernel_session_open(config, &mut session);
+            assert_eq!(status, KernelStatusCode::InvalidArgument);
+            assert!(session.is_null());
+
+            let mut out = std::mem::MaybeUninit::<crate::c_abi::error::KernelError>::uninit();
+            assert!(crate::c_abi::error::kernel_get_last_error(out.as_mut_ptr()));
+            let error = out.assume_init();
+            let message = CStr::from_ptr(error.message).to_str().unwrap();
+            assert!(message.contains("HTTPS"), "{message}");
+        }
     }
 }

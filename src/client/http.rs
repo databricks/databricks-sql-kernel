@@ -24,8 +24,8 @@
 
 use crate::auth::AuthProvider;
 use crate::client::retry::{
-    calculate_backoff, is_certificate_verification_failure, RequestCategory, RequestType,
-    RetryConfig, RetryStrategy,
+    calculate_backoff, is_certificate_verification_failure, is_proxy_authentication_failure,
+    RequestCategory, RequestType, RetryConfig, RetryStrategy,
 };
 use crate::kernel_error::{Error, Result};
 use crate::klog::{debug, warn};
@@ -108,6 +108,36 @@ fn http_error(status: u16, body: &str, context: impl std::fmt::Display) -> Error
     err
 }
 
+/// Proxy URL schemes accepted in [`ProxyConfig::url`]. `socks4` and `socks5`
+/// resolve the target host locally; `socks4a` and `socks5h` let the proxy
+/// resolve it. Bare `socks://` is rejected because drivers disagree on its
+/// DNS mode.
+const PROXY_URL_SCHEMES: &[&str] = &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+
+/// `url` with any `userinfo@` replaced by `***@`, for logs and errors.
+///
+/// Everything up to the last `@` is treated as userinfo, so a credential
+/// containing an unencoded `/`, `?` or `#` is still hidden. A `scheme://`
+/// prefix is kept only when it is a syntactically valid scheme, so a `://`
+/// inside unencoded credentials can't expose the part before it.
+fn redact_proxy_url(url: &str) -> String {
+    let authority = url
+        .find("://")
+        .filter(|&i| is_uri_scheme(&url[..i]))
+        .map_or(0, |i| i + 3);
+    match url[authority..].rfind('@') {
+        Some(at) => format!("{}***{}", &url[..authority], &url[authority + at..]),
+        None => url.to_string(),
+    }
+}
+
+/// RFC 3986 scheme syntax: a letter, then letters, digits, `+`, `-` or `.`.
+fn is_uri_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// Configuration for HTTP proxy.
 ///
 /// When `url` is set, the driver uses the specified proxy for all requests,
@@ -115,7 +145,9 @@ fn http_error(status: u16, body: &str, context: impl std::fmt::Display) -> Error
 /// is `None`, reqwest's default behavior applies (reads env vars automatically).
 #[derive(Clone, Default)]
 pub struct ProxyConfig {
-    /// Proxy URL (e.g., "http://proxy.corp.example.com:8080").
+    /// Proxy URL (e.g., "http://proxy.corp.example.com:8080" or
+    /// "socks5h://proxy.corp.example.com:1080"). Accepted schemes are
+    /// `http`, `https`, `socks4`, `socks4a`, `socks5` and `socks5h`.
     /// When set, overrides HTTP_PROXY/HTTPS_PROXY environment variables.
     pub url: Option<String>,
     /// Username for proxy authentication.
@@ -132,7 +164,7 @@ pub struct ProxyConfig {
 impl std::fmt::Debug for ProxyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyConfig")
-            .field("url", &self.url)
+            .field("url", &self.url.as_deref().map(redact_proxy_url))
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("bypass_hosts", &self.bypass_hosts)
@@ -197,6 +229,40 @@ pub struct TlsConfig {
     /// Populated from [`crate::config::TlsConfig::client_key_pem`].
     /// Secret material — redacted in `Debug`.
     pub client_key_pem: Option<Vec<u8>>,
+}
+
+/// The revocation mode for a client, from the public options: `None` when checking is
+/// off, otherwise `Some(accept_undetermined)`.
+pub(crate) fn revocation_mode(
+    check: Option<bool>,
+    accept_undetermined: Option<bool>,
+) -> Option<bool> {
+    (check == Some(true)).then(|| accept_undetermined == Some(true))
+}
+
+/// The reason a revocation request cannot be honoured on this build, or `None` when it can.
+/// Revocation is implemented only on Windows with `tls-rustls`. Pure, so every platform and
+/// backend combination is testable on any host.
+pub(crate) fn revocation_unsupported_message(windows: bool, rustls: bool) -> Option<&'static str> {
+    match (windows, rustls) {
+        (true, true) => None,
+        (true, false) => {
+            Some("TLS certificate revocation checking requires the tls-rustls backend")
+        }
+        (false, _) => Some("TLS certificate revocation checking is supported only on Windows"),
+    }
+}
+
+/// Rejects a revocation request that this platform or backend cannot honour, with
+/// `InvalidArgument`. `allow_self_signed` turns revocation off, so it is not an error.
+pub(crate) fn check_revocation_support(tls: &TlsConfig, revocation: Option<bool>) -> Result<()> {
+    if revocation.is_none() || tls.allow_self_signed == Some(true) {
+        return Ok(());
+    }
+    match revocation_unsupported_message(cfg!(windows), cfg!(feature = "tls-rustls")) {
+        Some(message) => Err(Error::invalid_argument().message(message)),
+        None => Ok(()),
+    }
 }
 
 impl std::fmt::Debug for TlsConfig {
@@ -342,6 +408,33 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
 
 #[cfg(feature = "tls-rustls")]
 fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Identity> {
+    use rustls::crypto::CryptoProvider;
+    use rustls::pki_types::pem::{Error as PemError, PemObject};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::sign::CertifiedKey;
+
+    let invalid = |e: &dyn std::fmt::Display| {
+        Error::invalid_argument().message(format!(
+            "Invalid mTLS client certificate/key in TlsConfig.client_cert_pem/client_key_pem: {e}"
+        ))
+    };
+    // reqwest checks only the PEM framing here and loads the key when the client
+    // is built, where a failure is a bare "builder error". Loading it now with the
+    // provider reqwest uses gives the error tls-native reports.
+    let certs = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| invalid(&e))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| match e {
+        PemError::NoItemsFound => invalid(
+            &"no unencrypted private key found in TlsConfig.client_key_pem \
+              (expected PKCS#8, PKCS#1, or SEC1 PEM)",
+        ),
+        _ => invalid(&e),
+    })?;
+    let provider = CryptoProvider::get_default()
+        .ok_or_else(|| Error::internal().message("no rustls crypto provider is installed"))?;
+    CertifiedKey::from_der(certs, key, provider).map_err(|e| invalid(&e))?;
+
     // rustls's `from_pem` wants key + cert in one PEM buffer.
     let mut combined = Vec::with_capacity(key_pem.len() + cert_pem.len() + 1);
     combined.extend_from_slice(key_pem);
@@ -352,11 +445,7 @@ fn build_mtls_identity(cert_pem: &[u8], key_pem: &[u8]) -> Result<reqwest::Ident
         combined.push(b'\n');
     }
     combined.extend_from_slice(cert_pem);
-    reqwest::Identity::from_pem(&combined).map_err(|e| {
-        Error::invalid_argument().message(format!(
-            "Invalid mTLS client certificate/key in TlsConfig.client_cert_pem/client_key_pem: {e}"
-        ))
-    })
+    reqwest::Identity::from_pem(&combined).map_err(|e| invalid(&e))
 }
 
 /// HTTP client for communicating with Databricks SQL endpoints.
@@ -386,6 +475,7 @@ pub struct DatabricksHttpClient {
     config: HttpClientConfig,
     auth_provider: OnceLock<Arc<dyn AuthProvider>>,
     retry_configs: HashMap<RequestCategory, RetryConfig>,
+    revocation: Option<bool>,
 }
 
 impl DatabricksHttpClient {
@@ -395,8 +485,19 @@ impl DatabricksHttpClient {
     /// calling `execute()`. Use `execute_without_auth()` for requests that
     /// don't need authentication (e.g., OAuth token endpoint calls).
     pub fn new(
+        config: HttpClientConfig,
+        retry_configs: HashMap<RequestCategory, RetryConfig>,
+    ) -> Result<Self> {
+        Self::with_revocation(config, retry_configs, None)
+    }
+
+    /// Like [`Self::new`], with a revocation policy applied to every connection this client
+    /// makes. The policy is kept outside [`TlsConfig`], so that struct keeps its published
+    /// shape.
+    pub(crate) fn with_revocation(
         mut config: HttpClientConfig,
         retry_configs: HashMap<RequestCategory, RetryConfig>,
+        revocation: Option<bool>,
     ) -> Result<Self> {
         // Fold any caller-supplied `User-Agent` custom header into the
         // effective UA, and remove it from `custom_headers` so it isn't
@@ -478,8 +579,19 @@ impl DatabricksHttpClient {
             })?;
         }
 
+        // `allow_self_signed` turns revocation off, so the effective mode is what this client
+        // stores and what the telemetry cache keys on. `build_reqwest_client` applies the same rule.
+        let revocation = revocation.filter(|_| config.tls.allow_self_signed != Some(true));
+
         // Follow redirects for normal traffic (reqwest's default policy).
-        let client = Self::build_reqwest_client(&config, reqwest::redirect::Policy::default())?;
+        // `read_timeout` is a historical name; reqwest applies it as the
+        // total deadline from connect through response-body completion.
+        let client = Self::build_reqwest_client(
+            &config,
+            reqwest::redirect::Policy::default(),
+            revocation,
+            Some(config.read_timeout),
+        )?;
 
         // Surface which TLS backend was compiled in so oncall debugging
         // a handshake / unknown-CA report can tell at a glance whether
@@ -502,10 +614,12 @@ impl DatabricksHttpClient {
             config,
             auth_provider: OnceLock::new(),
             retry_configs,
+            revocation,
         })
     }
 
-    /// Build a `reqwest::Client` from `config` with the given redirect policy.
+    /// Build a `reqwest::Client` from `config` with the given redirect policy
+    /// and total request timeout.
     ///
     /// Factored out of `new()` so tenant discovery can obtain a client that
     /// does NOT follow redirects (to read the first `/aad/auth` hop's
@@ -514,15 +628,25 @@ impl DatabricksHttpClient {
     fn build_reqwest_client(
         config: &HttpClientConfig,
         redirect: reqwest::redirect::Policy,
+        revocation: Option<bool>,
+        timeout: Option<Duration>,
     ) -> Result<Client> {
+        check_revocation_support(&config.tls, revocation)?;
+        #[cfg(feature = "tls-rustls")]
+        super::tls_provider::install();
         let mut builder = Client::builder()
             .connect_timeout(config.connect_timeout)
-            // `read_timeout` is a historical name; reqwest applies this as
-            // the total deadline from connect through response-body completion.
-            .timeout(config.read_timeout)
             .pool_max_idle_per_host(config.max_connections_per_host)
             .user_agent(&config.user_agent)
             .redirect(redirect);
+        if let Some(timeout) = timeout {
+            builder = builder.timeout(timeout);
+        }
+        // reqwest defaults to native-tls when any crate in the build enables it.
+        #[cfg(feature = "tls-rustls")]
+        {
+            builder = builder.use_rustls_tls();
+        }
 
         // Apply TLS configuration
         if config.tls.enabled == Some(false) {
@@ -647,16 +771,23 @@ impl DatabricksHttpClient {
         // Apply proxy configuration
         if let Some(ref proxy_url) = config.proxy.url {
             // Validate proxy URL scheme
-            if !proxy_url.starts_with("http://") && !proxy_url.starts_with("https://") {
+            let scheme_ok = proxy_url
+                .split_once("://")
+                .is_some_and(|(scheme, _)| PROXY_URL_SCHEMES.contains(&scheme));
+            if !scheme_ok {
                 return Err(Error::invalid_argument().message(format!(
-                    "Proxy URL must use http:// or https:// scheme, got: '{}'",
-                    proxy_url
+                    "Proxy URL must use one of the {}:// schemes, got: '{}'",
+                    PROXY_URL_SCHEMES.join("://, "),
+                    redact_proxy_url(proxy_url)
                 )));
             }
 
             let mut proxy = Proxy::all(proxy_url).map_err(|e| {
-                Error::invalid_argument()
-                    .message(format!("Invalid proxy URL '{}': {}", proxy_url, e))
+                Error::invalid_argument().message(format!(
+                    "Invalid proxy URL '{}': {}",
+                    redact_proxy_url(proxy_url),
+                    e
+                ))
             })?;
 
             // Add basic auth if credentials provided.
@@ -669,6 +800,11 @@ impl DatabricksHttpClient {
                 proxy = proxy.basic_auth(username, password);
             } else if config.proxy.password.is_some() {
                 warn!("Proxy password provided without username; password will be ignored");
+            }
+            if proxy_url.starts_with("socks4")
+                && (config.proxy.username.is_some() || proxy_url.contains('@'))
+            {
+                warn!("SOCKS4 proxy credentials will be ignored: SOCKS4 has no password, and the user ID is not sent");
             }
 
             // Apply bypass_hosts list to the proxy.
@@ -686,7 +822,8 @@ impl DatabricksHttpClient {
 
             debug!(
                 "HTTP client configured with proxy: {} (bypass_hosts: {:?})",
-                proxy_url, config.proxy.bypass_hosts
+                redact_proxy_url(proxy_url),
+                config.proxy.bypass_hosts
             );
         } else {
             if config.proxy.username.is_some() {
@@ -698,6 +835,18 @@ impl DatabricksHttpClient {
                 warn!("Proxy bypass_hosts provided but no proxy URL set; bypass list will be ignored (env var NO_PROXY is unaffected)");
             }
             debug!("HTTP client using default proxy behavior (env vars)");
+        }
+
+        // With revocation on, the verifier replaces reqwest's trust roots and identity.
+        // Those were already validated above. `allow_self_signed` turns revocation off.
+        #[cfg(all(windows, feature = "tls-rustls"))]
+        if let Some(accept_undetermined) =
+            revocation.filter(|_| config.tls.allow_self_signed != Some(true))
+        {
+            builder = builder.use_preconfigured_tls(super::tls_revocation::client_config(
+                &config.tls,
+                accept_undetermined,
+            )?);
         }
 
         builder.build().map_err(|e| {
@@ -726,9 +875,24 @@ impl DatabricksHttpClient {
             .expect("Auth provider can only be set once");
     }
 
+    /// Build the client for Volume storage requests: the session's connection
+    /// settings without a total deadline or redirect following.
+    pub(crate) fn storage_client(
+        config: &HttpClientConfig,
+        revocation: Option<bool>,
+    ) -> Result<Client> {
+        Self::build_reqwest_client(config, reqwest::redirect::Policy::none(), revocation, None)
+    }
+
     /// Returns the client configuration.
     pub fn config(&self) -> &HttpClientConfig {
         &self.config
+    }
+
+    /// The effective revocation mode: `None` when checking is off, including when
+    /// `allow_self_signed` disables it, otherwise `Some(accept_undetermined)`.
+    pub(crate) fn revocation(&self) -> Option<bool> {
+        self.revocation
     }
 
     /// Returns the underlying reqwest client for building requests.
@@ -754,6 +918,16 @@ impl DatabricksHttpClient {
             Error::invalid_state().message("Auth provider not set. Call set_auth_provider() first.")
         })?;
         provider.extra_headers()
+    }
+
+    /// All auth headers for one authenticated request (`Authorization` plus
+    /// any extra auth headers), from a single provider call. Errors if the
+    /// auth provider has not been set.
+    pub async fn auth_request_headers(&self) -> Result<Vec<(String, String)>> {
+        let provider = self.auth_provider.get().ok_or_else(|| {
+            Error::invalid_state().message("Auth provider not set. Call set_auth_provider() first.")
+        })?;
+        provider.request_headers_async().await
     }
 
     /// Returns the retry config for the given request category.
@@ -805,7 +979,12 @@ impl DatabricksHttpClient {
     /// `azure_tenant_id` (which skips discovery entirely). A single hop is
     /// sufficient for discovery, so no retry is attempted here.
     pub async fn first_redirect_location(&self, url: &str) -> Result<Option<String>> {
-        let client = Self::build_reqwest_client(&self.config, reqwest::redirect::Policy::none())?;
+        let client = Self::build_reqwest_client(
+            &self.config,
+            reqwest::redirect::Policy::none(),
+            self.revocation,
+            Some(self.config.read_timeout),
+        )?;
         let response = client.get(url).send().await.map_err(|e| {
             Error::network_error().message(format!("Redirect-probe request to {url} failed: {e}"))
         })?;
@@ -851,6 +1030,18 @@ impl DatabricksHttpClient {
             // Build a fresh request for this attempt
             let mut req_builder = self.client.request(method.clone(), url.clone());
 
+            // `Authorization` plus extra auth headers (the Azure SP
+            // management-token pair, or a custom provider's headers), from
+            // one provider call per attempt. Applied only on authenticated
+            // requests, never on the token/OIDC calls that use
+            // `execute_without_auth`. They replace same-named headers below.
+            let auth_headers = if with_auth {
+                self.auth_request_headers().await?
+            } else {
+                Vec::new()
+            };
+            let replaced = |name: &str| crate::auth::replaced_by_auth(&auth_headers, name);
+
             // Caller-supplied custom headers go on FIRST, so the
             // kernel's own auth / routing headers (set last, below) take
             // precedence — matching the Thrift connector, where
@@ -891,23 +1082,24 @@ impl DatabricksHttpClient {
                     );
                     continue;
                 }
+                if replaced(name) {
+                    debug!(header = %name, "custom header replaced by an auth header");
+                    continue;
+                }
                 req_builder = req_builder.header(name, value);
             }
 
             for (name, value) in headers.iter() {
-                req_builder = req_builder.header(name, value);
+                if !replaced(name.as_str()) {
+                    req_builder = req_builder.header(name, value);
+                }
             }
 
             if with_auth {
                 if !self.config.sea_response_compression_enabled {
                     req_builder = req_builder.header("Accept-Encoding", "identity");
                 }
-                let auth_header = self.auth_header()?;
-                req_builder = req_builder.header("Authorization", auth_header);
-                // Extra auth headers (Azure SP management-token pair). Empty for
-                // every other provider. Applied only on authenticated requests,
-                // never on the token/OIDC calls that use `execute_without_auth`.
-                for (name, value) in self.auth_extra_headers()? {
+                for (name, value) in auth_headers {
                     req_builder = req_builder.header(name, value);
                 }
             }
@@ -1068,7 +1260,10 @@ impl DatabricksHttpClient {
                         error_message
                     );
                     return Err(Error::network_error()
-                        .with_retryable(!is_certificate_verification_failure(&e))
+                        .with_retryable(
+                            !is_certificate_verification_failure(&e)
+                                && !is_proxy_authentication_failure(&e),
+                        )
                         .message(format!(
                             "HTTP request failed after {} attempts: {}",
                             attempts, error_message
@@ -1083,6 +1278,51 @@ impl DatabricksHttpClient {
 #[path = "http_tls_tests.rs"]
 mod tls_tests;
 
+#[cfg(all(test, feature = "tls-rustls"))]
+#[path = "http_pqc_tests.rs"]
+mod pqc_tests;
+
+#[cfg(test)]
+mod revocation_support_tests {
+    use super::{revocation_unsupported_message, DatabricksHttpClient, HttpClientConfig};
+
+    #[test]
+    fn allow_self_signed_makes_the_effective_revocation_mode_off() {
+        // The requested mode is strict, but self-signed turns revocation off, so the stored
+        // (effective) mode is None. The telemetry cache keys on this value.
+        let mut config = HttpClientConfig::default();
+        config.tls.allow_self_signed = Some(true);
+        let retry = crate::client::retry::build_retry_configs(
+            &crate::client::retry::RetryConfig::default(),
+            &std::collections::HashMap::new(),
+        );
+        let client = DatabricksHttpClient::with_revocation(config, retry, Some(false))
+            .expect("self-signed with revocation builds a client");
+        assert_eq!(client.revocation(), None);
+    }
+
+    #[test]
+    fn revocation_message_covers_every_platform_and_backend() {
+        assert_eq!(revocation_unsupported_message(true, true), None);
+        assert_eq!(
+            revocation_unsupported_message(true, false),
+            Some("TLS certificate revocation checking requires the tls-rustls backend")
+        );
+        assert_eq!(
+            revocation_unsupported_message(false, true),
+            Some("TLS certificate revocation checking is supported only on Windows")
+        );
+        assert_eq!(
+            revocation_unsupported_message(false, false),
+            Some("TLS certificate revocation checking is supported only on Windows")
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "http_socks_tests.rs"]
+mod socks_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,6 +1331,42 @@ mod tests {
 
     fn default_retry_configs() -> HashMap<RequestCategory, RetryConfig> {
         build_retry_configs(&RetryConfig::default(), &HashMap::new())
+    }
+
+    #[test]
+    fn revocation_mode_maps_the_public_options() {
+        assert_eq!(revocation_mode(None, None), None);
+        assert_eq!(revocation_mode(Some(false), Some(true)), None);
+        assert_eq!(revocation_mode(Some(true), None), Some(false));
+        assert_eq!(revocation_mode(Some(true), Some(false)), Some(false));
+        assert_eq!(revocation_mode(Some(true), Some(true)), Some(true));
+    }
+
+    #[test]
+    fn revocation_request_is_refused_where_it_is_not_implemented() {
+        let tls = HttpClientConfig::default().tls;
+        check_revocation_support(&tls, None).expect("no request");
+        let mut self_signed = tls.clone();
+        self_signed.allow_self_signed = Some(true);
+        check_revocation_support(&self_signed, Some(false))
+            .expect("allow_self_signed turns revocation off");
+        if cfg!(all(windows, feature = "tls-rustls")) {
+            check_revocation_support(&tls, Some(false)).expect("implemented on this platform");
+        } else {
+            let error = check_revocation_support(&tls, Some(false))
+                .expect_err("revocation is refused off Windows with tls-rustls");
+            assert_eq!(
+                error.code,
+                crate::kernel_error::ErrorCode::InvalidArgument,
+                "{error}"
+            );
+            assert!(
+                error
+                    .message
+                    .contains("TLS certificate revocation checking"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -1203,6 +1479,107 @@ mod tests {
         // If the matchers above didn't all match, wiremock returns the
         // default 404 and the status assert fails — so a 200 confirms
         // custom header + caller UA present AND auth = real-token.
+    }
+
+    use crate::auth::test_headers::{collision_cases, FixedAuthHeaders};
+
+    /// Every value of `name` on a received request, in order.
+    fn wire_values(request: &wiremock::Request, name: &str) -> Vec<String> {
+        request
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn auth_headers_replace_same_named_custom_headers() {
+        let server = wiremock::MockServer::start().await;
+        for (custom, auth, expected) in collision_cases() {
+            server.reset().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            let config = HttpClientConfig {
+                custom_headers: custom.clone(),
+                ..HttpClientConfig::default()
+            };
+            let client = DatabricksHttpClient::new(config, default_retry_configs()).unwrap();
+            client.set_auth_provider(Arc::new(FixedAuthHeaders(auth.clone())));
+            let req = client
+                .inner()
+                .request(reqwest::Method::GET, format!("{}/probe", server.uri()))
+                .build()
+                .unwrap();
+            client
+                .execute(req, RequestType::GetStatementStatus)
+                .await
+                .expect("request");
+            let received = server.received_requests().await.unwrap();
+            assert_eq!(received.len(), 1);
+            for (name, want) in expected {
+                assert_eq!(
+                    wire_values(&received[0], name),
+                    want,
+                    "{name}: custom {custom:?}, auth {auth:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn external_provider_cannot_override_per_request_routing_headers() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let client = DatabricksHttpClient::with_default_retry(HttpClientConfig::default()).unwrap();
+        let provider = crate::config::HeaderProviderFn(|| async {
+            Ok(vec![
+                ("Authorization".into(), "Bearer test".into()),
+                (
+                    "X-Databricks-Metadata-Operation-Type".into(),
+                    "wrong".into(),
+                ),
+                ("X-Databricks-Sea-Can-Run-Fully-Sync".into(), "wrong".into()),
+                (
+                    "X-Databricks-Require-Thrift-Native-Metadata".into(),
+                    "wrong".into(),
+                ),
+            ])
+        });
+        client.set_auth_provider(Arc::new(crate::auth::external::ExternalAuthProvider::new(
+            Box::new(provider),
+        )));
+        let req = client
+            .inner()
+            .get(format!("{}/probe", server.uri()))
+            .header("x-databricks-metadata-operation-type", "GetCatalogs")
+            .header("x-databricks-sea-can-run-fully-sync", "true")
+            .header("x-databricks-require-thrift-native-metadata", "true")
+            .build()
+            .unwrap();
+        client
+            .execute(req, RequestType::GetStatementStatus)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            wire_values(&requests[0], "x-databricks-metadata-operation-type"),
+            vec!["GetCatalogs"]
+        );
+        assert_eq!(
+            wire_values(&requests[0], "x-databricks-sea-can-run-fully-sync"),
+            vec!["true"]
+        );
+        assert_eq!(
+            wire_values(&requests[0], "x-databricks-require-thrift-native-metadata"),
+            vec!["true"]
+        );
     }
 
     #[tokio::test]
@@ -1453,7 +1830,7 @@ mod tests {
         let result = DatabricksHttpClient::new(config, default_retry_configs());
         assert!(result.is_err());
         let err_msg = format!("{:?}", result.unwrap_err());
-        assert!(err_msg.contains("http:// or https://"));
+        assert!(err_msg.contains("http://, https://"));
     }
 
     #[test]
@@ -1475,13 +1852,77 @@ mod tests {
     }
 
     #[test]
-    fn test_http_client_rejects_invalid_proxy_scheme() {
-        let mut config = HttpClientConfig::default();
-        config.proxy.url = Some("socks5://proxy.example.com:1080".to_string());
-        let result = DatabricksHttpClient::new(config, default_retry_configs());
-        assert!(result.is_err());
-        let err_msg = format!("{:?}", result.unwrap_err());
-        assert!(err_msg.contains("http:// or https://"));
+    fn test_http_client_proxy_scheme_table() {
+        let cases = [
+            ("http://proxy.example.com:8080", true),
+            ("https://proxy.example.com:8443", true),
+            ("socks4://proxy.example.com:1080", true),
+            ("socks4a://proxy.example.com:1080", true),
+            ("socks5://proxy.example.com:1080", true),
+            ("socks5h://user:pass@proxy.example.com:1080", true),
+            ("socks://proxy.example.com:1080", false),
+            ("socks6://proxy.example.com:1080", false),
+            ("ftp://proxy.example.com:21", false),
+            ("SOCKS5://proxy.example.com:1080", false),
+        ];
+        for (url, accepted) in cases {
+            let mut config = HttpClientConfig::default();
+            config.proxy.url = Some(url.to_string());
+            match DatabricksHttpClient::new(config, default_retry_configs()) {
+                Ok(_) => assert!(accepted, "{url} must be rejected"),
+                Err(err) => {
+                    assert!(!accepted, "{url} must be accepted: {err}");
+                    assert_eq!(err.code, crate::kernel_error::ErrorCode::InvalidArgument);
+                    assert!(
+                        err.message.contains(
+                            "http://, https://, socks4://, socks4a://, socks5://, socks5h://"
+                        ),
+                        "{err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_proxy_url_errors_redact_userinfo() {
+        for url in [
+            "socks://alice:s3cret@proxy.example.com:1080",
+            "alice:s3cret@proxy.example.com:1080",
+            "socks5h://alice:s3cret@",
+            "socks5h://alice:pa/ss#s3cret@proxy.example.com:1080",
+            "alice:s3cret://x@proxy.example.com:1080",
+        ] {
+            let mut config = HttpClientConfig::default();
+            config.proxy.url = Some(url.to_string());
+            let err = DatabricksHttpClient::new(config, default_retry_configs()).unwrap_err();
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains("s3cret"), "{text}");
+            assert!(!text.contains("alice"), "{text}");
+            assert!(text.contains("***@"), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_redact_proxy_url() {
+        let cases = [
+            (
+                "socks5h://user:secret@proxy:1080",
+                "socks5h://***@proxy:1080",
+            ),
+            ("http://user@proxy:8080/", "http://***@proxy:8080/"),
+            ("http://proxy:8080", "http://proxy:8080"),
+            ("user:secret@proxy:1080", "***@proxy:1080"),
+            ("socks5://a:b@c@proxy:1080", "socks5://***@proxy:1080"),
+            // A `://` inside credentials without a scheme is not a scheme boundary.
+            ("user:pa://ss@proxy:1080", "***@proxy:1080"),
+            ("us er://x@proxy:1080", "***@proxy:1080"),
+            ("1x://x@proxy:1080", "***@proxy:1080"),
+            ("svn+ssh://u@proxy:1080", "svn+ssh://***@proxy:1080"),
+        ];
+        for (url, expected) in cases {
+            assert_eq!(redact_proxy_url(url), expected, "{url}");
+        }
     }
 
     #[test]
@@ -1648,6 +2089,8 @@ lGrv15pBcePj
             skip_hostname_verification: true,
             client_cert_pem: Some(b"cert-bytes".to_vec()),
             client_key_pem: Some(b"key-bytes".to_vec()),
+            check_certificate_revocation: Some(true),
+            accept_undetermined_certificate_revocation: Some(true),
         };
         let internal = TlsConfig::from_public(&public);
         assert_eq!(internal.allow_self_signed, Some(true));
@@ -1755,6 +2198,68 @@ lGrv15pBcePj
     }
 
     #[test]
+    #[cfg(feature = "tls-rustls")]
+    fn test_mtls_pem_without_unencrypted_private_key_identifies_required_format() {
+        let cert_key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["client.invalid".to_string()])
+            .unwrap()
+            .self_signed(&cert_key)
+            .unwrap();
+        let cert_pem = cert.pem().into_bytes();
+        let key_der = cert_key.serialize_der();
+        let encrypted_key_pem = pkcs8::PrivateKeyInfo::try_from(key_der.as_slice())
+            .unwrap()
+            .encrypt(&mut rsa::rand_core::OsRng, "mtls-test-passphrase")
+            .unwrap()
+            .to_pem("ENCRYPTED PRIVATE KEY", pkcs8::LineEnding::LF)
+            .unwrap();
+
+        for key_pem in [
+            cert_pem.clone(),
+            Vec::new(),
+            encrypted_key_pem.as_bytes().to_vec(),
+        ] {
+            let config = HttpClientConfig {
+                tls: TlsConfig {
+                    client_cert_pem: Some(cert_pem.clone()),
+                    client_key_pem: Some(key_pem),
+                    ..TlsConfig::default()
+                },
+                ..HttpClientConfig::default()
+            };
+            let err = DatabricksHttpClient::new(config, default_retry_configs()).unwrap_err();
+            assert_eq!(err.code, crate::kernel_error::ErrorCode::InvalidArgument);
+            assert!(
+                err.message.contains(
+                    "no unencrypted private key found in TlsConfig.client_key_pem \
+                     (expected PKCS#8, PKCS#1, or SEC1 PEM)"
+                ),
+                "unexpected missing-key diagnostic: {err}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tls-rustls")]
+    fn test_mtls_combined_cert_and_key_pem_is_accepted() {
+        let cert_key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["client.invalid".to_string()])
+            .unwrap()
+            .self_signed(&cert_key)
+            .unwrap();
+        let combined_pem = format!("{}{}", cert.pem(), cert_key.serialize_pem()).into_bytes();
+        let config = HttpClientConfig {
+            tls: TlsConfig {
+                client_cert_pem: Some(combined_pem.clone()),
+                client_key_pem: Some(combined_pem),
+                ..TlsConfig::default()
+            },
+            ..HttpClientConfig::default()
+        };
+        DatabricksHttpClient::new(config, default_retry_configs()).unwrap();
+    }
+
+    #[test]
     fn test_mtls_invalid_pem_is_rejected() {
         // Garbage cert+key bytes must fail the reqwest Identity parse
         // with an InvalidArgument, not panic. The PEM headers are
@@ -1776,9 +2281,29 @@ lGrv15pBcePj
     }
 
     #[test]
+    fn test_mtls_mismatched_cert_and_key_is_rejected() {
+        let cert_key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["client.invalid".to_string()])
+            .unwrap()
+            .self_signed(&cert_key)
+            .unwrap();
+        let other_key = rcgen::KeyPair::generate().unwrap();
+        let config = HttpClientConfig {
+            tls: TlsConfig {
+                client_cert_pem: Some(cert.pem().into_bytes()),
+                client_key_pem: Some(other_key.serialize_pem().into_bytes()),
+                ..TlsConfig::default()
+            },
+            ..HttpClientConfig::default()
+        };
+        let err = DatabricksHttpClient::new(config, default_retry_configs()).unwrap_err();
+        assert_eq!(err.code, crate::kernel_error::ErrorCode::InvalidArgument);
+    }
+
+    #[test]
     fn test_proxy_config_debug_redacts_password() {
         let config = ProxyConfig {
-            url: Some("http://proxy:8080".to_string()),
+            url: Some("socks5h://urluser:urlsecret@proxy:1080".to_string()),
             username: Some("user".to_string()),
             password: Some("secret123".to_string()),
             bypass_hosts: None,
@@ -1786,6 +2311,9 @@ lGrv15pBcePj
         let debug_output = format!("{:?}", config);
         assert!(debug_output.contains("[REDACTED]"));
         assert!(!debug_output.contains("secret123"));
+        assert!(debug_output.contains("socks5h://***@proxy:1080"));
+        assert!(!debug_output.contains("urlsecret"));
+        assert!(!debug_output.contains("urluser"));
     }
 
     // --- Retry integration tests (with wiremock) ---

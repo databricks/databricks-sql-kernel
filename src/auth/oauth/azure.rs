@@ -52,33 +52,26 @@ const AZURE_APP_IDS_BY_SUFFIX: &[(&str, &str)] = &[
     ),
 ];
 
-/// Reduce a workspace URL/host to its lowercase host authority (scheme and any
+/// Reduce a workspace URL/host to its lowercase host name (scheme, port and any
 /// path/query/fragment dropped, trailing dot trimmed), so a suffix test can't
 /// be fooled by the pattern appearing in the scheme or path (e.g.
-/// `adb-1.dev.azuredatabricks.net.example.com`).
-fn host_authority(host: &str) -> String {
-    let host = host.to_ascii_lowercase();
-    let authority = host
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(&host);
-    authority
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(authority)
-        .trim_end_matches('.')
-        .to_string()
+/// `adb-1.dev.azuredatabricks.net.example.com`) and still matches a host with
+/// a port.
+fn host_name(host: &str) -> String {
+    super::federation::host_of(host)
+        .map(|name| name.trim_end_matches('.').to_owned())
+        .unwrap_or_default()
 }
 
 /// The effective Azure Databricks resource app id for `host` (the resource in
 /// the M2M `.default` scope). Falls back to [`AZURE_DATABRICKS_APP_ID`] (prod)
 /// for commercial prod and sovereign hosts.
 pub(crate) fn effective_app_id(host: &str) -> &'static str {
-    let authority = host_authority(host);
+    let name = host_name(host);
     for (suffix, app_id) in AZURE_APP_IDS_BY_SUFFIX {
         // Match the host suffix, not a substring: a host that merely embeds the
         // pattern (e.g. `adb-1.dev.azuredatabricks.net.example.com`) is not dev/staging.
-        if authority.ends_with(suffix) {
+        if name.ends_with(suffix) {
             return app_id;
         }
     }
@@ -403,6 +396,11 @@ mod tests {
         assert_eq!(
             effective_app_id("https://adb-1.staging.azuredatabricks.net"),
             "4a67d088-db5c-48f1-9ff2-0aace800ae68"
+        );
+        // A port (e.g. from a custom connection port) does not hide the suffix.
+        assert_eq!(
+            effective_app_id("https://adb-1.dev.azuredatabricks.net:8443"),
+            "62a912ac-b58e-4c1d-89ea-b2dbfc7358fc"
         );
         // Sovereign / unknown → prod app id fallback.
         assert_eq!(

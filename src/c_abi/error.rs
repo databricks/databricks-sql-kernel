@@ -62,6 +62,9 @@ struct LastError {
     http_status: u16,
     retryable: bool,
     query_id: Option<CString>,
+    error_code: Option<CString>,
+    local_os_error: i32,
+    local_path: Option<CString>,
 }
 
 thread_local! {
@@ -150,6 +153,7 @@ pub(crate) fn store_error(err: Error) {
             message.push_str("error_code=");
             message.push_str(ec);
         }
+        let local = err.local_error.as_deref();
         *last = LastError {
             code: Some(err.code),
             message: Some(to_cstring_lossy(&message)),
@@ -158,8 +162,42 @@ pub(crate) fn store_error(err: Error) {
             http_status: err.http_status.unwrap_or(0),
             retryable: err.retryable,
             query_id: err.query_id.as_deref().map(to_cstring_lossy),
+            error_code: err.error_code.as_deref().map(to_cstring_lossy),
+            local_os_error: local.and_then(|local| local.raw_os_error).unwrap_or(0),
+            local_path: local.map(|local| to_cstring_lossy(&local.path)),
         };
     });
+}
+
+/// The last error's string code, such as `VOLUME_PATH_NOT_ALLOWED`, or NULL.
+/// Valid until the next call that clears the error.
+#[no_mangle]
+pub extern "C" fn kernel_get_last_error_code() -> *const c_char {
+    LAST_ERROR.with(|cell| {
+        cell.borrow()
+            .error_code
+            .as_ref()
+            .map_or(std::ptr::null(), |code| code.as_ptr())
+    })
+}
+
+/// The OS error number behind the last local file error (errno, or a Windows
+/// error code on Windows), or zero.
+#[no_mangle]
+pub extern "C" fn kernel_get_last_error_local_os_error() -> i32 {
+    LAST_ERROR.with(|cell| cell.borrow().local_os_error)
+}
+
+/// The local path of the last local file error, or NULL. Valid until the next
+/// call that clears the error.
+#[no_mangle]
+pub extern "C" fn kernel_get_last_error_local_path() -> *const c_char {
+    LAST_ERROR.with(|cell| {
+        cell.borrow()
+            .local_path
+            .as_ref()
+            .map_or(std::ptr::null(), |path| path.as_ptr())
+    })
 }
 
 /// Crate-internal: clear the thread-local last-error buffer. Called at
@@ -191,6 +229,30 @@ pub(crate) fn store_invalid_arg(msg: &str) -> KernelStatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_error_exposes_error_code_and_local_file_details() {
+        store_error(
+            Error::not_found()
+                .with_error_code("VOLUME_LOCAL_FILE_ERROR")
+                .with_local_error(crate::LocalFileError::new(
+                    Some(2),
+                    std::io::ErrorKind::NotFound,
+                    "local-file",
+                )),
+        );
+        let text = |ptr| unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap();
+        assert_eq!(
+            text(kernel_get_last_error_code()),
+            "VOLUME_LOCAL_FILE_ERROR"
+        );
+        assert_eq!(kernel_get_last_error_local_os_error(), 2);
+        assert_eq!(text(kernel_get_last_error_local_path()), "local-file");
+        clear_error();
+        assert!(kernel_get_last_error_code().is_null());
+        assert_eq!(kernel_get_last_error_local_os_error(), 0);
+        assert!(kernel_get_last_error_local_path().is_null());
+    }
 
     /// Helper: read the thread-local error into a `KernelError` and run
     /// `f` with the borrowed C strings still alive.

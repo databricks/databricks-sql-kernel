@@ -54,6 +54,8 @@ pub mod statement;
 use std::ffi::{c_char, c_void};
 use std::sync::OnceLock;
 
+use crate::auth::call_context::TASK_CALL_CONTEXT;
+
 /// Host callback invoked for one kernel log record.
 ///
 /// The message contains the rendered event text and fields recorded directly
@@ -62,7 +64,8 @@ use std::sync::OnceLock;
 /// synchronous on the emitting thread, and callbacks may run concurrently on
 /// multiple kernel threads. Consumers must return promptly, copy any strings
 /// they retain, and synchronize their sink. A consumer that needs asynchronous
-/// delivery can enqueue its own owned record before returning.
+/// delivery can enqueue its own owned record before returning. Kernel threads
+/// run with SIGPIPE blocked, and callbacks must not unblock it.
 pub type KernelLogCallback = unsafe extern "C" fn(
     level: *const c_char,
     target: *const c_char,
@@ -81,10 +84,26 @@ pub type KernelLogCallback = unsafe extern "C" fn(
 /// process (matches the migration-plan §5.2 contract).
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
+thread_local! {
+    static CALL_CONTEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Set an opaque ID for kernel calls on this OS thread that can authenticate
+/// or start result work, including `kernel_result_stream_try_next_batch`.
+/// Only callbacks registered with `kernel_session_config_set_auth_external_with_context`
+/// receive the ID. Zero means no caller. The host must reset it to zero after
+/// the call and keep all three operations on the same OS thread.
+#[no_mangle]
+pub extern "C" fn kernel_set_call_context(id: u64) {
+    CALL_CONTEXT.set(id);
+}
+
 // The kernel-owned worker stack floor lives in `crate::util::runtime` as a
 // single source of truth shared with the telemetry runtime; see that module
 // for the floor-not-cap semantics and the #326 / #328 history.
-use crate::util::runtime::{ambient_rust_min_stack, runtime_thread_stack_size};
+use crate::util::runtime::{
+    ambient_rust_min_stack, block_sigpipe_on_current_thread, runtime_thread_stack_size,
+};
 
 /// Fetch (initialising on first use) the process-wide C-ABI runtime.
 ///
@@ -107,6 +126,7 @@ pub(crate) fn runtime() -> crate::kernel_error::Result<&'static tokio::runtime::
         .enable_all()
         .thread_name("kernel-c-abi")
         .thread_stack_size(runtime_thread_stack_size(ambient_rust_min_stack()))
+        .on_thread_start(block_sigpipe_on_current_thread)
         .build()
         .map_err(|e| {
             crate::kernel_error::Error::internal()
@@ -224,6 +244,7 @@ where
 {
     use futures::future::FutureExt as _;
 
+    let call_context = CALL_CONTEXT.get();
     error::clear_error();
     // Reject reentrancy explicitly: a consumer that invokes a `kernel_*`
     // entry point from a thread already running inside a Tokio runtime would
@@ -274,7 +295,9 @@ where
         std::sync::mpsc::sync_channel::<Result<crate::kernel_error::Result<T>, PanicPayload>>(1);
     let future = fut_builder();
     let task = async move {
-        let outcome = std::panic::AssertUnwindSafe(future).catch_unwind().await;
+        let outcome = std::panic::AssertUnwindSafe(TASK_CALL_CONTEXT.scope(call_context, future))
+            .catch_unwind()
+            .await;
         // `future` (and any borrows it held) is fully dropped by the time
         // `.catch_unwind().await` resolves, i.e. before we signal completion.
         let _ = tx.send(outcome);
@@ -434,6 +457,20 @@ impl From<crate::kernel_error::ErrorCode> for KernelStatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::call_context::{current_call_context, without_call_context};
+
+    #[test]
+    fn cleanup_context_is_zero_and_restores_the_caller() {
+        kernel_set_call_context(91);
+        let result = block_on_ffi(|| async {
+            let before = current_call_context();
+            let cleanup = without_call_context(async { current_call_context() }).await;
+            let after = current_call_context();
+            Ok((before, cleanup, after))
+        });
+        kernel_set_call_context(0);
+        assert_eq!(result.unwrap(), (91, 0, 91));
+    }
 
     const SMALL_STACK_CHILD: &str = "DATABRICKS_KERNEL_SMALL_STACK_CHILD";
 
@@ -484,10 +521,9 @@ mod tests {
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
                 block_on_ffi(|| async {
-                    reqwest::Client::builder().build().map_err(|e| {
-                        crate::kernel_error::Error::internal()
-                            .message(format!("failed to build HTTP client: {e}"))
-                    })?;
+                    crate::client::http::DatabricksHttpClient::with_default_retry(
+                        crate::client::http::HttpClientConfig::default(),
+                    )?;
                     Ok(())
                 })
                 .expect("HTTP client builds on a C-ABI runtime worker");
@@ -556,5 +592,76 @@ mod tests {
              on the caller thread), so no runtime-context TLS is registered on a foreign \
              caller thread — see #276",
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn c_abi_runtime_threads_block_sigpipe() {
+        let rt = runtime().expect("C-ABI runtime");
+        crate::util::runtime::assert_runtime_threads_block_sigpipe(rt.handle());
+    }
+
+    #[cfg(target_os = "linux")]
+    const SIGPIPE_CHILD: &str = "DATABRICKS_KERNEL_SIGPIPE_CHILD";
+
+    /// With SIGPIPE at its default action, as in a Go host, a write after a peer
+    /// reset on a C-ABI worker must fail with EPIPE instead of killing the process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn c_abi_write_after_peer_reset_returns_epipe() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "c_abi::tests::c_abi_write_after_peer_reset_child",
+                "--nocapture",
+            ])
+            .env(SIGPIPE_CHILD, "1")
+            .output()
+            .expect("launch SIGPIPE subprocess");
+
+        // "1 passed" guards against the filter matching nothing.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "write after peer reset failed (status {}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            stdout,
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn c_abi_write_after_peer_reset_child() {
+        if std::env::var_os(SIGPIPE_CHILD).is_none() {
+            return;
+        }
+        // SAFETY: sets the process-wide default action; no handler is involved.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        let kind = block_on_ffi(write_after_peer_reset).expect("C-ABI probe");
+        assert_eq!(kind, std::io::ErrorKind::BrokenPipe);
+    }
+
+    /// Reads ECONNRESET from a peer that reset the connection, then writes with
+    /// `write_vectored` (a plain `writev`) and returns the write's error kind.
+    #[cfg(target_os = "linux")]
+    #[allow(deprecated)] // `set_linger`: a zero linger resets on close without blocking
+    async fn write_after_peer_reset() -> crate::kernel_error::Result<std::io::ErrorKind> {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        peer.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(peer);
+
+        let read = client.read(&mut [0u8; 1]).await.unwrap_err();
+        assert_eq!(read.kind(), std::io::ErrorKind::ConnectionReset);
+        let bufs = [std::io::IoSlice::new(b"x")];
+        let write = client.write_vectored(&bufs).await.unwrap_err();
+        Ok(write.kind())
     }
 }

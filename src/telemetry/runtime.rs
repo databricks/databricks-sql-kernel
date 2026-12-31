@@ -43,13 +43,16 @@ impl TelemetryRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_config(
         config: &TelemetryConfig,
         connection: &ConnectionConfig,
         auth: &AuthConfig,
+        tls: &crate::config::TlsConfig,
         system_configuration: Option<DriverSystemConfiguration>,
         http_client: Arc<DatabricksHttpClient>,
         session_id: String,
+        proxy_relay: bool,
     ) -> Self {
         if !valid_config(config) {
             return Self::disabled();
@@ -63,12 +66,21 @@ impl TelemetryRuntime {
                 .and_then(|org_id| org_id.parse::<i64>().ok())
                 .unwrap_or_default(),
             system_configuration: build_system_configuration(system_configuration),
-            connection_params: build_connection_params(connection, auth),
+            connection_params: build_connection_params(connection, auth, tls),
             auth_type: auth_type(auth),
         });
-        let (exporter, bypass_cache) = exporter_for_config(config, connection, http_client);
-        let Some(lease) = TelemetryClientManager::global().get_or_create(
+        let cache_key = session_cache_key(
             &connection.host,
+            http_client.revocation(),
+            proxy_relay.then_some(session.session_id.as_str()),
+        );
+        // The process-global breaker map never evicts, so the breaker stays keyed by host and
+        // revocation mode, not by a relayed session's own cache key.
+        let breaker_key = telemetry_cache_key(&connection.host, http_client.revocation());
+        let (exporter, bypass_cache) =
+            exporter_for_config(config, connection, http_client, &breaker_key);
+        let Some(lease) = TelemetryClientManager::global().get_or_create(
+            &cache_key,
             config,
             exporter,
             bypass_cache,
@@ -324,7 +336,10 @@ fn exporter_for_config(
     config: &TelemetryConfig,
     connection: &ConnectionConfig,
     http_client: Arc<DatabricksHttpClient>,
+    breaker_key: &str,
 ) -> (Arc<dyn TelemetryExporter>, bool) {
+    // `breaker_key` is the host plus the revocation mode, so sessions with different revocation
+    // modes to one host get separate breakers.
     #[cfg(test)]
     {
         if let Some(exporter) = config.exporter.clone() {
@@ -333,7 +348,7 @@ fn exporter_for_config(
             // capturing exporters, and cache reuse would route events to the
             // exporter from whichever test created the host client first.
             return (
-                maybe_wrap_exporter(&connection.host, config, exporter),
+                maybe_wrap_exporter(&connection.host, breaker_key, config, exporter),
                 true,
             );
         }
@@ -342,6 +357,7 @@ fn exporter_for_config(
     (
         maybe_wrap_exporter(
             &connection.host,
+            breaker_key,
             config,
             Arc::new(DatabricksTelemetryExporter::new(
                 &connection.host,
@@ -351,6 +367,38 @@ fn exporter_for_config(
         ),
         false,
     )
+}
+
+/// The per-host telemetry client cache key. A cached client holds the HTTP client of the
+/// session that created it, so the revocation mode is part of the key: sessions to one host
+/// with different revocation settings must not share a client.
+///
+/// Limit: the key covers the host and the effective revocation mode only. Sessions to one host
+/// with different custom CA, self-signed, mTLS or proxy settings still share a telemetry client,
+/// as they did before revocation was added. Per-session isolation is a follow-up.
+pub(super) fn telemetry_cache_key(host: &str, revocation: Option<bool>) -> String {
+    let mode = match revocation {
+        None => "off",
+        Some(false) => "strict",
+        Some(true) => "accept_undetermined",
+    };
+    format!("{host}|revocation={mode}")
+}
+
+/// The cache key of a session's telemetry client. A Negotiate session's HTTP
+/// client goes through its own proxy relay, which stops when that session
+/// is dropped, so its telemetry client is keyed by `relayed_session_id` and
+/// never shared with another session.
+fn session_cache_key(
+    host: &str,
+    revocation: Option<bool>,
+    relayed_session_id: Option<&str>,
+) -> String {
+    let key = telemetry_cache_key(host, revocation);
+    match relayed_session_id {
+        Some(session_id) => format!("{key}|proxy_relay_session={session_id}"),
+        None => key,
+    }
 }
 
 fn build_system_configuration(
@@ -400,16 +448,22 @@ fn merge_system_configuration(
     }
 }
 
+/// Connection parameters for telemetry. The revocation fields carry the session's configured
+/// values, as JDBC reports them, and are unset when the session did not set them.
 fn build_connection_params(
     connection: &ConnectionConfig,
     auth: &AuthConfig,
+    tls: &crate::config::TlsConfig,
 ) -> DriverConnectionParameters {
     DriverConnectionParameters {
+        check_certificate_revocation: tls.check_certificate_revocation,
+        accept_undetermined_certificate_revocation: tls.accept_undetermined_certificate_revocation,
         http_path: Some(format!("/sql/1.0/warehouses/{}", connection.warehouse_id)),
         mode: Some(DriverMode::Sea),
         host_info: Some(HostDetails {
             host_url: Some(connection.host.clone()),
-            port: None,
+            // Only a port the caller applied explicitly via `with_port` (it may equal the default).
+            port: connection.applied_port.map(i32::from),
             proxy_auth_type: None,
         }),
         auth_mech: Some(auth_mech(auth)),
@@ -429,7 +483,7 @@ fn auth_type(auth: &AuthConfig) -> String {
         AuthConfig::OAuthU2M { .. } => "oauth-u2m",
         AuthConfig::AzureServicePrincipal { .. } => "azure-sp-m2m",
         AuthConfig::OAuthFederation { .. } => "oauth-federation",
-        AuthConfig::External(_) => "external",
+        AuthConfig::External(_) | AuthConfig::ExternalFederation { .. } => "external",
     }
     .to_string()
 }
@@ -442,7 +496,7 @@ fn auth_mech(auth: &AuthConfig) -> DriverAuthMech {
         | AuthConfig::OAuthU2M { .. }
         | AuthConfig::AzureServicePrincipal { .. }
         | AuthConfig::OAuthFederation { .. } => DriverAuthMech::Oauth,
-        AuthConfig::External(_) => DriverAuthMech::Other,
+        AuthConfig::External(_) | AuthConfig::ExternalFederation { .. } => DriverAuthMech::Other,
     }
 }
 
@@ -453,7 +507,9 @@ fn auth_flow(auth: &AuthConfig) -> Option<DriverAuthFlow> {
         | AuthConfig::OAuthM2MPrivateKey { .. }
         | AuthConfig::AzureServicePrincipal { .. } => Some(DriverAuthFlow::ClientCredentials),
         AuthConfig::OAuthU2M { .. } => Some(DriverAuthFlow::BrowserBasedAuthentication),
-        AuthConfig::OAuthFederation { .. } | AuthConfig::External(_) => None,
+        AuthConfig::OAuthFederation { .. }
+        | AuthConfig::External(_)
+        | AuthConfig::ExternalFederation { .. } => None,
     }
 }
 
@@ -471,6 +527,44 @@ fn duration_millis(duration: Duration) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_params_report_the_configured_revocation_values() {
+        let connection = ConnectionConfig::new("https://example.cloud.databricks.com", "wh");
+        let auth = AuthConfig::Pat {
+            token: "dapi-test".into(),
+            identity_federation_client_id: None,
+        };
+
+        let set = crate::config::TlsConfig {
+            check_certificate_revocation: Some(true),
+            accept_undetermined_certificate_revocation: Some(false),
+            ..Default::default()
+        };
+        let params = build_connection_params(&connection, &auth, &set);
+        assert_eq!(params.check_certificate_revocation, Some(true));
+        assert_eq!(
+            params.accept_undetermined_certificate_revocation,
+            Some(false)
+        );
+
+        let unset = crate::config::TlsConfig::default();
+        let params = build_connection_params(&connection, &auth, &unset);
+        assert_eq!(params.check_certificate_revocation, None);
+        assert_eq!(params.accept_undetermined_certificate_revocation, None);
+    }
+
+    #[test]
+    fn relayed_sessions_get_their_own_telemetry_client() {
+        let plain = session_cache_key("example.com", None, None);
+        assert_eq!(plain, telemetry_cache_key("example.com", None));
+        let relayed = session_cache_key("example.com", None, Some("sess-1"));
+        assert_ne!(relayed, plain);
+        assert_ne!(
+            relayed,
+            session_cache_key("example.com", None, Some("sess-2"))
+        );
+    }
 
     #[test]
     fn pat_auth_has_no_driver_auth_flow() {
@@ -507,6 +601,37 @@ mod tests {
             auth_flow(&u2m),
             Some(DriverAuthFlow::BrowserBasedAuthentication)
         );
+    }
+
+    #[test]
+    fn connection_params_report_only_an_applied_port() {
+        let pat = AuthConfig::Pat {
+            token: "dapi-token".to_string(),
+            identity_federation_client_id: None,
+        };
+        let tls = crate::config::TlsConfig::default();
+
+        // No port applied: host_info.port stays absent, as before.
+        let unset = ConnectionConfig::new("https://h", "abc")
+            .with_port(0)
+            .expect("noop");
+        assert_eq!(
+            build_connection_params(&unset, &pat, &tls)
+                .host_info
+                .unwrap()
+                .port,
+            None
+        );
+
+        // A port applied via with_port is reported as the effective port.
+        let folded = ConnectionConfig::new("https://h", "abc")
+            .with_port(8443)
+            .expect("fold");
+        let info = build_connection_params(&folded, &pat, &tls)
+            .host_info
+            .unwrap();
+        assert_eq!(info.port, Some(8443));
+        assert_eq!(info.host_url.as_deref(), Some("https://h:8443"));
     }
 
     #[test]

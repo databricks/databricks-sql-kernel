@@ -247,9 +247,12 @@ impl RetryStrategy {
 
     /// Whether the given network/client error is retryable.
     pub fn is_retryable_error(&self, error: &reqwest::Error) -> bool {
-        // Certificate verification and permanent DNS failures cannot recover
-        // through retry, even though reqwest reports them as connect errors.
-        if is_certificate_verification_failure(error) || is_permanent_dns_resolution_failure(error)
+        // Certificate verification, permanent DNS and proxy authentication
+        // (SOCKS or a proxy 407) failures cannot recover through retry, even
+        // though reqwest reports them as connect errors.
+        if is_certificate_verification_failure(error)
+            || is_permanent_dns_resolution_failure(error)
+            || is_proxy_authentication_failure(error)
         {
             return false;
         }
@@ -420,6 +423,38 @@ fn error_chain_indicates_permanent_dns_failure(error: &(dyn std::error::Error + 
     false
 }
 
+/// Whether a SOCKS5 proxy rejected the client's authentication. Resending the
+/// same credentials cannot succeed and may count toward a proxy's lockout.
+/// hyper-util's SOCKS error types are private, so this matches the fixed
+/// `Display` text of its authentication errors in the source chain.
+pub(crate) fn is_socks_authentication_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    super::error_chain(error).any(|error| {
+        matches!(
+            error.to_string().strip_prefix("SOCKS error: "),
+            Some(
+                "credentials not accepted"
+                    | "server does not support user/pass authentication"
+                    | "server implements authentication incorrectly"
+            )
+        )
+    })
+}
+
+/// Whether the proxy answered `CONNECT` with 407. Resending cannot succeed
+/// with the same credentials, and a Negotiate relay already created a fresh
+/// token for that `CONNECT`.
+pub(crate) fn is_proxy_auth_required(error: &(dyn std::error::Error + 'static)) -> bool {
+    // hyper-util's `TunnelError::ProxyAuthRequired` is private; reqwest
+    // reports it as "tunnel error: proxy authorization required".
+    super::error_chain(error).any(|e| e.to_string().ends_with("proxy authorization required"))
+}
+
+/// Proxy authentication failures that retry cannot fix: SOCKS
+/// authentication and a proxy 407.
+pub(crate) fn is_proxy_authentication_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    is_socks_authentication_failure(error) || is_proxy_auth_required(error)
+}
+
 // --- Backoff Calculator ---
 
 /// Calculate the backoff duration for a retry attempt.
@@ -497,6 +532,10 @@ mod tests {
             rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
             rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName),
             rustls::Error::InvalidCertificate(rustls::CertificateError::Expired),
+            // What the Windows revocation verifier returns for a revoked or, in strict mode,
+            // undetermined status: both are permanent and never retried.
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownRevocationStatus),
             rustls::Error::NoCertificatesPresented,
         ] {
             let error = std::io::Error::other(std::io::Error::other(error));
@@ -705,6 +744,46 @@ mod tests {
             std::io::Error::from_raw_os_error(-2146893019),
         ] {
             assert!(!is_certificate_verification_failure(&error));
+        }
+    }
+
+    #[test]
+    fn socks_authentication_failures_are_detected_in_the_chain() {
+        #[derive(Debug)]
+        struct Wrapped(std::io::Error);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("error connecting to socks proxy")
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        for (cause, permanent) in [
+            ("SOCKS error: credentials not accepted", true),
+            (
+                "SOCKS error: server does not support user/pass authentication",
+                true,
+            ),
+            (
+                "SOCKS error: server implements authentication incorrectly",
+                true,
+            ),
+            ("SOCKS error: io error during SOCKS handshake", false),
+            ("SOCKS error: failed to create underlying connection", false),
+            ("credentials not accepted", false),
+            ("tunnel error: proxy authorization required", true),
+            ("tunnel error: unsuccessful", false),
+        ] {
+            let error = Wrapped(std::io::Error::other(cause));
+            // The predicate `is_retryable_error` and `execute_impl` use.
+            assert_eq!(
+                is_proxy_authentication_failure(&error),
+                permanent,
+                "{cause}"
+            );
         }
     }
 

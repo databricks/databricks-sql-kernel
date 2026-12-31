@@ -28,6 +28,7 @@ pub(crate) const WAREHOUSE_ID: &str = "adbc.databricks.warehouse_id";
 pub(crate) const ACCESS_TOKEN: &str = "adbc.databricks.auth.token";
 pub(crate) const CATALOG: &str = "adbc.databricks.catalog";
 pub(crate) const SCHEMA: &str = "adbc.databricks.schema";
+pub(crate) const IGNORE_TRANSACTIONS: &str = "adbc.databricks.ignore_transactions";
 pub(crate) const USER_AGENT_ENTRY: &str = "adbc.databricks.user_agent_entry";
 const USER_AGENT_ENTRY_ALIAS: &str = "adbc.spark.user_agent_entry";
 const AUTH_TYPE: &str = "adbc.databricks.auth.type";
@@ -63,6 +64,8 @@ const GEOSPATIAL_REPRESENTATION: &str = "adbc.databricks.geospatial.result_repre
 const ENABLE_GEOSPATIAL: &str = "adbc.databricks.enable_geospatial_support";
 const CLOUDFETCH_MAX_CHUNKS_IN_MEMORY: &str = "adbc.databricks.cloudfetch.max_chunks_in_memory";
 const CLOUDFETCH_ENABLED: &str = "adbc.databricks.cloudfetch.enabled";
+const ENABLE_QUERY_RESULT_LZ4_COMPRESSION: &str =
+    "adbc.databricks.enable_query_result_lz4_compression";
 const PROTOCOL: &str = "adbc.databricks.protocol";
 pub(crate) const ESCAPE_CATALOG_NAME: &str = "adbc.databricks.metadata.escape_catalog_name";
 
@@ -186,6 +189,7 @@ pub(crate) struct DatabaseConfig {
     session_conf: HashMap<String, String>,
     query_tags: Option<String>,
     escape_catalog_name: Option<bool>,
+    ignore_transactions: Option<bool>,
     geospatial: Preferred<kernel::GeospatialResultRepresentation>,
 }
 
@@ -242,6 +246,7 @@ pub(crate) struct ResolvedConfig {
     pub(crate) result: kernel::ResultConfig,
     pub(crate) session_conf: HashMap<String, String>,
     pub(crate) escape_catalog_name: bool,
+    pub(crate) ignore_transactions: bool,
     pub(crate) geospatial: kernel::GeospatialResultRepresentation,
 }
 
@@ -352,6 +357,7 @@ impl DatabaseConfig {
             }
             QUERY_TAGS => self.query_tags = Some(string_value(value, key)?),
             ESCAPE_CATALOG_NAME => self.escape_catalog_name = Some(boolean_compat(value, key)?),
+            IGNORE_TRANSACTIONS => self.ignore_transactions = Some(boolean(value, key)?),
             ENABLE_COMPLEX_DATATYPE_SUPPORT => {
                 self.result.complex_types_as_json = !boolean(value, key)?
             }
@@ -371,6 +377,9 @@ impl DatabaseConfig {
             }
             CLOUDFETCH_ENABLED | "databricks.cloudfetch.enabled" => {
                 self.result.cloudfetch_enabled = boolean_compat(value, key)?
+            }
+            ENABLE_QUERY_RESULT_LZ4_COMPRESSION => {
+                self.result.lz4_compression_enabled = boolean_compat(value, key)?
             }
             PROTOCOL => {
                 let protocol = string_value(value, key)?;
@@ -543,6 +552,7 @@ impl DatabaseConfig {
                     _ => "unknown".to_string(),
                 }),
                 ESCAPE_CATALOG_NAME => Some(self.escape_catalog_name.unwrap_or(true).to_string()),
+                IGNORE_TRANSACTIONS => Some(self.ignore_transactions.unwrap_or(true).to_string()),
                 _ => None,
             }
         };
@@ -610,6 +620,7 @@ impl DatabaseConfig {
             result: self.result.clone(),
             session_conf,
             escape_catalog_name: self.escape_catalog_name.unwrap_or(true),
+            ignore_transactions: self.ignore_transactions.unwrap_or(true),
             geospatial: self.geospatial.get().copied().unwrap_or_default(),
         })
     }
@@ -640,9 +651,13 @@ impl DatabaseConfig {
             ));
         }
         if let Some(url) = &self.proxy.url {
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            const SCHEMES: [&str; 6] = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+            if !url
+                .split_once("://")
+                .is_some_and(|(scheme, _)| SCHEMES.contains(&scheme))
+            {
                 return Err(adbc_error(
-                    "proxy URL must use http or https",
+                    "proxy URL must use http, https, socks4, socks4a, socks5 or socks5h",
                     Status::InvalidArguments,
                 ));
             }
@@ -1216,6 +1231,24 @@ mod tests {
     }
 
     #[test]
+    fn transaction_policy_defaults_true_and_requires_a_boolean() {
+        let mut config = DatabaseConfig::default();
+        assert_eq!(config.get_string(IGNORE_TRANSACTIONS).unwrap(), "true");
+        set(&mut config, IGNORE_TRANSACTIONS, false);
+        assert_eq!(config.get_string(IGNORE_TRANSACTIONS).unwrap(), "false");
+        for invalid in ["invalid".into(), 1_i64.into()] {
+            assert_eq!(
+                config
+                    .set_option(IGNORE_TRANSACTIONS, invalid)
+                    .unwrap_err()
+                    .status,
+                Status::InvalidArguments
+            );
+            assert_eq!(config.get_string(IGNORE_TRANSACTIONS).unwrap(), "false");
+        }
+    }
+
+    #[test]
     fn cloudfetch_max_chunks_option_configures_kernel_result_buffering() {
         let mut config = DatabaseConfig::default();
         set(&mut config, CLOUDFETCH_MAX_CHUNKS_IN_MEMORY, "8");
@@ -1242,6 +1275,28 @@ mod tests {
 
         set(&mut config, "databricks.cloudfetch.enabled", "true");
         assert!(config.result.cloudfetch_enabled);
+    }
+
+    #[test]
+    fn lz4_compression_option_configures_kernel_result_codec() {
+        let mut config = DatabaseConfig::default();
+        assert!(config.result.lz4_compression_enabled);
+
+        let key = ENABLE_QUERY_RESULT_LZ4_COMPRESSION;
+        for (value, expected) in [
+            ("false".into(), false),
+            ("true".into(), true),
+            (OptionValue::Int(0), false),
+            (OptionValue::Int(1), true),
+        ] {
+            config.set_option(key, value).unwrap();
+            assert_eq!(config.result.lz4_compression_enabled, expected);
+        }
+        for value in ["bogus".into(), OptionValue::Int(2)] {
+            let error = config.set_option(key, value).unwrap_err();
+            assert_eq!(error.status, Status::InvalidArguments);
+            assert!(config.result.lz4_compression_enabled);
+        }
     }
 
     #[test]
@@ -1368,6 +1423,35 @@ mod tests {
             "https://proxy.example.com:8443/path@segment",
         );
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn proxy_url_accepts_http_and_socks_schemes() {
+        for (url, accepted) in [
+            ("http://proxy.example.com:8080", true),
+            ("https://proxy.example.com:8443", true),
+            ("socks4://proxy.example.com:1080", true),
+            ("socks4a://proxy.example.com:1080", true),
+            ("socks5://proxy.example.com:1080", true),
+            ("socks5h://proxy.example.com:1080", true),
+            ("socks://proxy.example.com:1080", false),
+            ("SOCKS5://proxy.example.com:1080", false),
+            ("ftp://proxy.example.com:21", false),
+            ("proxy.example.com:1080", false),
+            // SOCKS credentials still go through the username/password options.
+            ("socks5h://user:secret@proxy.example.com:1080", false),
+        ] {
+            let mut config = DatabaseConfig::default();
+            set(&mut config, "adbc.databricks.proxy.url", url);
+            match config.validate() {
+                Ok(_) => assert!(accepted, "{url} must be rejected"),
+                Err(error) => {
+                    assert!(!accepted, "{url} must be accepted: {}", error.message);
+                    assert_eq!(error.status, Status::InvalidArguments, "{url}");
+                    assert!(!error.message.contains("secret"), "{url}");
+                }
+            }
+        }
     }
 
     #[test]

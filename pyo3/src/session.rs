@@ -20,16 +20,22 @@
 //! they `block_on` the same pool without keeping the `Session`
 //! pyclass alive longer than the user keeps a reference.
 
-use crate::auth::{build_auth_config, OAuthParams};
+use crate::auth::{
+    build_auth_config, build_external_auth_config, owned_callable, OAuthParams, ProviderLink,
+};
 use crate::executed_async::ExecutedAsyncStatement;
 use crate::metadata::Metadata;
 use crate::runtime::KernelRuntime;
 use crate::statement::Statement;
-use databricks_sql_kernel::{GeospatialResultRepresentation, Session as KSession};
+use databricks_sql_kernel::config::{port_from_value, PortValue};
+use databricks_sql_kernel::{
+    ConnectionConfig, GeospatialResultRepresentation, Session as KSession,
+};
 use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyInt};
+use pyo3::{PyTraverseError, PyVisit};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::runtime::Builder;
 
 /// Python-facing session handle.
 ///
@@ -45,6 +51,9 @@ pub(crate) struct Session {
     /// `None` after `close()`. Methods return a clean Python error
     /// rather than panicking on a closed session.
     inner: Option<SessionInner>,
+    /// `auth_type="external"` only: the GC-visible link to the
+    /// `header_provider` callable, cloned into every child handle.
+    header_provider: ProviderLink,
 }
 
 pub(crate) struct SessionInner {
@@ -143,6 +152,34 @@ fn build_telemetry_config(
     Ok(telemetry)
 }
 
+/// Validate the optional `port` argument with the kernel's [`port_from_value`],
+/// which holds the rules. Only Python's types are mapped here: `None` is unset,
+/// an `int` is an integer, and anything else (including `bool`, an `int`
+/// subclass) is unsupported. A bad port raises `ValueError`, like this
+/// binding's other argument checks, with the kernel's message.
+fn parse_port(port: Option<Bound<'_, PyAny>>) -> PyResult<u16> {
+    let value = port.filter(|obj| !obj.is_none()).map(|obj| {
+        if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
+            PortValue::Unsupported
+        } else {
+            obj.extract::<i64>()
+                .map_or(PortValue::Unsupported, PortValue::Integer)
+        }
+    });
+    port_from_value(value).map_err(|err| pyo3::exceptions::PyValueError::new_err(err.message))
+}
+
+/// Build the kernel connection from `host`, `http_path` and the validated
+/// port. Port `0` leaves the host unchanged; a bad host/port combination is
+/// the kernel's `InvalidArgument`.
+fn connection_config(
+    host: String,
+    http_path: &str,
+    port: u16,
+) -> Result<ConnectionConfig, databricks_sql_kernel::Error> {
+    ConnectionConfig::from_http_path(host, http_path)?.with_port(port)
+}
+
 fn geospatial_result_representation(enabled: bool) -> GeospatialResultRepresentation {
     if enabled {
         GeospatialResultRepresentation::Binary
@@ -229,6 +266,77 @@ fn build_http_config(
     Ok(Some(http))
 }
 
+/// Explicit proxy from the `proxy_*` kwargs; `None` keeps the kernel's
+/// environment-variable proxy behaviour. `proxy_negotiate_token` is a
+/// zero-argument callable returning one raw SPNEGO/Kerberos token
+/// (`bytes`) for the proxy. The kernel calls it from a worker thread for
+/// every new proxy connection, possibly concurrently. If it raises or
+/// returns no token, that connection fails. The returned link
+/// keeps the callable visible to the cycle collector.
+fn build_proxy_config(
+    url: Option<String>,
+    bypass_hosts: Option<String>,
+    negotiate_token: Option<Py<PyAny>>,
+) -> PyResult<(Option<databricks_sql_kernel::ProxyConfig>, ProviderLink)> {
+    // The kernel ignores a bypass list without a proxy URL, so reject it here
+    // rather than drop it silently.
+    if url.is_none() && bypass_hosts.is_some() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "proxy_bypass_hosts requires proxy_url: without a proxy URL the bypass list is ignored",
+        ));
+    }
+    if url.is_none() && bypass_hosts.is_none() && negotiate_token.is_none() {
+        return Ok((None, ProviderLink::default()));
+    }
+    let mut proxy = databricks_sql_kernel::ProxyConfig::default();
+    proxy.url = url;
+    proxy.bypass_hosts = bypass_hosts;
+    let mut link = ProviderLink::default();
+    if let Some(callable) = negotiate_token {
+        if !Python::attach(|py| callable.bind(py).is_callable()) {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "proxy_negotiate_token must be a callable returning bytes",
+            ));
+        }
+        let (slot, owned) = owned_callable(callable)?;
+        link = owned;
+        proxy.auth = databricks_sql_kernel::ProxyAuth::NegotiateCallback(
+            databricks_sql_kernel::NegotiateTokenCallback::new(move || {
+                // The kernel can ask for a token after the interpreter has
+                // started shutting down (background CloudFetch or telemetry
+                // connections). `try_attach` returns `None` then instead of
+                // attaching during finalization, so fail closed. The error
+                // names no token bytes.
+                let attached = Python::try_attach(|py| {
+                    // Clone it out so the call runs without the lock held.
+                    let callable = slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|callable| callable.clone_ref(py))
+                        .ok_or_else(|| {
+                            "proxy_negotiate_token was released with its Session".to_string()
+                        })?;
+                    let value = callable.call0(py).map_err(|e| e.to_string())?;
+                    let value = value.bind(py);
+                    let bytes = value
+                        .cast::<pyo3::types::PyBytes>()
+                        .map_err(|_| "proxy_negotiate_token must return bytes".to_string())?;
+                    Ok(bytes.as_bytes().to_vec())
+                });
+                match attached {
+                    Some(token) => token,
+                    None => Err(
+                        "Python interpreter is not running; no Negotiate token is available"
+                            .to_string(),
+                    ),
+                }
+            }),
+        );
+    }
+    Ok((Some(proxy), link))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_driver_system_configuration(
     driver_name: Option<String>,
@@ -280,6 +388,16 @@ impl Session {
     /// fully-qualified (`https://...`). `http_path` is the SQL
     /// endpoint path.
     ///
+    /// `port` is an optional connection port (`int`, `0..=65535`, default
+    /// `None`). A non-default port is folded into the host by the kernel,
+    /// so the connection goes to `host:port`. Port `0` and the scheme
+    /// default (443 for `https`, 80 for `http`) change nothing. The host
+    /// must not carry credentials, a path, a query, or a fragment, and an
+    /// IPv6 address needs brackets. A non-default port already in `host`
+    /// wins over `port`, and the kernel logs a warning when they differ. A
+    /// bad host/port combination raises `KernelError` (`InvalidArgument`). A
+    /// value outside `0..=65535`, or a non-int, raises `ValueError`.
+    ///
     /// Auth: pass `auth_type` plus the matching credentials.
     ///
     /// - `"pat"` (or omit `auth_type` and pass `access_token`):
@@ -290,6 +408,11 @@ impl Session {
     /// - `"oauth-u2m"`: browser authorization-code + PKCE flow
     ///   (optional `client_id`, `redirect_ports`, `oauth_scopes`,
     ///   `token_url`, `oauth_callback_timeout_secs`).
+    ///
+    /// - `"external"`: `header_provider`, a callable returning the request
+    ///   headers (`dict[str, str]`, usually `{"Authorization": ...}`). It is
+    ///   called once per authenticated request with no kernel caching, and
+    ///   the kernel's token-federation exchange does not run for it.
     ///
     /// OAuth is kernel-owned: the kernel acquires and transparently
     /// refreshes tokens itself.
@@ -305,6 +428,17 @@ impl Session {
     /// `tls_skip_hostname_verify` disables the hostname check;
     /// `tls_client_cert` + `tls_client_key` (both PEM bytes) configure
     /// mutual TLS. The two mTLS fields must be set together.
+    ///
+    /// Proxy: `proxy_url` (`http://` or `https://`) overrides the
+    /// `HTTPS_PROXY` / `NO_PROXY` environment variables, with
+    /// `proxy_bypass_hosts` (comma-separated) as its bypass list. The bypass
+    /// list requires `proxy_url`: passing it alone raises `ValueError`.
+    /// `proxy_negotiate_token` (requires an `http://` `proxy_url`) authenticates to it
+    /// with `Proxy-Authorization: Negotiate`: a zero-argument callable
+    /// returning one raw SPNEGO/Kerberos token as `bytes`. It is called for
+    /// every new proxy connection, possibly concurrently from several
+    /// threads. If it raises or returns no token, that connection fails. It
+    /// never falls back to another proxy or a direct connection.
     ///
     /// Retry/backoff: all optional, default to the kernel's built-in
     /// policy (1s/60s backoff, 6 total attempts, 900s budget) when
@@ -340,6 +474,11 @@ impl Session {
     /// rejects unknown ones with a `KernelError(code='SqlError')`
     /// when it picks them up.
     ///
+    /// `volume_allowed_paths` lists the local directories Volume transfers may
+    /// use, including for statements read through `attach_async_statement`.
+    /// `None` (the default) returns a Volume statement's instruction row and
+    /// moves no file.
+    ///
     /// `enable_geospatial_support` selects whether `GEOMETRY` / `GEOGRAPHY`
     /// results use their native Arrow representation. `True` (the default)
     /// requests Arrow `struct<srid: int32, wkb: binary>` values; `False`
@@ -351,8 +490,10 @@ impl Session {
         host,
         http_path,
         *,
+        port=None,
         auth_type=None,
         access_token=None,
+        header_provider=None,
         client_id=None,
         client_secret=None,
         oauth_scopes=None,
@@ -375,6 +516,9 @@ impl Session {
         tls_skip_hostname_verify=false,
         tls_client_cert=None,
         tls_client_key=None,
+        proxy_url=None,
+        proxy_bypass_hosts=None,
+        proxy_negotiate_token=None,
         sea_response_compression_enabled=false,
         request_timeout_secs=None,
         max_connections=None,
@@ -385,6 +529,7 @@ impl Session {
         http_headers=None,
         catalog=None,
         schema=None,
+        volume_allowed_paths=None,
         session_conf=None,
         enable_geospatial_support=true,
         driver_name=None,
@@ -416,8 +561,10 @@ impl Session {
         py: Python<'_>,
         host: String,
         http_path: String,
+        port: Option<Bound<'_, PyAny>>,
         auth_type: Option<String>,
         access_token: Option<String>,
+        header_provider: Option<Py<PyAny>>,
         client_id: Option<String>,
         client_secret: Option<String>,
         oauth_scopes: Option<Vec<String>>,
@@ -442,6 +589,9 @@ impl Session {
         tls_skip_hostname_verify: bool,
         tls_client_cert: Option<Vec<u8>>,
         tls_client_key: Option<Vec<u8>>,
+        proxy_url: Option<String>,
+        proxy_bypass_hosts: Option<String>,
+        proxy_negotiate_token: Option<Py<PyAny>>,
         sea_response_compression_enabled: bool,
         request_timeout_secs: Option<f64>,
         max_connections: Option<usize>,
@@ -452,6 +602,7 @@ impl Session {
         http_headers: Option<Vec<(String, String)>>,
         catalog: Option<String>,
         schema: Option<String>,
+        volume_allowed_paths: Option<Vec<std::path::PathBuf>>,
         session_conf: Option<HashMap<String, String>>,
         enable_geospatial_support: bool,
         driver_name: Option<String>,
@@ -478,6 +629,9 @@ impl Session {
         telemetry_circuit_breaker_threshold: Option<u32>,
         telemetry_circuit_breaker_timeout_ms: Option<u64>,
     ) -> PyResult<Self> {
+        // Range/type check first: a bad port is a plain argument error and
+        // never reaches the kernel.
+        let port = parse_port(port)?;
         // Resolve auth_type. Explicit `auth_type` always wins. When
         // omitted, default to "pat" if `access_token` was passed
         // (back-compat for existing PAT callers). A bare
@@ -501,6 +655,46 @@ impl Session {
                 ));
             }
         };
+        if resolved_auth_type == "external" {
+            let conflicts = [
+                ("access_token", access_token.is_some()),
+                ("client_id", client_id.is_some()),
+                ("client_secret", client_secret.is_some()),
+                ("oauth_scopes", oauth_scopes.is_some()),
+                ("token_url", token_url.is_some()),
+                ("redirect_ports", redirect_ports.is_some()),
+                (
+                    "oauth_callback_timeout_secs",
+                    oauth_callback_timeout_secs.is_some(),
+                ),
+                ("jwt_key_file", jwt_key_file.is_some()),
+                ("jwt_kid", jwt_kid.is_some()),
+                ("jwt_passphrase", jwt_passphrase.is_some()),
+                ("jwt_algorithm", jwt_algorithm.is_some()),
+                (
+                    "identity_federation_client_id",
+                    identity_federation_client_id.is_some(),
+                ),
+                ("azure_client_id", azure_client_id.is_some()),
+                ("azure_client_secret", azure_client_secret.is_some()),
+                ("azure_tenant_id", azure_tenant_id.is_some()),
+                (
+                    "azure_workspace_resource_id",
+                    azure_workspace_resource_id.is_some(),
+                ),
+                ("token_cache_enabled", token_cache_enabled.is_some()),
+                ("token_cache_passphrase", token_cache_passphrase.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(name, present)| present.then_some(name))
+            .collect::<Vec<_>>();
+            if !conflicts.is_empty() {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "auth_type='external' cannot be combined with {}",
+                    conflicts.join(", ")
+                )));
+            }
+        }
         let oauth = OAuthParams {
             client_id,
             client_secret,
@@ -520,7 +714,19 @@ impl Session {
             token_cache_enabled,
             token_cache_passphrase,
         };
-        let auth_config = build_auth_config(&resolved_auth_type, access_token, oauth)?;
+        let (auth_config, mut header_provider) =
+            match (resolved_auth_type.as_str(), header_provider) {
+                ("external", provider) => build_external_auth_config(provider)?,
+                (_, Some(_)) => {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "header_provider requires auth_type='external'",
+                    ))
+                }
+                (_, None) => (
+                    build_auth_config(&resolved_auth_type, access_token, oauth)?,
+                    ProviderLink::default(),
+                ),
+            };
 
         // Build a TLS config only when the caller relaxed or extended
         // the secure default — otherwise leave the builder on its
@@ -542,6 +748,10 @@ impl Session {
         } else {
             None
         };
+
+        let (proxy_config, negotiate_link) =
+            build_proxy_config(proxy_url, proxy_bypass_hosts, proxy_negotiate_token)?;
+        header_provider.absorb(negotiate_link);
 
         // Build an HttpConfig only when the caller tuned the request timeout,
         // retry/backoff, or supplied custom headers; otherwise leave the
@@ -603,20 +813,8 @@ impl Session {
             None
         };
 
-        // One tokio runtime per session. Multi-thread so CloudFetch
-        // chunk downloads can overlap with the main poll loop. Worker
-        // count left to tokio's default (logical CPU count).
-        let runtime = Arc::new(KernelRuntime::new(
-            Builder::new_multi_thread()
-                .enable_all()
-                .thread_name("dbx-sql-kernel")
-                .build()
-                .map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "failed to build tokio runtime: {e}"
-                    ))
-                })?,
-        ));
+        // One tokio runtime per session.
+        let runtime = Arc::new(KernelRuntime::build()?);
 
         // `Session::open` is async and grabs the current tokio handle.
         // Drive it on the runtime; the macro detaches the GIL for the
@@ -628,10 +826,13 @@ impl Session {
         let rt = runtime.clone();
         let session = run_kernel!(py, rt, async {
             let mut builder = KSession::builder()
-                .http_path(host, http_path)
+                .connection(connection_config(host, &http_path, port)?)
                 .auth(auth_config);
             if let Some(tls) = tls_config {
                 builder = builder.tls(tls);
+            }
+            if let Some(proxy) = proxy_config {
+                builder = builder.proxy(proxy);
             }
             if let Some(http) = http_config {
                 builder = builder.http(http);
@@ -642,10 +843,11 @@ impl Session {
             if let Some(system_configuration) = driver_system_configuration {
                 builder = builder.driver_system_configuration(system_configuration);
             }
-            if catalog.is_some() || schema.is_some() {
+            if catalog.is_some() || schema.is_some() || volume_allowed_paths.is_some() {
                 let mut defaults = databricks_sql_kernel::DefaultOpts::default();
                 defaults.catalog = catalog;
                 defaults.schema = schema;
+                defaults.volume_allowed_paths = volume_allowed_paths;
                 builder = builder.defaults(defaults);
             }
             if let Some(conf) = session_conf {
@@ -667,7 +869,16 @@ impl Session {
 
         Ok(Self {
             inner: Some(SessionInner { session, runtime }),
+            header_provider,
         })
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        self.header_provider.traverse(&visit)
+    }
+
+    fn __clear__(&mut self) {
+        self.header_provider.clear();
     }
 
     /// Server-issued session id.
@@ -678,19 +889,21 @@ impl Session {
     }
 
     /// Build a new `Statement` bound to this session.
-    fn statement(&self) -> PyResult<Statement> {
+    fn statement(&self, py: Python<'_>) -> PyResult<Statement> {
         let inner = alive!(self, "Session");
         let kstmt = inner.session.statement();
-        Ok(Statement::new(kstmt, inner.runtime.clone()))
+        let provider = self.header_provider.clone_ref(py);
+        Ok(Statement::new(kstmt, inner.runtime.clone(), provider))
     }
 
     /// Metadata operations bound to this session (flat per-method,
     /// ODBC-shaped). Returns a fresh `Metadata` handle on every call;
     /// the handle is cheap to construct and throw away.
-    fn metadata(&self) -> PyResult<Metadata> {
+    fn metadata(&self, py: Python<'_>) -> PyResult<Metadata> {
         let inner = alive!(self, "Session");
         let kmeta = inner.session.metadata();
-        Ok(Metadata::new(kmeta, inner.runtime.clone()))
+        let provider = self.header_provider.clone_ref(py);
+        Ok(Metadata::new(kmeta, inner.runtime.clone(), provider))
     }
 
     /// Re-attach to an already-submitted server statement by its id,
@@ -721,7 +934,8 @@ impl Session {
             runtime,
             inner.session.attach_async_statement(statement_id)
         )?;
-        Ok(ExecutedAsyncStatement::new(exec, runtime))
+        let provider = self.header_provider.clone_ref(py);
+        Ok(ExecutedAsyncStatement::new(exec, runtime, provider))
     }
 
     /// Explicitly close the session. Idempotent. Subsequent calls on

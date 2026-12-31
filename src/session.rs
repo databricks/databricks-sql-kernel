@@ -70,7 +70,9 @@ use crate::metadata_v0::Metadata;
 use crate::reader::ResultReaderFactory;
 use crate::statement::executed_async::ExecutedAsyncStatement;
 use crate::statement::mutable::Statement;
-use crate::statement::timeout::TimeoutCleanupManager;
+use crate::statement::timeout::{
+    CleanupAction, StatementCleanupManager, ABANDONED_METADATA_CLEANUP,
+};
 use crate::telemetry::{DriverSystemConfiguration, OperationType, TelemetryRuntime};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -110,8 +112,9 @@ pub(crate) struct SessionInner {
     /// (e.g. the [`Drop`] impl below).
     runtime_handle: tokio::runtime::Handle,
 
-    /// Admission control for timeout cleanup.
-    timeout_cleanup: TimeoutCleanupManager,
+    /// Admission control for detached statement cleanup, shared with the
+    /// transport.
+    statement_cleanup: StatementCleanupManager,
 
     /// Tracing span tagged with `session_id`. Every public method
     /// enters this span via `let _g = self.inner.log_span.enter();`
@@ -155,6 +158,13 @@ pub(crate) struct SessionInner {
     /// [`DefaultOpts::ignore_transactions`]. Multi-statement transactions are
     /// a Private Preview feature; setting this `false` opts in.
     ignore_transactions: bool,
+    storage: Arc<crate::volume::Storage>,
+
+    /// Negotiate proxy relay every client of this session connects through.
+    /// It stops when the last handle that holds the session is dropped, after
+    /// `Session::close` or the drop cleanup has sent `DeleteSession` and
+    /// flushed telemetry.
+    proxy_relay: Option<Arc<crate::client::proxy_relay::ProxyRelay>>,
 }
 
 impl SessionInner {
@@ -163,6 +173,14 @@ impl SessionInner {
     /// reaching into private fields.
     pub(crate) fn transport(&self) -> &Arc<dyn Transport> {
         &self.transport
+    }
+
+    pub(crate) fn new_volume_state(
+        &self,
+        allowed_paths: Option<Vec<std::path::PathBuf>>,
+        input_bytes: Option<tokio_util::bytes::Bytes>,
+    ) -> Arc<crate::volume::VolumeState> {
+        self.storage.transfer_state(allowed_paths, input_bytes)
     }
 
     /// Crate-internal accessor for the server-issued session ID.
@@ -201,10 +219,24 @@ impl SessionInner {
     }
 
     pub(crate) fn dispatch_timeout_cleanup(&self, statement_id: Option<String>) {
-        self.timeout_cleanup.dispatch(
+        self.statement_cleanup.dispatch(
             &self.runtime_handle,
             Arc::clone(&self.transport),
             statement_id,
+            CleanupAction::CancelAndClose,
+            "client query timeout",
+        );
+    }
+
+    /// Close a metadata statement that no result stream will own, because its
+    /// caller went away or reading its result failed.
+    pub(crate) fn dispatch_abandoned_close(&self, statement_id: String) {
+        self.statement_cleanup.dispatch(
+            &self.runtime_handle,
+            Arc::clone(&self.transport),
+            Some(statement_id),
+            CleanupAction::Close,
+            ABANDONED_METADATA_CLEANUP,
         );
     }
 
@@ -239,8 +271,16 @@ impl SessionInner {
             return; // already closed / closing
         }
         let transport = Arc::clone(&self.transport);
+        // The delete and the telemetry flush still go through the Negotiate
+        // relay.
+        let proxy_relay = self.proxy_relay.clone();
+        let telemetry = proxy_relay.as_ref().map(|_| self.telemetry.connection());
         self.runtime_handle.spawn(async move {
             let _ = transport.delete_session().await;
+            if let Some(telemetry) = telemetry {
+                telemetry.finish().await;
+            }
+            drop(proxy_relay);
         });
     }
 }
@@ -365,24 +405,51 @@ impl Session {
 
         // 1. HTTP client — built before auth so OAuth providers can use
         //    it for OIDC discovery / token endpoint calls.
-        let http_client_config = build_http_client_config(&config, org_id);
-        let retry_configs = build_retry_configs_for_session(&config);
-        let http_client = Arc::new(
-            DatabricksHttpClient::new(http_client_config, retry_configs).map_err(|e| {
-                Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
-            })?,
+        let mut http_client_config = build_http_client_config(&config, org_id);
+        // Checked before the client-construction wrapping below, so the
+        // configuration error keeps its InvalidArgument category.
+        let revocation = crate::client::http::revocation_mode(
+            config.tls.check_certificate_revocation,
+            config.tls.accept_undetermined_certificate_revocation,
         );
+        crate::client::http::check_revocation_support(&http_client_config.tls, revocation)?;
+        validate_revocation_endpoint_scheme(&config, revocation)?;
+        let retry_configs = build_retry_configs_for_session(&config);
+        // Negotiate: create one token first, then point every client built
+        // from this config at the relay.
+        let proxy_relay =
+            start_negotiate_relay(&config, &mut http_client_config, &runtime_handle).await?;
+        // The CloudFetch retry settings disable retries, so Volume transfers
+        // use the SQL ones.
+        let storage_retry = retry_configs[&RequestCategory::Sea].clone();
+        let http_client = Arc::new(
+            DatabricksHttpClient::with_revocation(http_client_config, retry_configs, revocation)
+                .map_err(|e| {
+                    Error::network_error().message(format!("Failed to construct HTTP client: {e}"))
+                })?,
+        );
+        let storage = Arc::new(crate::volume::Storage::new(
+            config
+                .defaults
+                .as_ref()
+                .and_then(|defaults| defaults.volume_allowed_paths.clone()),
+            http_client.config().clone(),
+            http_client.revocation(),
+            storage_retry,
+            Some(config.http.request_timeout),
+            runtime_handle.clone(),
+        ));
 
         // 2. Auth provider — async because OAuth flows hit the OIDC
         //    discovery endpoint.
         let auth_provider: Arc<dyn AuthProvider> =
-            build_auth_provider(&config.auth, &host, &http_client).await?;
-        http_client.set_auth_provider(auth_provider);
+            build_auth_provider(&mut config.auth, &host, &http_client).await?;
+        http_client.set_auth_provider(Arc::clone(&auth_provider));
         // Authenticate before the feature-flag prefetch, which swallows its
         // errors: otherwise a failed token request is sent again by
-        // CreateSession. Both reuse the token cached here.
-        http_client.auth_header()?;
-        http_client.auth_extra_headers()?;
+        // CreateSession. Both reuse the token cached here; an External
+        // provider hands these headers to the first request instead.
+        auth_provider.preflight().await?;
 
         // 3. Transport. Two-phase: the result-reader factory needs a
         //    reference back to the transport, which owns the factory via
@@ -391,6 +458,7 @@ impl Session {
         let defaults = config.defaults.clone().unwrap_or_default();
         let transport_config = TransportConfig {
             cloudfetch_enabled: config.result.cloudfetch_enabled,
+            lz4_compression_enabled: config.result.lz4_compression_enabled,
             ..TransportConfig::default()
         };
         let sea = Arc::new(SeaRestTransport::new(
@@ -408,6 +476,8 @@ impl Session {
             runtime_handle.clone(),
         );
         sea.set_reader_factory(reader_factory, runtime_handle.clone());
+        let statement_cleanup = StatementCleanupManager::default();
+        sea.set_statement_cleanup(statement_cleanup.clone());
         let transport: Arc<dyn Transport> = sea;
 
         // 4. Mint the session on the server.
@@ -451,9 +521,11 @@ impl Session {
             &telemetry_config,
             &config.connection,
             &config.auth,
+            &config.tls,
             config.driver_system_configuration.clone(),
             http_client,
             session_info.session_id.clone(),
+            proxy_relay.is_some(),
         ));
         telemetry
             .connection()
@@ -475,7 +547,7 @@ impl Session {
                 session_id: session_info.session_id,
                 config,
                 runtime_handle,
-                timeout_cleanup: TimeoutCleanupManager::default(),
+                statement_cleanup,
                 log_span,
                 telemetry,
                 feature_flags,
@@ -484,6 +556,8 @@ impl Session {
                 // caller opts into explicit transactions via set_autocommit.
                 autocommit: std::sync::atomic::AtomicBool::new(true),
                 ignore_transactions: defaults.ignore_transactions,
+                storage,
+                proxy_relay,
             }),
         })
     }
@@ -705,6 +779,11 @@ impl Session {
     /// what lets `get_query_state` re-attach on every poll without the
     /// poll loop closing the statement it's watching.)
     ///
+    /// Reading the result of a Volume PUT, GET or REMOVE runs its transfer with
+    /// [`DefaultOpts::volume_allowed_paths`](crate::DefaultOpts::volume_allowed_paths).
+    /// Each attached handle runs its own transfer, and only closing the session
+    /// stops it.
+    ///
     /// [`status`]: ExecutedAsyncStatement::status
     /// [`close`]: ExecutedAsyncStatement::close
     /// [`cancel`]: ExecutedAsyncStatement::cancel
@@ -741,7 +820,8 @@ impl Session {
                 Arc::clone(&self.inner),
                 statement_id,
                 response.status,
-            ))
+            )
+            .with_volume(Some(self.inner.new_volume_state(None, None))))
         }
         .instrument(span)
         .await
@@ -778,6 +858,7 @@ impl Session {
     ///   race): flag stays false, [`Drop`] picks up the slack.
     /// - On `Ok`: flag flips, [`Drop`] is a no-op.
     pub async fn close(self) -> Result<()> {
+        self.inner.storage.cancel_all();
         // Bail early if a concurrent caller already finished a
         // successful close — no point hitting the wire twice.
         if self.inner.closed.load(std::sync::atomic::Ordering::Acquire) {
@@ -1050,7 +1131,24 @@ fn validate_mtls_endpoint_scheme(config: &SessionConfig) -> Result<()> {
     if config.tls.client_cert_pem.is_none() || config.tls.client_key_pem.is_none() {
         return Ok(());
     }
+    require_https_endpoint(config, "mTLS client identity")
+}
 
+/// Reject revocation checking on anything except HTTPS. A plaintext endpoint has no
+/// certificate to check, so the session would otherwise run unchecked without saying so.
+/// `revocation` is the requested mode; `accept_self_signed` turns checking off.
+fn validate_revocation_endpoint_scheme(
+    config: &SessionConfig,
+    revocation: Option<bool>,
+) -> Result<()> {
+    if revocation.is_none() || config.tls.accept_self_signed {
+        return Ok(());
+    }
+    require_https_endpoint(config, "TLS certificate revocation checking")
+}
+
+/// `InvalidArgument` naming `what` unless the session host uses `https`.
+fn require_https_endpoint(config: &SessionConfig, what: &str) -> Result<()> {
     let scheme = config
         .connection
         .host
@@ -1064,7 +1162,7 @@ fn validate_mtls_endpoint_scheme(config: &SessionConfig) -> Result<()> {
         .filter(|scheme| !scheme.is_empty())
         .unwrap_or("<missing>");
     Err(Error::invalid_argument().message(format!(
-        "mTLS client identity requires an HTTPS endpoint; got scheme '{scheme}'"
+        "{what} requires an HTTPS endpoint; got scheme '{scheme}'"
     )))
 }
 
@@ -1108,6 +1206,8 @@ fn build_proxy_config(proxy: Option<&ProxyConfig>) -> HttpProxyConfig {
         username,
         password,
         bypass_hosts,
+        // Negotiate is applied by `start_negotiate_relay`.
+        auth: _,
     } = proxy.clone();
     HttpProxyConfig {
         url,
@@ -1115,6 +1215,53 @@ fn build_proxy_config(proxy: Option<&ProxyConfig>) -> HttpProxyConfig {
         password,
         bypass_hosts,
     }
+}
+
+/// With Negotiate proxy auth, create one token (bounded by the connect
+/// timeout), start the relay and point `http_config` at it. Returns `None`
+/// for [`ProxyAuth::Default`](crate::config::ProxyAuth::Default).
+async fn start_negotiate_relay(
+    config: &SessionConfig,
+    http_config: &mut HttpClientConfig,
+    runtime: &tokio::runtime::Handle,
+) -> Result<Option<Arc<crate::client::proxy_relay::ProxyRelay>>> {
+    let Some(proxy) = config.proxy.as_ref() else {
+        return Ok(None);
+    };
+    let Some(source) = crate::client::proxy_negotiate::NegotiateSource::resolve(
+        proxy.url.as_deref(),
+        proxy.username.as_deref(),
+        proxy.password.as_deref(),
+        &proxy.auth,
+    )?
+    else {
+        return Ok(None);
+    };
+    let preflight = source.clone();
+    let timeout = http_config.connect_timeout;
+    match tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || preflight.header()),
+    )
+    .await
+    {
+        Ok(Ok(token)) => drop(token?),
+        Ok(Err(e)) => {
+            return Err(Error::internal().message(format!("Negotiate proxy token task failed: {e}")))
+        }
+        Err(_) => {
+            return Err(Error::timeout().message(format!(
+                "Negotiate proxy authentication failed: no token within {}s",
+                timeout.as_secs_f64()
+            )))
+        }
+    }
+    // `resolve` accepted the URL, so it is set.
+    let url = proxy.url.as_deref().unwrap_or_default();
+    let relay =
+        crate::client::proxy_relay::ProxyRelay::start(runtime, source, url, timeout).await?;
+    http_config.proxy = relay.proxy_config(proxy.bypass_hosts.clone());
+    Ok(Some(relay))
 }
 
 /// End-to-end wall-clock budget for downloading a single CloudFetch
@@ -1290,9 +1437,7 @@ fn apply_client_result_overrides(config: &mut SessionConfig) {
     }
 }
 
-/// Project the public [`ResultConfig`] (today only carries
-/// CloudFetch knobs; future result-management options slot in here
-/// too) onto the internal `CloudFetchConfig`.
+/// Project the CloudFetch settings from [`ResultConfig`] onto the reader configuration.
 fn result_to_cloudfetch_config(
     result: &ResultConfig,
 ) -> crate::types::cloudfetch::CloudFetchConfig {
@@ -1381,10 +1526,40 @@ fn resolve_u2m_bundle(
 /// Build the auth provider for a given [`AuthConfig`]. `host` is the
 /// workspace URL — used for OIDC discovery on M2M / U2M flows.
 async fn build_auth_provider(
-    auth: &AuthConfig,
+    auth: &mut AuthConfig,
     host: &str,
     http_client: &Arc<DatabricksHttpClient>,
 ) -> Result<Arc<dyn AuthProvider>> {
+    // The session takes the host provider; config keeps a telemetry placeholder.
+    // Plain External is not wrapped, while ExternalFederation opts in.
+    let external = match auth {
+        AuthConfig::External(provider) => Some((provider, None)),
+        AuthConfig::ExternalFederation {
+            provider,
+            identity_federation_client_id,
+        } => Some((
+            provider,
+            Some(
+                identity_federation_client_id
+                    .clone()
+                    .filter(|id| !id.is_empty()),
+            ),
+        )),
+        _ => None,
+    };
+    if let Some((provider, federation)) = external {
+        let provider = std::mem::replace(
+            provider,
+            Box::new(crate::auth::external::ConsumedTokenProvider),
+        );
+        let base = Arc::new(crate::auth::external::ExternalAuthProvider::new(provider));
+        return match federation {
+            Some(client_id) => Ok(Arc::new(
+                FederationProvider::new(base, host, client_id, http_client).await?,
+            )),
+            None => Ok(base),
+        };
+    }
     // Build the base provider for the configured auth flow, then wrap it with
     // mandatory OIDC token exchange (BYOT federation). The wrapper is a no-op
     // for non-JWT and same-host-issuer tokens, so it is safe to apply
@@ -1555,8 +1730,10 @@ async fn build_base_auth_provider(
         }
         AuthConfig::OAuthFederation { .. } => Err(Error::invalid_argument()
             .message("AuthConfig::OAuthFederation is reserved for v0.1; not yet wired")),
-        AuthConfig::External(_) => Err(Error::invalid_argument()
-            .message("AuthConfig::External is reserved; v0 wires PAT + OAuthM2M + OAuthU2M only")),
+        AuthConfig::External(_) | AuthConfig::ExternalFederation { .. } => {
+            Err(Error::invalid_state()
+                .message("AuthConfig::External is built by build_auth_provider"))
+        }
     }
 }
 
@@ -1620,6 +1797,40 @@ mod mtls_endpoint_tests {
             validate_mtls_endpoint_scheme(&config("http://127.0.0.1:8080", cert, key))
                 .expect("scheme validation must not replace ordinary HTTP or missing-half checks");
         }
+    }
+
+    #[test]
+    fn revocation_checking_requires_https() {
+        let revoking = |host: &str| {
+            let mut c = config(host, false, false);
+            c.tls.check_certificate_revocation = Some(true);
+            c
+        };
+        for accept_undetermined in [false, true] {
+            let mode = Some(accept_undetermined);
+            validate_revocation_endpoint_scheme(
+                &revoking("https://workspace.databricks.com"),
+                mode,
+            )
+            .expect("HTTPS endpoint must be accepted");
+            for host in ["http://127.0.0.1:8080", "HTTP://127.0.0.1:8080"] {
+                let error = validate_revocation_endpoint_scheme(&revoking(host), mode)
+                    .expect_err("revocation over plaintext must be rejected");
+                assert_eq!(error.code, crate::kernel_error::ErrorCode::InvalidArgument);
+                assert!(
+                    error.message.contains("revocation") && error.message.contains("HTTPS"),
+                    "{}",
+                    error.message
+                );
+            }
+        }
+        // Checking off, or turned off by accept_self_signed, leaves plain HTTP available.
+        validate_revocation_endpoint_scheme(&revoking("http://127.0.0.1:8080"), None)
+            .expect("no revocation mode, no scheme requirement");
+        let mut self_signed = revoking("http://127.0.0.1:8080");
+        self_signed.tls.accept_self_signed = true;
+        validate_revocation_endpoint_scheme(&self_signed, Some(false))
+            .expect("accept_self_signed turns revocation off");
     }
 
     #[tokio::test]
@@ -2065,7 +2276,7 @@ mod retry_config_tests {
         }
     }
 
-    /// All six client-side result knobs are recognised in session_conf,
+    /// All client-side result knobs are recognised in session_conf,
     /// applied to the typed ResultConfig, and stripped so none reach the
     /// wire. Guards the parity between `ClientConfKey::ALL` and the
     /// session_conf sweep.
@@ -2077,6 +2288,7 @@ mod retry_config_tests {
                 K::CloudfetchEnabled.as_str().to_string(),
                 "false".to_string(),
             ),
+            ("LZ4_COMPRESSION_ENABLED".to_string(), " FaLsE ".to_string()),
             (
                 K::CloudfetchLinkPrefetchWindow.as_str().to_string(),
                 "7".to_string(),
@@ -2102,6 +2314,7 @@ mod retry_config_tests {
         ]));
         apply_client_result_overrides(&mut cfg);
         assert!(!cfg.result.cloudfetch_enabled);
+        assert!(!cfg.result.lz4_compression_enabled);
         assert_eq!(cfg.result.cloudfetch_link_prefetch_window, 7);
         assert_eq!(cfg.result.cloudfetch_max_chunks_in_memory, 9);
         assert_eq!(cfg.result.inline_max_chunks_in_memory, 3);
@@ -3029,6 +3242,70 @@ mod is_open_tests {
     }
 
     #[tokio::test]
+    async fn sync_statement_execute_records_internal_status_polls() {
+        let server = MockServer::start().await;
+        mount_session_create_delete(&server, "sess-telemetry-sync-poll").await;
+        mount_close_any_statement(&server).await;
+        mount_execute(&server, running_body("stmt-telemetry-sync-poll")).await;
+        // The first poll still sees RUNNING; the second sees the result. Each
+        // poll takes at least 20ms so the recorded latency is observable.
+        let poll_delay = std::time::Duration::from_millis(20);
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/sql/statements/stmt-telemetry-sync-poll"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(running_body("stmt-telemetry-sync-poll"))
+                    .set_delay(poll_delay),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/sql/statements/stmt-telemetry-sync-poll"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(succeeded_inline_body(
+                        "stmt-telemetry-sync-poll",
+                        &int64_batch("n", vec![1]),
+                    ))
+                    .set_delay(poll_delay),
+            )
+            .mount(&server)
+            .await;
+        let exporter = CapturingTelemetryExporter::default();
+        let telemetry = TelemetryConfig {
+            enabled: Some(true),
+            ..Default::default()
+        }
+        .with_exporter(std::sync::Arc::new(exporter.clone()));
+        let session = telemetry_test_session(&server, "sess-telemetry-sync-poll", telemetry).await;
+
+        let mut stmt = session.statement();
+        stmt.spec().sql("SELECT 1 AS n");
+        let mut exec = stmt.execute().await.expect("execute succeeds");
+        assert!(exec.next_batch().await.expect("first batch").is_some());
+        assert!(exec.next_batch().await.expect("stream exhausted").is_none());
+        session.close().await.expect("close succeeds");
+
+        let statement_log = exported_logs(&exporter)
+            .into_iter()
+            .find(|log| operation_type(log) == Some("EXECUTE_STATEMENT"))
+            .expect("statement event exported");
+        let detail = &statement_log["entry"]["sql_driver_log"]["sql_operation"]["operation_detail"];
+        assert_eq!(
+            detail["n_operation_status_calls"].as_i64(),
+            Some(2),
+            "both polls issued inside execute() count; the POST does not"
+        );
+        assert!(
+            detail["operation_status_latency_millis"]
+                .as_i64()
+                .is_some_and(|millis| millis >= 40),
+            "latency should cover both delayed polls: {detail}"
+        );
+    }
+
+    #[tokio::test]
     async fn async_statement_status_and_await_records_poll_count() {
         let server = MockServer::start().await;
         mount_session_create_delete(&server, "sess-telemetry-async").await;
@@ -3454,11 +3731,23 @@ mod is_open_tests {
             .expect("stream exhausted")
             .is_none());
         drop(stream);
+        // Dropping a pending metadata future before completion still finalizes
+        // its telemetry event as Cancelled.
+        let metadata = session.metadata();
+        tokio::select! {
+            biased;
+            _ = metadata.list_catalogs() => panic!("dropped probe should not complete"),
+            _ = std::future::ready(()) => {}
+        }
         session.close().await.expect("close succeeds");
 
-        let metadata_log = exported_logs(&exporter)
-            .into_iter()
-            .find(|log| operation_type(log) == Some("LIST_CATALOGS"))
+        let logs = exported_logs(&exporter);
+        let metadata_log = logs
+            .iter()
+            .find(|log| {
+                operation_type(log) == Some("LIST_CATALOGS")
+                    && log["entry"]["sql_driver_log"].get("error_info").is_none()
+            })
             .expect("metadata event exported");
         let sql_log = &metadata_log["entry"]["sql_driver_log"];
         assert_eq!(
@@ -3474,6 +3763,13 @@ mod is_open_tests {
         assert!(
             sql_log.get("error_info").is_none(),
             "successful metadata call should not export error telemetry"
+        );
+        assert!(
+            logs.iter().any(|log| {
+                operation_type(log) == Some("LIST_CATALOGS")
+                    && log["entry"]["sql_driver_log"]["error_info"]["error_name"] == "Cancelled"
+            }),
+            "dropped pending metadata call should export Cancelled telemetry"
         );
     }
 
@@ -3986,5 +4282,48 @@ mod is_open_tests {
                 ))
             })
         }
+    }
+}
+
+/// Revocation is refused at open everywhere except Windows with `tls-rustls`. The
+/// Windows success path is covered by the Windows-only verifier tests.
+#[cfg(all(test, not(all(windows, feature = "tls-rustls"))))]
+mod revocation_open_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn revocation_on_unsupported_platform_fails_open_as_invalid_argument() {
+        let config = SessionConfig {
+            connection: ConnectionConfig::new("https://workspace.invalid", "test_wh"),
+            defaults: None,
+            auth: AuthConfig::Pat {
+                token: "dapi-test".to_string(),
+                identity_federation_client_id: None,
+            },
+            driver_system_configuration: None,
+            session_conf: Default::default(),
+            geospatial_result_representation: None,
+            http: HttpConfig::default(),
+            proxy: None,
+            tls: TlsConfig {
+                check_certificate_revocation: Some(true),
+                ..TlsConfig::default()
+            },
+            result: ResultConfig::default(),
+            logging: LoggingConfig::default(),
+            telemetry: TelemetryConfig::default(),
+            transport: None,
+        };
+        let error = Session::open(config)
+            .await
+            .expect_err("revocation must be refused on this platform or backend");
+        assert_eq!(error.code, crate::kernel_error::ErrorCode::InvalidArgument);
+        assert!(
+            error
+                .message
+                .contains("TLS certificate revocation checking"),
+            "{}",
+            error.message
+        );
     }
 }

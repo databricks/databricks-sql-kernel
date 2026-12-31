@@ -493,6 +493,8 @@ pub struct ResultStream {
     close_guard: Option<StatementCloseGuard>,
 
     telemetry: Option<ResultStreamTelemetry>,
+
+    is_volume_operation: bool,
 }
 
 struct ResultStreamTelemetry {
@@ -555,22 +557,58 @@ impl ResultStreamTelemetry {
 }
 
 /// Fire-and-forget `CloseStatement`-on-Drop for a server statement that
-/// no other handle owns (the metadata path). Mirrors the
-/// `ExecutedStatement` Drop cleanup, scoped to the bare-stream case.
-struct StatementCloseGuard {
+/// no other handle owns (the metadata path).
+pub(crate) struct StatementCloseGuard {
     session: Arc<SessionInner>,
     statement_id: String,
+    /// Close on drop through the session's bounded cleanup. Cleared once a
+    /// result stream owns the statement, whose close keeps the direct spawn.
+    bounded: bool,
+}
+
+impl StatementCloseGuard {
+    pub(crate) fn new(session: Arc<SessionInner>, statement_id: String) -> Option<Self> {
+        (!statement_id.is_empty()).then_some(Self {
+            session,
+            statement_id,
+            bounded: true,
+        })
+    }
+
+    /// Hand the statement to a result stream: dropping the stream is its
+    /// ordinary close, not abandonment cleanup.
+    fn owned_by_stream(mut self) -> Self {
+        self.bounded = false;
+        self
+    }
+
+    /// Give up ownership without closing, once another handle owns the statement.
+    pub(crate) fn disarm(mut self) {
+        self.statement_id.clear();
+    }
+
+    pub(crate) async fn close(mut self) {
+        let _ = crate::auth::call_context::without_call_context(
+            self.session.transport().close_statement(&self.statement_id),
+        )
+        .await;
+        // Retain Drop fallback ownership until the foreground close returns.
+        self.statement_id.clear();
+    }
 }
 
 impl Drop for StatementCloseGuard {
     fn drop(&mut self) {
-        let transport = Arc::clone(self.session.transport());
-        let runtime = self.session.runtime_handle().clone();
         let stmt_id = std::mem::take(&mut self.statement_id);
         if stmt_id.is_empty() {
             return;
         }
-        runtime.spawn(async move {
+        if self.bounded {
+            self.session.dispatch_abandoned_close(stmt_id);
+            return;
+        }
+        let transport = Arc::clone(self.session.transport());
+        self.session.runtime_handle().spawn(async move {
             if let Err(e) = transport.close_statement(&stmt_id).await {
                 crate::klog::warn!(
                     "fire-and-forget close_statement for metadata stream {} failed: {} \
@@ -608,6 +646,7 @@ impl ResultStream {
             exhausted: false,
             close_guard: None,
             telemetry: None,
+            is_volume_operation: false,
         })
     }
 
@@ -625,21 +664,43 @@ impl ResultStream {
         session: Arc<SessionInner>,
         statement_id: String,
     ) -> Result<Self> {
+        let close_guard = StatementCloseGuard::new(session, statement_id);
         let mut stream = Self::from_reader(reader).await?;
-        // Skip the guard for an empty id (inline fast-path results the
-        // server already auto-closed) — nothing to reap, and an empty
-        // CloseStatement would be a wasted/invalid RPC.
-        if !statement_id.is_empty() {
-            stream.close_guard = Some(StatementCloseGuard {
-                session,
-                statement_id,
-            });
-        }
+        stream.close_guard = close_guard.map(StatementCloseGuard::owned_by_stream);
         Ok(stream)
     }
 
     pub(crate) fn attach_telemetry(&mut self, telemetry: StatementTelemetry) {
         self.telemetry = Some(ResultStreamTelemetry::new(telemetry));
+    }
+
+    /// Records whether the server marked this result as a Volume PUT, GET or
+    /// REMOVE and, if so, runs the transfer `volume` holds before any row is
+    /// read. Dropping an `owner` call cancels the transfer.
+    pub(crate) async fn complete_volume(
+        &mut self,
+        manifest: Option<&crate::types::sea::ResultManifest>,
+        volume: Option<&Arc<crate::volume::VolumeState>>,
+        owner: bool,
+    ) -> Result<()> {
+        self.is_volume_operation = manifest.is_some_and(|manifest| manifest.is_volume_operation);
+        let Some(volume) = volume.filter(|_| self.is_volume_operation) else {
+            return Ok(());
+        };
+        let instruction = self
+            .peek_first_batch()
+            .await
+            .map(|batch| batch.map(|ResultBatch::Arrow(batch)| batch.clone()));
+        let result = volume.complete(instruction, owner).await;
+        if let Err(error) = &result {
+            self.finalize_telemetry(Some(error));
+        }
+        result
+    }
+
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    pub fn is_volume_operation(&self) -> bool {
+        self.is_volume_operation
     }
 
     fn reader_metrics(&self) -> Option<ResultReaderMetrics> {
@@ -668,6 +729,15 @@ impl ResultStream {
         let metrics = self.reader_metrics();
         if let Some(telemetry) = &mut self.telemetry {
             telemetry.finish(metrics, error, true);
+        }
+    }
+
+    /// Finalize telemetry with `error` for a stream that will be dropped
+    /// unread, without stamping consumption latency.
+    pub(crate) fn abandon_telemetry(&mut self, error: &Error) {
+        let metrics = self.reader_metrics();
+        if let Some(telemetry) = &mut self.telemetry {
+            telemetry.finish(metrics, Some(error), false);
         }
     }
 
@@ -788,10 +858,8 @@ impl ResultStream {
     ///
     /// Buffers the first batch or error so the caller's next read observes
     /// the same outcome. Returns `None` for an empty
-    /// stream. Only valid before any `next_batch`/`peek_first_batch` has
-    /// run (it no-ops if a batch is already current or buffered), which is
-    /// the only context it's used in: deriving a DML row-count off the
-    /// terminal result at statement-construction time.
+    /// stream. Only valid before any `next_batch` has run (it no-ops if a
+    /// batch is already current or buffered).
     pub(crate) async fn peek_first_batch(&mut self) -> Result<Option<&ResultBatch>> {
         if self.prefetched.is_none() && self.current.is_none() && !self.exhausted {
             let reader = self

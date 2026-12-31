@@ -40,6 +40,7 @@
 
 use super::error::{store_and_code, store_invalid_arg};
 use super::{block_on_ffi, catch_ffi, KernelStatusCode};
+use crate::auth::call_context::TASK_CALL_CONTEXT;
 use crate::kernel_error::{Error, ErrorCode};
 use crate::result_stream::{ResultBatch, SchemaRef};
 use crate::statement::executed::ExecutedStatement;
@@ -470,15 +471,19 @@ pub unsafe extern "C" fn kernel_result_stream_try_next_batch(
             );
         }
         let shape = &mut *std::ptr::addr_of_mut!((*inner).shape);
-        let outcome = match shape {
-            ResultStreamShape::Owned { stream, .. } => stream.try_next_batch(),
-            ResultStreamShape::Executed { exec, valid } => {
-                let exec = match executed_ref(*exec, valid) {
-                    Ok(exec) => exec,
-                    Err(code) => return code,
-                };
-                exec.try_next_batch()
-            }
+        // Run the try-next call inside the caller's call-context scope so a
+        // CloudFetch refill it spawns carries the caller's ID to the auth callback.
+        let id = super::CALL_CONTEXT.get();
+        let outcome = TASK_CALL_CONTEXT.sync_scope(id, move || match shape {
+            ResultStreamShape::Owned { stream, .. } => Ok(stream.try_next_batch()),
+            ResultStreamShape::Executed { exec, valid } => match executed_ref(*exec, valid) {
+                Ok(exec) => Ok(exec.try_next_batch()),
+                Err(code) => Err(code),
+            },
+        });
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(code) => return code,
         };
         match outcome {
             Ok(crate::result_stream::TryNextBatch::Pending) => KernelStatusCode::Success,
@@ -619,6 +624,34 @@ pub unsafe extern "C" fn kernel_result_stream_canceller_cancel(
             );
         };
         handle.cancel.cancel();
+        KernelStatusCode::Success
+    })
+}
+
+/// Whether the server marked this result as a Volume PUT, GET or REMOVE.
+///
+/// # Safety
+/// `stream` must be a live handle with no other call in flight on it, and
+/// `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_result_stream_is_volume_operation(
+    stream: *const kernel_result_stream_t,
+    out: *mut bool,
+) -> KernelStatusCode {
+    catch_ffi(|| {
+        if stream.is_null() || out.is_null() {
+            return store_invalid_arg("kernel_result_stream_is_volume_operation: null pointer");
+        }
+        std::ptr::write(out, false);
+        let p = stream as *const ResultStreamInner;
+        let marked = match &*std::ptr::addr_of!((*p).shape) {
+            ResultStreamShape::Owned { stream, .. } => stream.is_volume_operation(),
+            ResultStreamShape::Executed { exec, valid } => match executed_ref(*exec, valid) {
+                Ok(exec) => exec.result_stream().is_volume_operation(),
+                Err(code) => return code,
+            },
+        };
+        std::ptr::write(out, marked);
         KernelStatusCode::Success
     })
 }

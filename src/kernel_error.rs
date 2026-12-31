@@ -43,10 +43,11 @@
 //!   when the enum grows.
 //! - `Error` **is not** `#[non_exhaustive]`: wrappers want to
 //!   pattern-match (`let Error { code, message, sql_state, .. }`) for
-//!   logging and host-language exception mapping. New fields go
-//!   through `Error::new(...).with_*(...)`, so adding a field is
-//!   non-breaking without the marker. Keeping the marker would block
-//!   useful pattern-matches for no real benefit.
+//!   logging and host-language exception mapping. Build it with
+//!   `Error::new(...)` and the `with_*(...)` setters, which a new field
+//!   does not break; code that builds it with a struct literal must set
+//!   every field. Keeping the marker would block useful pattern-matches
+//!   for no real benefit.
 
 #![allow(dead_code)]
 
@@ -169,9 +170,9 @@ impl ErrorCode {
 /// chain `with_*` setters. **Pattern-matching is supported** —
 /// wrappers writing a comprehensive logger or host-language exception
 /// adapter can do `let Error { code, message, sql_state, .. } = err;`.
-/// New fields land through additive setters, so the type does not
-/// need `#[non_exhaustive]` (and the marker would block the
-/// pattern-matching wrappers actually want).
+/// A new field does not break code that uses these setters, but a struct
+/// literal must set every field. The type is not `#[non_exhaustive]`
+/// because the marker would block the pattern-matching wrappers want.
 #[derive(Debug, Clone)]
 pub struct Error {
     pub code: ErrorCode,
@@ -248,6 +249,33 @@ pub struct Error {
 
     /// Underlying cause. Boxed to keep the struct stack-friendly.
     pub cause: Option<Box<Error>>,
+
+    /// The OS error behind a failed local file operation.
+    pub local_error: Option<Box<LocalFileError>>,
+}
+
+/// The OS error behind a failed local file operation, for mapping to a
+/// host-language file error.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct LocalFileError {
+    pub raw_os_error: Option<i32>,
+    pub kind: std::io::ErrorKind,
+    pub path: String,
+}
+
+impl LocalFileError {
+    pub fn new(
+        raw_os_error: Option<i32>,
+        kind: std::io::ErrorKind,
+        path: impl Into<String>,
+    ) -> Self {
+        Self {
+            raw_os_error,
+            kind,
+            path: path.into(),
+        }
+    }
 }
 
 impl Error {
@@ -270,6 +298,7 @@ impl Error {
             diagnostic_info: None,
             error_details_json: None,
             cause: None,
+            local_error: None,
         }
     }
 
@@ -439,6 +468,11 @@ impl Error {
     /// (e.g. `STATEMENT_NOT_FOUND`, `WAREHOUSE_STOPPED`).
     pub fn with_error_code(mut self, error_code: impl Into<String>) -> Self {
         self.error_code = Some(error_code.into());
+        self
+    }
+
+    pub fn with_local_error(mut self, local_error: LocalFileError) -> Self {
+        self.local_error = Some(Box::new(local_error));
         self
     }
 

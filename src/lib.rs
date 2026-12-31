@@ -109,6 +109,10 @@ compile_error!(
      disable defaults (`default-features = false`) before enabling `tls-rustls`."
 );
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod auth;
 pub mod client;
 pub(crate) mod klog;
@@ -127,6 +131,7 @@ pub mod metadata_v0;
 pub mod result_stream;
 pub mod session;
 pub(crate) mod util;
+mod volume;
 
 // Custom C ABI for ODBC / Go consumers (lives in the core crate; see
 // `c_abi` module docs for why it is not a separate crate like pyo3 / napi).
@@ -135,10 +140,10 @@ pub mod c_abi;
 // === Public re-exports ===
 pub use config::{
     AuthConfig, ConnectionConfig, DefaultOpts, GeospatialResultRepresentation, HttpConfig,
-    LoggingConfig, ProxyConfig, ResultConfig, SessionConfig, TelemetryConfig, TlsConfig,
-    TokenCacheConfig, TransportMode,
+    LoggingConfig, NegotiateTokenCallback, ProxyAuth, ProxyConfig, ResultConfig, SessionConfig,
+    TelemetryConfig, TlsConfig, TokenCacheConfig, TransportMode,
 };
-pub use kernel_error::{Error, ErrorCode, Result};
+pub use kernel_error::{Error, ErrorCode, LocalFileError, Result};
 /// The `tracing` target string stamped on every kernel log event.
 /// Binding crates (pyo3, napi) reference this constant directly so the
 /// logger name they expose to users can never drift from what the
@@ -157,6 +162,10 @@ pub use statement::params_codec::parse_typed_value;
 pub use statement::spec::{ResultFormat, StatementSpec, TypedValue};
 pub use statement::{MAX_CLIENT_QUERY_TIMEOUT, MAX_CLIENT_QUERY_TIMEOUT_MS};
 pub use telemetry::DriverSystemConfiguration;
+/// `on_thread_start` hook that blocks SIGPIPE on runtime threads the ADBC and
+/// pyo3 crates own. Not a supported API.
+#[doc(hidden)]
+pub use util::runtime::block_sigpipe_on_current_thread;
 
 // === Compile-time guarantees on auto-traits ===
 //

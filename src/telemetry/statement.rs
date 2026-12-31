@@ -24,6 +24,12 @@ pub(crate) struct StatementTelemetry {
     observer: Arc<dyn StatementOperationObserver>,
 }
 
+impl std::fmt::Debug for StatementTelemetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatementTelemetry").finish_non_exhaustive()
+    }
+}
+
 impl StatementTelemetry {
     pub(crate) fn noop() -> Self {
         Self {
@@ -365,6 +371,50 @@ mod tests {
         fn metrics(&self) -> Option<ResultReaderMetrics> {
             Some(self.metrics)
         }
+    }
+
+    #[tokio::test]
+    async fn failed_volume_completion_finalizes_statement_with_error() {
+        let connection = Arc::new(CapturingConnectionTelemetry::default());
+        let telemetry = StatementTelemetry::new(
+            connection.clone(),
+            StatementType::Sql,
+            OperationType::ExecuteStatement,
+        );
+        let batch = RecordBatch::try_from_iter([(
+            "n",
+            Arc::new(arrow_array::Int64Array::from(vec![1])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let reader = crate::reader::test_utils::MockReader::new(vec![batch]);
+        let mut stream = ResultStream::from_reader(Box::new(reader)).await.unwrap();
+        stream.attach_telemetry(telemetry);
+        let manifest: crate::types::sea::ResultManifest =
+            serde_json::from_value(serde_json::json!({
+                "is_volume_operation": true,
+                "format": "ARROW_STREAM",
+                "schema": {"column_count": 1, "columns": []},
+            }))
+            .unwrap();
+        let storage = Arc::new(crate::volume::Storage::new(
+            None,
+            Default::default(),
+            None,
+            Default::default(),
+            None,
+            tokio::runtime::Handle::current(),
+        ));
+        let volume = storage.transfer_state(Some(Vec::new()), None);
+        let error = stream
+            .complete_volume(Some(&manifest), Some(&volume), true)
+            .await
+            .unwrap_err();
+
+        drop(stream);
+
+        let events = connection.statement_events.lock().expect("events mutex");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].error_code, Some(error.code));
     }
 
     #[tokio::test]

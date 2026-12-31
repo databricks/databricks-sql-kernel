@@ -91,7 +91,7 @@ use crate::metadata::thrift_shape::{
     GET_PROCEDURES_SCHEMA, GET_PROCEDURE_COLUMNS_SCHEMA, GET_SCHEMAS_SCHEMA, GET_TABLES_SCHEMA,
 };
 use crate::reader::{EmptyReader, InMemoryReader};
-use crate::result_stream::{ResultBatch, ResultStream};
+use crate::result_stream::{ResultBatch, ResultStream, StatementCloseGuard};
 use crate::session::SessionInner;
 use crate::statement::Statement;
 use crate::telemetry::{ExecutionResultFormat, OperationType, StatementTelemetry, StatementType};
@@ -166,6 +166,16 @@ fn normalize_native_metadata_batch(
                     ))
                 })?
             };
+
+            if field.name() == "TABLE_TYPE" {
+                let values = column
+                    .as_any()
+                    .downcast_ref::<arrow_array::StringArray>()
+                    .ok_or_else(|| Error::data_loss().message("TABLE_TYPE is not Utf8"))?;
+                return Ok(Arc::new(arrow_array::StringArray::from_iter(
+                    values.iter().map(|value| Some(value.unwrap_or(""))),
+                )) as ArrayRef);
+            }
 
             if field.name() != "ORDINAL_POSITION" {
                 return Ok(column);
@@ -492,38 +502,34 @@ pub struct Metadata {
 
 struct TablesExecution {
     raw: ExecuteResult,
-    close_guard: Option<TablesCloseGuard>,
+    close_guard: Option<StatementCloseGuard>,
 }
 
 type TablesExecutionTask = tokio::task::JoinHandle<Result<Option<TablesExecution>>>;
 
-struct TablesCloseGuard {
-    session: Arc<SessionInner>,
-    statement_id: String,
-}
+/// Finalizes metadata telemetry when a metadata future is dropped before
+/// reaching `finish_metadata_call`: as cancelled, or as an internal error when a
+/// panic is unwinding the future.
+struct MetadataTelemetryGuard(Option<StatementTelemetry>);
 
-impl TablesCloseGuard {
-    fn start_close(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        let statement_id = std::mem::take(&mut self.statement_id);
-        if statement_id.is_empty() {
-            return None;
-        }
-        let transport = Arc::clone(self.session.transport());
-        let span = self.session.log_span().clone();
-        Some(
-            self.session.runtime_handle().spawn(
-                async move {
-                    transport.close_statement(&statement_id).await.ok();
-                }
-                .instrument(span),
-            ),
-        )
+impl std::ops::Deref for MetadataTelemetryGuard {
+    type Target = StatementTelemetry;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("metadata telemetry guard active")
     }
 }
 
-impl Drop for TablesCloseGuard {
+impl Drop for MetadataTelemetryGuard {
     fn drop(&mut self) {
-        drop(self.start_close());
+        if let Some(telemetry) = self.0.take() {
+            let error = if std::thread::panicking() {
+                Error::internal().message("panic in metadata operation")
+            } else {
+                Error::cancelled().message("Metadata operation canceled")
+            };
+            telemetry.finalize(Some(&error));
+        }
     }
 }
 
@@ -532,9 +538,11 @@ impl Metadata {
         Self { session }
     }
 
-    fn metadata_telemetry(&self, operation_type: OperationType) -> StatementTelemetry {
-        self.session
-            .statement_telemetry_observer(StatementType::Metadata, operation_type)
+    fn metadata_telemetry(&self, operation_type: OperationType) -> MetadataTelemetryGuard {
+        MetadataTelemetryGuard(Some(
+            self.session
+                .statement_telemetry_observer(StatementType::Metadata, operation_type),
+        ))
     }
 
     fn observe_raw_result(telemetry: &StatementTelemetry, raw: &ExecuteResult) {
@@ -547,9 +555,13 @@ impl Metadata {
     }
 
     fn finish_metadata_call(
-        telemetry: StatementTelemetry,
+        mut telemetry: MetadataTelemetryGuard,
         result: Result<ResultStream>,
     ) -> Result<ResultStream> {
+        let telemetry = telemetry
+            .0
+            .take()
+            .expect("metadata telemetry guard already finished");
         match result {
             Ok(mut stream) => {
                 stream.attach_telemetry(telemetry);
@@ -593,7 +605,8 @@ impl Metadata {
             Err(error) => Err(error),
         };
 
-        if let Err(error) = executed.close().await {
+        if let Err(error) = crate::auth::call_context::without_call_context(executed.close()).await
+        {
             debug!(
                 error = %error,
                 "failed to close CURRENT_CATALOG() statement"
@@ -604,6 +617,7 @@ impl Metadata {
 
     async fn current_catalog_and_schema(&self) -> Result<(String, String)> {
         let mut statement = Statement::new(Arc::clone(&self.session));
+        statement.enable_abort_cleanup();
         statement
             .spec()
             .sql("SELECT CURRENT_CATALOG(), CURRENT_SCHEMA()");
@@ -641,7 +655,8 @@ impl Metadata {
             Err(error) => Err(error),
         };
 
-        if let Err(error) = executed.close().await {
+        if let Err(error) = crate::auth::call_context::without_call_context(executed.close()).await
+        {
             debug!(error = %error, "failed to close current catalog/schema statement");
         }
         namespace
@@ -806,9 +821,9 @@ impl Metadata {
     /// "must not contain a search pattern", so catalog wildcarding is a
     /// `getTables`-only behaviour.
     ///
-    /// `table_types`, when `Some(non-empty)`, filters the result to
-    /// rows whose `TABLE_TYPE` matches one of the listed strings —
-    /// matches `java.sql.DatabaseMetaData.getTables` behaviour.
+    /// `table_types`, when `Some(non-empty)`, keeps rows whose known
+    /// `TABLE_TYPE` matches one of the listed strings. Rows whose type is
+    /// null or empty also pass through, matching legacy Thrift behaviour.
     /// Databricks `SHOW TABLES` itself does not accept a type filter,
     /// so the filter is applied kernel-side after reshape.
     pub async fn list_tables(
@@ -1107,25 +1122,12 @@ impl Metadata {
                 .await?
             }
         };
-        let Some(TablesExecution {
-            raw,
-            mut close_guard,
-        }) = execution
-        else {
+        let Some(TablesExecution { raw, close_guard }) = execution else {
             return Ok(Vec::new());
         };
-        // Read + reshape into `out`. Capture the result rather than `?`-ing
-        // out early: the fan-out opens one statement per catalog and
-        // `ExecuteResult` has no Drop-based close, so a mid-stream read
-        // error must still close this statement or it leaks server-side.
-        // TablesCloseGuard also reaps it if this future is dropped mid-read;
-        // an already-started close finishes independently of its awaiter.
-        //
-        // `close_id` returns an empty id when the server already reported
-        // `status.state == Closed` (statement reaped server-side); skip the
-        // redundant CloseStatement DELETE in that case, mirroring the
-        // streaming metadata paths and the regular-query path in
-        // `statement/mutable.rs`.
+        // The guard closes this statement on every exit, including a mid-stream
+        // read error or an aborted metadata task. `close_id` is empty when the
+        // server already reported the statement Closed.
         let native = is_native_metadata_result(&raw);
         let mut reader = raw.reader;
         let read: Result<Vec<arrow_array::RecordBatch>> = async {
@@ -1150,11 +1152,12 @@ impl Metadata {
             Ok(out)
         }
         .await;
-        // Best-effort close on every exit (success or error), unless the
-        // statement was already closed server-side.
-        let close_task = close_guard.as_mut().and_then(TablesCloseGuard::start_close);
-        if let Some(close_task) = close_task {
-            close_task.await.ok();
+        if let Some(guard) = close_guard {
+            self.session
+                .runtime_handle()
+                .spawn(guard.close().instrument(self.session.log_span().clone()))
+                .await
+                .ok();
         }
         read
     }
@@ -1182,11 +1185,7 @@ impl Metadata {
             Err(error) if thrift_shape::is_object_not_found(&error) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let statement_id = close_id(&raw);
-        let close_guard = (!statement_id.is_empty()).then(|| TablesCloseGuard {
-            session: Arc::clone(&self.session),
-            statement_id,
-        });
+        let close_guard = StatementCloseGuard::new(Arc::clone(&self.session), close_id(&raw));
         Ok(Some(TablesExecution { raw, close_guard }))
     }
 
@@ -1794,6 +1793,85 @@ mod tests {
         assert_eq!(ordinals.value(0), 1);
         assert_eq!(ordinals.value(1), 2);
         assert!(ordinals.is_null(2));
+    }
+
+    #[test]
+    fn native_metadata_preserves_null_and_empty_table_types_as_empty() {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "TABLE_TYPE",
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(arrow_array::StringArray::from(vec![
+                Some(""),
+                None,
+                Some("VIEW"),
+            ]))],
+        )
+        .unwrap();
+        let public_schema = Arc::new(Schema::new(vec![Field::new(
+            "TABLE_TYPE",
+            DataType::Utf8,
+            false,
+        )]));
+
+        let normalized = normalize_native_metadata_batch(&batch, public_schema).unwrap();
+        let table_types = normalized.column(0).as_string::<i32>();
+
+        assert_eq!(
+            table_types.iter().collect::<Vec<_>>(),
+            vec![Some(""), Some(""), Some("VIEW")]
+        );
+    }
+
+    #[test]
+    fn native_tables_filter_retains_null_and_empty_table_types() {
+        let mut fields = GET_TABLES_SCHEMA
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect::<Vec<_>>();
+        fields[3] = Field::new("TABLE_TYPE", DataType::Utf8, true);
+        let nulls = || Arc::new(arrow_array::StringArray::from(vec![None::<&str>; 3])) as ArrayRef;
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["main"; 3])),
+                Arc::new(arrow_array::StringArray::from(vec!["default"; 3])),
+                Arc::new(arrow_array::StringArray::from(vec![
+                    "empty", "null", "view",
+                ])),
+                Arc::new(arrow_array::StringArray::from(vec![
+                    Some(""),
+                    None,
+                    Some("VIEW"),
+                ])),
+                nulls(),
+                nulls(),
+                nulls(),
+                nulls(),
+                nulls(),
+                nulls(),
+            ],
+        )
+        .unwrap();
+
+        let normalized =
+            normalize_native_metadata_batch(&batch, GET_TABLES_SCHEMA.clone()).unwrap();
+        let tables =
+            thrift_shape::process_native_tables(&normalized, Some("main"), Some(&["TABLE"]))
+                .unwrap();
+
+        assert_eq!(tables.num_rows(), 2);
+        assert_eq!(
+            tables
+                .column(2)
+                .as_string::<i32>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some("empty"), Some("null")]
+        );
     }
 
     #[test]
