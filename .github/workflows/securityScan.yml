@@ -14,7 +14,7 @@ name: Security Scan
 #     scored against CVSS) silently bypassed a CVSS-numeric gate and
 #     defeated the exact class of CVE this workflow is meant to catch.
 #
-#   - cron (weekly): same fail-on-any policy, plus an HTML email so
+#   - cron (daily): same fail-on-any policy, plus an HTML email so
 #     emerging findings are visible to humans, not just buried in CI.
 #
 #   - workflow_dispatch: behaves like the cron run.
@@ -58,7 +58,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    - cron: '0 0 * * 0'  # Every Sunday at midnight UTC
+    - cron: '0 0 * * *'  # Every day at midnight UTC
   workflow_dispatch:
 
 concurrency:
