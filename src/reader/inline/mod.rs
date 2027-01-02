@@ -37,4 +37,4 @@ mod provider;
 mod streaming;
 
 pub use provider::InlineArrowProvider;
-pub(crate) use streaming::{InlineChunkSource, InlineStreamingProvider};
+pub(crate) use streaming::{DecodedInlineChunk, InlineChunkSource, InlineStreamingProvider};

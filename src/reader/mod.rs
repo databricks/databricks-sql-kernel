@@ -42,7 +42,7 @@ use arrow_ipc::reader::StreamReader;
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use std::io::Cursor;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 pub use cloudfetch::StreamingCloudFetchProvider as CloudFetchReader;
@@ -121,6 +121,53 @@ impl ResultReaderFactory {
         response: &ExecuteResponse,
         session_attribution: SessionAttribution,
     ) -> Result<Box<dyn ResultReader + Send>> {
+        let transport = self.transport()?;
+        let fetched = if transport.is_all_purpose_cluster() {
+            let schema = Self::apc_arrow_schema(response.manifest.as_ref())?;
+            let has_payload = response
+                .result
+                .as_ref()
+                .is_some_and(|data| data.has_payload());
+            let has_continuation = response.result.as_ref().is_some_and(|data| {
+                data.inline_next_chunk_index.is_some() || data.next_chunk_internal_link.is_some()
+            });
+            if (response.result.is_none() && schema.is_some_and(|s| !s.fields().is_empty()))
+                || (!has_payload && has_continuation)
+            {
+                // Payload-free pages do not choose inline versus external delivery.
+                let mut manifest = response.manifest.clone();
+                let mut chunk_index = response
+                    .result
+                    .as_ref()
+                    .and_then(|data| data.inline_next_chunk_index)
+                    .unwrap_or(0);
+                loop {
+                    let (page_manifest, data) = transport
+                        .apc_result_page(statement_id, chunk_index, 0, session_attribution)
+                        .await?;
+                    merge_page_manifest(&mut manifest, page_manifest);
+                    Self::apc_arrow_schema(manifest.as_ref())?;
+                    check_next_chunk_index(chunk_index, data.inline_next_chunk_index)?;
+                    if !data.has_payload() {
+                        if let Some(next) = data.inline_next_chunk_index {
+                            chunk_index = next;
+                            continue;
+                        }
+                    }
+                    break Some(ExecuteResponse {
+                        statement_id: statement_id.to_owned(),
+                        status: response.status.clone(),
+                        manifest,
+                        result: Some(data),
+                    });
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let response = fetched.as_ref().unwrap_or(response);
         let inner = self.create_inner_reader(statement_id, response, session_attribution)?;
         Ok(Box::new(
             ResultPostProcessor::new(
@@ -185,16 +232,37 @@ impl ResultReaderFactory {
         // Pending / Running state with `total_chunk_count == Some(0)`
         // would silently lose the error signal — re-gate here if that
         // ever changes.
-        if matches!(
-            response.manifest.as_ref().and_then(|m| m.total_chunk_count),
-            Some(0)
-        ) {
+        let is_apc = self.transport()?.is_all_purpose_cluster();
+        let apc_schema = if is_apc {
+            Self::apc_arrow_schema(response.manifest.as_ref())?
+        } else {
+            None
+        };
+        if !is_apc
+            && matches!(
+                response.manifest.as_ref().and_then(|m| m.total_chunk_count),
+                Some(0)
+            )
+        {
             crate::klog::info!(
                 statement_id,
                 "Manifest reports total_chunk_count=0; short-circuiting to empty reader",
             );
             let schema = Self::extract_empty_schema_from_manifest(response.manifest.as_ref())?;
             return Ok(Box::new(EmptyReader::new(schema)));
+        }
+
+        if is_apc
+            && response.result.as_ref().is_none_or(|data| {
+                !data.has_payload()
+                    && data.inline_next_chunk_index.is_none()
+                    && data.next_chunk_internal_link.is_none()
+            })
+        {
+            // A terminal empty page is EOF, including schema-bearing zero-row SELECTs.
+            return Ok(Box::new(EmptyReader::new(
+                apc_schema.unwrap_or_else(|| Arc::new(Schema::empty())),
+            )));
         }
 
         // Check result data for CloudFetch or inline results
@@ -212,9 +280,14 @@ impl ResultReaderFactory {
             if let Some(ref external_links) = result.external_links {
                 if !external_links.is_empty() {
                     if !self.config.enabled {
-                        return Err(Error::data_loss().message(
+                        let error = Error::data_loss().message(
                             "CloudFetch is disabled, but the server returned cloud-storage result links",
-                        ));
+                        );
+                        return Err(if is_apc {
+                            error.with_sql_state("HY000")
+                        } else {
+                            error
+                        });
                     }
                     // `total_chunk_count` is forwarded purely as a
                     // transition-period guard. The link fetcher uses
@@ -223,8 +296,16 @@ impl ResultReaderFactory {
                     // bounded SEA API authoritative signal). See
                     // `SeaChunkLinkFetcher::decode_continuation` for
                     // the bridge logic.
-                    let total_chunk_count =
-                        response.manifest.as_ref().and_then(|m| m.total_chunk_count);
+                    let total_chunk_count = if is_apc {
+                        None
+                    } else {
+                        response.manifest.as_ref().and_then(|m| m.total_chunk_count)
+                    };
+                    if is_apc && apc_schema.is_none() {
+                        return Err(malformed_result(
+                            "APC Arrow result is missing manifest.arrow_schema",
+                        ));
+                    }
                     crate::klog::info!(
                         statement_id,
                         "Using CloudFetch reader: {} initial external links, total_chunks={:?}",
@@ -237,9 +318,38 @@ impl ResultReaderFactory {
                         external_links,
                         total_chunk_count,
                         compression,
+                        apc_schema,
                         session_attribution,
                     );
                 }
+            }
+
+            if is_apc {
+                let manifest = response
+                    .manifest
+                    .as_ref()
+                    .ok_or_else(|| malformed_result("APC Arrow result is missing its manifest"))?;
+                let schema = apc_schema.clone().ok_or_else(|| {
+                    malformed_result("APC Arrow result is missing manifest.arrow_schema")
+                })?;
+                let initial = InlineStreamingProvider::decode_page(manifest, result, 0, 0, None)?;
+                let source = Arc::new(AttributedInlineChunkSource {
+                    client: self.transport()?,
+                    session_attribution,
+                    manifest: Some(Mutex::new(Some(manifest.clone()))),
+                    schema: Some(schema.clone()),
+                });
+                let provider = InlineStreamingProvider::from_batches(
+                    source,
+                    statement_id.to_owned(),
+                    initial,
+                    compression,
+                    self.config.inline_max_chunks_in_memory,
+                    true,
+                    Some(schema),
+                    self.runtime_handle.clone(),
+                )?;
+                return Ok(Box::new(InlineStreamingReader::new(provider)));
             }
 
             // Priority 2: Inline Arrow (attachment present)
@@ -414,6 +524,43 @@ impl ResultReaderFactory {
         }
     }
 
+    fn check_apc_format(manifest: &ResultManifest) -> Result<()> {
+        match manifest.format.as_str() {
+            "ARROW_BATCH" | "ARROW_STREAM" => Ok(()),
+            "COLUMN_BASED_SET" => Err(Error::not_implemented()
+                .message("APC COLUMN_BASED_SET results are not supported")
+                .with_sql_state("HYC00")),
+            _ => Err(malformed_result("unknown APC result format")),
+        }
+    }
+
+    /// APC requires a physical schema for Arrow results, not deprecated totals.
+    fn apc_arrow_schema(manifest: Option<&ResultManifest>) -> Result<Option<SchemaRef>> {
+        let Some(manifest) = manifest else {
+            return Ok(None);
+        };
+        Self::check_apc_format(manifest)?;
+        let Some(bytes) = manifest.arrow_schema.as_deref() else {
+            if !manifest.schema.columns.is_empty() || manifest.schema.column_count > 0 {
+                return Err(malformed_result(
+                    "APC Arrow result is missing manifest.arrow_schema",
+                ));
+            }
+            return Ok(None);
+        };
+        let schema = StreamReader::try_new(Cursor::new(bytes), None)
+            .map_err(|_| malformed_result("invalid APC manifest.arrow_schema"))?
+            .schema();
+        if !manifest.schema.columns.is_empty()
+            && schema.fields().len() != manifest.schema.columns.len()
+        {
+            return Err(malformed_result(
+                "APC manifest schemas have different column counts",
+            ));
+        }
+        Ok(Some(schema))
+    }
+
     /// Reconstruct the logical Arrow schema from SEA's structured manifest.
     ///
     /// The post-processor uses this to interpret physical attachments. Empty
@@ -540,6 +687,7 @@ impl ResultReaderFactory {
         external_links: &[CloudFetchLink],
         total_chunk_count: Option<i64>,
         compression: CompressionCodec,
+        apc_schema: Option<SchemaRef>,
         session_attribution: SessionAttribution,
     ) -> Result<Box<dyn ResultReader + Send>> {
         crate::klog::debug!(
@@ -569,11 +717,15 @@ impl ResultReaderFactory {
         let link_fetcher: Arc<dyn crate::reader::cloudfetch::ChunkLinkFetcher> =
             Arc::new(SeaChunkLinkFetcherHandle::new(fetcher));
 
-        let chunk_downloader = Arc::new(ChunkDownloader::new(
+        let mut chunk_downloader = ChunkDownloader::new(
             self.http_client.clone(),
             compression,
             self.config.speed_threshold_mbps,
-        ));
+        );
+        if let Some(schema) = apc_schema {
+            chunk_downloader = chunk_downloader.with_apc_schema(schema);
+        }
+        let chunk_downloader = Arc::new(chunk_downloader);
 
         let provider = StreamingCloudFetchProvider::new(
             self.config.clone(),
@@ -642,6 +794,8 @@ impl ResultReaderFactory {
             Arc::new(AttributedInlineChunkSource {
                 client: self.transport()?,
                 session_attribution,
+                manifest: None,
+                schema: None,
             });
         let provider = InlineStreamingProvider::new(
             source,
@@ -661,10 +815,42 @@ impl ResultReaderFactory {
     }
 }
 
+fn malformed_result(message: &str) -> Error {
+    Error::data_loss().message(message).with_sql_state("HY000")
+}
+
+fn check_next_chunk_index(chunk_index: i64, next: Option<i64>) -> Result<()> {
+    if let Some(next) = next.filter(|next| *next <= chunk_index) {
+        return Err(Error::data_loss().message(format!(
+            "Server returned non-monotonic next_chunk_index: \
+             chunk={chunk_index} next_chunk_index={next}; refusing to spin"
+        )));
+    }
+    Ok(())
+}
+
+/// Retain the schema/codec when a continuation only carries changed metadata.
+fn merge_page_manifest(retained: &mut Option<ResultManifest>, page: Option<ResultManifest>) {
+    let Some(mut page) = page else { return };
+    if let Some(previous) = retained.take() {
+        if page.format.is_empty() {
+            page.format = previous.format;
+        }
+        if page.schema.columns.is_empty() {
+            page.schema = previous.schema;
+        }
+        page.arrow_schema = page.arrow_schema.or(previous.arrow_schema);
+        page.result_compression = page.result_compression.or(previous.result_compression);
+    }
+    *retained = Some(page);
+}
+
 #[derive(Debug)]
 struct AttributedInlineChunkSource {
     client: Arc<dyn Transport>,
     session_attribution: SessionAttribution,
+    manifest: Option<Mutex<Option<ResultManifest>>>,
+    schema: Option<SchemaRef>,
 }
 
 #[async_trait]
@@ -683,6 +869,39 @@ impl inline::InlineChunkSource for AttributedInlineChunkSource {
                 self.session_attribution,
             )
             .await
+    }
+
+    async fn get_decoded_chunk(
+        &self,
+        statement_id: &str,
+        chunk_index: i64,
+        row_offset: i64,
+        compression: CompressionCodec,
+    ) -> Result<inline::DecodedInlineChunk> {
+        if let Some(manifest) = &self.manifest {
+            let (page_manifest, data) = self
+                .client
+                .apc_result_page(
+                    statement_id,
+                    chunk_index,
+                    row_offset,
+                    self.session_attribution,
+                )
+                .await?;
+            let mut manifest = manifest.lock().unwrap_or_else(|e| e.into_inner());
+            merge_page_manifest(&mut manifest, page_manifest);
+            return InlineStreamingProvider::decode_page(
+                manifest.as_ref().expect("retained inline manifest"),
+                &data,
+                chunk_index,
+                row_offset,
+                self.schema.as_ref(),
+            );
+        }
+        let chunk = self
+            .get_inline_chunk(statement_id, chunk_index, row_offset)
+            .await?;
+        inline::DecodedInlineChunk::decode(chunk, compression)
     }
 }
 
@@ -2186,6 +2405,7 @@ mod tests {
                 // Non-empty inline payload, but per-chunk
                 // continuation is missing.
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
+                inline_arrow_batches: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(0),
@@ -2228,6 +2448,7 @@ mod tests {
                 // test. If we ever hit `data_loss` mentioning
                 // `total_chunk_count`, the guard erroneously fired.
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
+                inline_arrow_batches: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),
@@ -2261,6 +2482,7 @@ mod tests {
                 next_chunk_internal_link: None,
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
+                inline_arrow_batches: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 // Critical: row_count missing on an
@@ -2295,6 +2517,7 @@ mod tests {
                 next_chunk_internal_link: None,
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
+                inline_arrow_batches: None,
                 inline_chunk_index: None,
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),
@@ -2342,6 +2565,7 @@ mod tests {
                 next_chunk_internal_link: None,
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
+                inline_arrow_batches: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(0),
@@ -2399,6 +2623,7 @@ mod tests {
                 next_chunk_internal_link: None,
                 external_links: None,
                 inline_arrow_data: Some(vec![1u8, 2, 3]),
+                inline_arrow_batches: None,
                 inline_chunk_index: Some(0),
                 inline_row_offset: Some(0),
                 inline_row_count: Some(1),

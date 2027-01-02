@@ -42,6 +42,7 @@ pub struct ChunkDownloader {
     http_client: Arc<DatabricksHttpClient>,
     compression: CompressionCodec,
     speed_threshold_mbps: f64,
+    apc_schema: Option<arrow_schema::SchemaRef>,
 }
 
 impl ChunkDownloader {
@@ -60,7 +61,13 @@ impl ChunkDownloader {
             http_client,
             compression,
             speed_threshold_mbps,
+            apc_schema: None,
         }
+    }
+
+    pub(crate) fn with_apc_schema(mut self, schema: arrow_schema::SchemaRef) -> Self {
+        self.apc_schema = Some(schema);
+        self
     }
 
     /// Download a chunk from the given link.
@@ -149,7 +156,34 @@ impl ChunkDownloader {
         }
 
         // Parse Arrow IPC data
-        let batches = parse_arrow_ipc(&bytes, self.compression)?;
+        let mut batches = parse_arrow_ipc(&bytes, self.compression).map_err(|error| {
+            if self.apc_schema.is_some() {
+                Error::data_loss()
+                    .message("invalid APC external Arrow stream")
+                    .with_sql_state("HY000")
+            } else {
+                error
+            }
+        })?;
+        if let Some(ref schema) = self.apc_schema {
+            if batches.is_empty() {
+                batches.push(RecordBatch::new_empty(schema.clone()));
+            }
+            for batch in &mut batches {
+                // Names and metadata are not a physical value-type contract.
+                // Reuse the cursor's schema, just as inline continuations do.
+                *batch = RecordBatch::try_new_with_options(
+                    schema.clone(),
+                    batch.columns().to_vec(),
+                    &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+                )
+                .map_err(|_| {
+                    Error::data_loss()
+                        .message("APC external payload changed its value types")
+                        .with_sql_state("HY000")
+                })?;
+            }
+        }
 
         debug!(
             "Parsed chunk {}: {} batches, {} total rows",
@@ -169,7 +203,11 @@ impl ChunkDownloader {
         // `row_count`. The inline-Arrow path clamps via the manifest's
         // `total_row_count`; this is the CloudFetch-side equivalent so
         // both transports return exactly N rows.
-        let batches = Self::trim_to_row_count(batches, link.row_count);
+        let batches = if self.apc_schema.is_some() {
+            batches
+        } else {
+            Self::trim_to_row_count(batches, link.row_count)
+        };
 
         Ok(batches)
     }

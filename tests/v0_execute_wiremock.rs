@@ -3480,6 +3480,7 @@ fn scalar_execution_types_preserve_exhaustive_construction() {
     };
     let _request = ExecuteStatementRequest {
         warehouse_id: None,
+        backend_compute: None,
         statement: "SELECT 1".into(),
         session_id: None,
         session_version: None,
@@ -3494,6 +3495,106 @@ fn scalar_execution_types_preserve_exhaustive_construction() {
         parameters: params.parameters,
         query_tags: params.query_tags,
     };
+}
+
+#[tokio::test]
+async fn warehouse_empty_arrow_schema_preserves_legacy_none_and_fallback() {
+    for values in [vec![], vec![42]] {
+        let server = MockServer::start().await;
+        mount_create_session(&server).await;
+        mount_close_any_statement(&server).await;
+        let expected_rows = values.len();
+        let batch = int64_batch("value", values);
+        let mut body: serde_json::Value =
+            serde_json::from_str(&succeeded_inline_body("warehouse-empty-schema", &batch)).unwrap();
+        body["manifest"]["arrow_schema"] = json!("");
+        if expected_rows == 0 {
+            body["manifest"]["total_chunk_count"] = json!(0);
+            body.as_object_mut().unwrap().remove("result");
+        }
+        let wire: databricks_sql_kernel::types::StatementExecutionResponse =
+            serde_json::from_value(body.clone()).unwrap();
+        assert!(
+            wire.manifest.unwrap().arrow_schema.is_none(),
+            "warehouse empty schema must deserialize as absent"
+        );
+        mount_execute(&server, body.to_string()).await;
+        let session = open_session(&server).await;
+        let mut statement = session.statement();
+        statement.spec().sql("SELECT value");
+        let mut executed = statement.execute().await.unwrap();
+        assert_eq!(executed.schema().field(0).data_type(), &DataType::Int64);
+        let batches = drain(executed.result_stream_mut()).await;
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            expected_rows
+        );
+        if expected_rows != 0 {
+            assert_eq!(
+                batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+                42
+            );
+        }
+        executed.close().await.unwrap();
+        statement.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn warehouse_internal_link_does_not_hide_inline_native_count() {
+    let server = MockServer::start().await;
+    mount_create_session(&server).await;
+    mount_close_any_statement(&server).await;
+    mount_execute(
+        &server,
+        json!({"statement_id":"warehouse-inline-count", "status":{"state":"PENDING"}}).to_string(),
+    )
+    .await;
+    let counts = native_batch_counts(vec![Some(1)], Some(vec![Some(2)]));
+    let mut terminal: serde_json::Value =
+        serde_json::from_str(&succeeded_inline_body("warehouse-inline-count", &counts)).unwrap();
+    terminal["result"]["next_chunk_internal_link"] = json!("/legacy-internal-link");
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/warehouse-inline-count"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(terminal))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let session = open_session(&server).await;
+    let mut statement = session.statement();
+    statement.spec().sql("INSERT INTO t VALUES (?)");
+    for value in [1, 2] {
+        statement
+            .spec()
+            .param(1, TypedValue::Int64(value))
+            .unwrap()
+            .add_parameter_set();
+    }
+    let executed = statement.submit().await.unwrap();
+    assert!(matches!(
+        executed.status().await.unwrap(),
+        databricks_sql_kernel::StatementStatus::Succeeded
+    ));
+    assert_eq!(executed.num_modified_rows(), Some(2));
+    executed.close().await.unwrap();
+    statement.close().await.unwrap();
+    session.close().await.unwrap();
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "GET")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

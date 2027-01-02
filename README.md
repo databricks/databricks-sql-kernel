@@ -58,6 +58,20 @@ splitting, packaging, and binary-identity guidance.
 
 See [CONNECTION_PARAMETERS.md](CONNECTION_PARAMETERS.md) for every connection, auth, and session parameter the kernel accepts — its meaning, default value, and the config struct it lives on.
 
+### All-purpose cluster SEA connections
+
+`ConnectionConfig::from_http_path` accepts `/o/<org>/<cluster>` and
+`/sql/protocolv1/o/<org>/<cluster>`, with an optional leading slash.
+Keywords ignore case; concrete, nonempty identifiers retain case.
+Malformed paths, trailing slashes, extra segments, queries, fragments, and
+legacy `cliservice` placeholders fail with `HY009`.
+
+Unbound direct, prepared, and async SQL support complete Arrow results.
+Parameters/native arrays, remote catalogs, and `COLUMN_BASED_SET` fail with `HYC00`.
+APC results are take-once; a second read fails.
+
+`Session::is_all_purpose_cluster` identifies an open session's target without I/O.
+
 ## Community and support
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to propose changes. Participation is

@@ -171,7 +171,9 @@ pub(crate) struct SeaChunkLinkFetcher {
     /// Statement ID this fetcher is bound to
     statement_id: String,
     session_attribution: SessionAttribution,
-    /// Cached links by chunk index
+    /// APC keeps server cursors in cached links and uses contiguous cache keys for scheduling.
+    is_apc: bool,
+    /// Cached links by scheduling position
     links: DashMap<i64, CloudFetchLink>,
     /// Next chunk index to ask the server for. Initialised from the
     /// last initial link's `next_chunk_index` (the server tells us
@@ -382,11 +384,18 @@ impl SeaChunkLinkFetcher {
         session_attribution: SessionAttribution,
     ) -> Self {
         let statement_id = statement_id.into();
+        let is_apc = client.is_all_purpose_cluster();
+        let total_chunk_count = if is_apc { None } else { total_chunk_count };
         let links = DashMap::new();
 
-        // Store initial links.
-        for link in initial_links {
-            links.insert(link.chunk_index, link.clone());
+        // Preserve server chunk indices in the cache; APC indices need not be contiguous.
+        for (position, link) in initial_links.iter().enumerate() {
+            let key = if is_apc {
+                position as i64
+            } else {
+                link.chunk_index
+            };
+            links.insert(key, link.clone());
         }
 
         // Compute continuation. Highest chunk_index in the initial
@@ -417,8 +426,12 @@ impl SeaChunkLinkFetcher {
                 // `next_chunk_index` ≤ already-cached
                 // `chunk_index`, force forward progress so the
                 // prefetch loop can't re-issue the same RPC.
-                let next_idx = cont.next_fetch_index.max(initial_floor);
-                let clamp_fired = !cont.eos && cont.next_fetch_index < initial_floor;
+                let next_idx = if is_apc {
+                    cont.next_fetch_index
+                } else {
+                    cont.next_fetch_index.max(initial_floor)
+                };
+                let clamp_fired = !is_apc && !cont.eos && cont.next_fetch_index < initial_floor;
                 (
                     next_idx,
                     cont.eos,
@@ -449,6 +462,7 @@ impl SeaChunkLinkFetcher {
             client,
             statement_id,
             session_attribution,
+            is_apc,
             links,
             next_server_fetch_index: AtomicI64::new(next_server_fetch_index),
             all_links_fetched: AtomicBool::new(all_links_fetched),
@@ -625,6 +639,16 @@ impl SeaChunkLinkFetcher {
     /// callers that need to report it, e.g. building a
     /// `ChunkLinkFetchResult`).
     fn apply_continuation(&self, last_link: &CloudFetchLink, site: &str) -> i64 {
+        if self.is_apc {
+            self.next_row_offset
+                .store(last_link.row_offset_after(), Ordering::Release);
+            if let Some(next) = last_link.next_chunk_index {
+                self.next_server_fetch_index.store(next, Ordering::Release);
+            } else {
+                self.all_links_fetched.store(true, Ordering::Release);
+            }
+            return self.next_server_fetch_index.load(Ordering::Acquire);
+        }
         // 1. Row-offset cursor — `fetch_max` so a slow sync-fallback
         //    completing late can never regress a faster prefetch.
         let next_row = last_link.row_offset_after();
@@ -691,8 +715,8 @@ impl SeaChunkLinkFetcher {
     /// - No prefetch is currently in progress
     /// - `next_server_fetch_index <= current_consumer_index + link_prefetch_window`
     fn maybe_trigger_prefetch(self: &Arc<Self>) {
-        // Quick checks without locks
-        if self.all_links_fetched.load(Ordering::Acquire) {
+        // APC retains on-demand paging; warehouse link prefetching is unchanged.
+        if self.is_apc || self.all_links_fetched.load(Ordering::Acquire) {
             return;
         }
 
@@ -780,8 +804,13 @@ impl SeaChunkLinkFetcher {
     async fn fetch_page(self: &Arc<Self>, chunk_index: i64, row_offset: i64) -> Result<bool> {
         let (page_index, mut completion) = {
             let mut in_flight = self.page_fetch.lock().unwrap();
+            let next = self.next_server_fetch_index.load(Ordering::Acquire);
             if self.all_links_fetched.load(Ordering::Acquire)
-                || chunk_index < self.next_server_fetch_index.load(Ordering::Acquire)
+                || if self.is_apc {
+                    chunk_index != next
+                } else {
+                    chunk_index < next
+                }
             {
                 return Ok(true);
             }
@@ -824,38 +853,116 @@ impl SeaChunkLinkFetcher {
         }
     }
 
-    async fn fetch_page_from_server(&self, chunk_index: i64, row_offset: i64) -> Result<bool> {
-        let result = self
+    fn scheduled_link(&self, position: i64) -> Option<CloudFetchLink> {
+        let mut link = self.links.get(&position)?.clone();
+        link.chunk_index = position;
+        link.next_chunk_index = (position + 1 < self.links.len() as i64
+            || !self.all_links_fetched.load(Ordering::Acquire))
+        .then_some(position + 1);
+        Some(link)
+    }
+
+    async fn result_links(
+        &self,
+        chunk_index: i64,
+        row_offset: i64,
+    ) -> Result<ChunkLinkFetchResult> {
+        if !self.is_apc {
+            return self
+                .client
+                .get_result_chunks(
+                    &self.statement_id,
+                    chunk_index,
+                    row_offset,
+                    self.session_attribution,
+                )
+                .await;
+        }
+        let (manifest, data) = self
             .client
-            .get_result_chunks(
+            .apc_result_page(
                 &self.statement_id,
                 chunk_index,
                 row_offset,
                 self.session_attribution,
             )
             .await?;
+        if let Some(manifest) = manifest.as_ref() {
+            crate::reader::ResultReaderFactory::check_apc_format(manifest)?;
+        }
+        if data.inline_arrow_data.is_some()
+            || data
+                .inline_arrow_batches
+                .as_ref()
+                .is_some_and(|b| !b.is_empty())
+        {
+            return Err(Error::data_loss()
+                .message("APC external continuation returned inline payload")
+                .with_sql_state("HY000"));
+        }
+        let links = data.external_links.unwrap_or_default();
+        let Some(last) = links.last() else {
+            return Ok(ChunkLinkFetchResult {
+                has_more: data.inline_next_chunk_index.is_some(),
+                next_chunk_index: data.inline_next_chunk_index,
+                next_row_offset: Some(row_offset),
+                links,
+            });
+        };
+        Ok(ChunkLinkFetchResult {
+            has_more: last.next_chunk_index.is_some(),
+            next_chunk_index: last.next_chunk_index,
+            next_row_offset: Some(last.row_offset_after()),
+            links,
+        })
+    }
+
+    async fn fetch_page_from_server(&self, chunk_index: i64, row_offset: i64) -> Result<bool> {
+        let result = self.result_links(chunk_index, row_offset).await?;
+        let (eos, mut next) = if let Some(last) = result.links.last() {
+            let cont = decode_continuation(last, self.total_chunk_count_hint);
+            (
+                cont.eos,
+                if self.is_apc {
+                    cont.next_fetch_index
+                } else {
+                    cont.next_fetch_index
+                        .max(last.chunk_index.saturating_add(1))
+                },
+            )
+        } else {
+            (
+                !result.has_more,
+                result
+                    .next_chunk_index
+                    .unwrap_or_else(|| chunk_index.saturating_add(1)),
+            )
+        };
+        if !self.is_apc || result.links.is_empty() {
+            next = next.max(self.next_server_fetch_index.load(Ordering::Acquire));
+        }
+        // Reject before caching; publish links before advancing the shared cursor or EOF.
+        if !eos && next <= chunk_index {
+            return Err(Error::invalid_state().message(format!(
+                "Link page did not advance past chunk {chunk_index}"
+            )));
+        }
         for link in &result.links {
-            self.links.insert(link.chunk_index, link.clone());
+            let position = if self.is_apc {
+                self.links.len() as i64
+            } else {
+                link.chunk_index
+            };
+            self.links.insert(position, link.clone());
         }
         if let Some(last_link) = result.links.last() {
             self.apply_continuation(last_link, "page fetch");
-            if !self.all_links_fetched.load(Ordering::Acquire)
-                && self.next_server_fetch_index.load(Ordering::Acquire) <= chunk_index
-            {
-                return Err(Error::invalid_state().message(format!(
-                    "Link page did not advance past chunk {chunk_index}"
-                )));
-            }
-        } else if !result.has_more {
+        } else if eos {
             self.all_links_fetched.store(true, Ordering::Release);
         } else {
-            // Retrying here could loop forever on a non-advancing continuation.
-            let advance_to = result
-                .next_chunk_index
-                .unwrap_or_else(|| chunk_index.saturating_add(1));
             self.next_server_fetch_index
-                .fetch_max(advance_to, Ordering::Release);
-            self.warn_empty_with_has_more("page fetch", chunk_index, advance_to);
+                .fetch_max(next, Ordering::Release);
+            self.warn_empty_with_has_more("page fetch", chunk_index, next);
         }
         Ok(!result.links.is_empty())
     }
@@ -909,6 +1016,29 @@ impl ChunkLinkFetcher for SeaChunkLinkFetcherHandle {
         let fetcher = &self.inner;
 
         self.note_scheduled(start_chunk_index);
+
+        if fetcher.is_apc {
+            while !fetcher.all_links_fetched.load(Ordering::Acquire)
+                && start_chunk_index >= fetcher.links.len() as i64
+            {
+                fetcher
+                    .fetch_page(
+                        fetcher.next_server_fetch_index.load(Ordering::Acquire),
+                        fetcher.next_row_offset.load(Ordering::Acquire),
+                    )
+                    .await?;
+            }
+            let end = fetcher.links.len() as i64;
+            let has_more = !fetcher.all_links_fetched.load(Ordering::Acquire);
+            return Ok(ChunkLinkFetchResult {
+                links: (start_chunk_index..end)
+                    .filter_map(|position| fetcher.scheduled_link(position))
+                    .collect(),
+                has_more,
+                next_chunk_index: has_more.then_some(end),
+                next_row_offset: Some(fetcher.next_row_offset.load(Ordering::Acquire)),
+            });
+        }
 
         while !fetcher.all_links_fetched.load(Ordering::Acquire)
             && start_chunk_index >= fetcher.next_server_fetch_index.load(Ordering::Acquire)
@@ -980,7 +1110,19 @@ impl ChunkLinkFetcher for SeaChunkLinkFetcherHandle {
         })
     }
 
-    async fn refetch_link(&self, chunk_index: i64, _row_offset: i64) -> Result<CloudFetchLink> {
+    async fn refetch_link(&self, chunk_index: i64, row_offset: i64) -> Result<CloudFetchLink> {
+        if self.inner.is_apc {
+            return self
+                .refetch_links_from(chunk_index, row_offset)
+                .await?
+                .into_iter()
+                .find(|link| link.chunk_index == chunk_index)
+                .ok_or_else(|| {
+                    Error::data_loss()
+                        .message("APC refresh omitted requested external link")
+                        .with_sql_state("HY000")
+                });
+        }
         let result = self
             .inner
             .client
@@ -1011,6 +1153,43 @@ impl ChunkLinkFetcher for SeaChunkLinkFetcherHandle {
         chunk_index: i64,
         row_offset: i64,
     ) -> Result<Vec<CloudFetchLink>> {
+        if self.inner.is_apc {
+            let old = self
+                .inner
+                .links
+                .get(&chunk_index)
+                .map(|link| link.clone())
+                .ok_or_else(|| {
+                    Error::data_loss()
+                        .message("unknown APC external link")
+                        .with_sql_state("HY000")
+                })?;
+            let fresh = self
+                .inner
+                .result_links(old.chunk_index, old.row_offset)
+                .await?;
+            let mut refreshed = Vec::new();
+            for link in fresh.links {
+                let position = self
+                    .inner
+                    .links
+                    .iter()
+                    .find(|cached| cached.chunk_index == link.chunk_index)
+                    .map(|cached| *cached.key());
+                if let Some(position) = position {
+                    self.inner.links.insert(position, link);
+                    if let Some(link) = self.inner.scheduled_link(position) {
+                        refreshed.push(link);
+                    }
+                }
+            }
+            if !refreshed.iter().any(|link| link.chunk_index == chunk_index) {
+                return Err(Error::data_loss()
+                    .message("APC refresh omitted requested external link")
+                    .with_sql_state("HY000"));
+            }
+            return Ok(refreshed);
+        }
         let result = self
             .inner
             .client
