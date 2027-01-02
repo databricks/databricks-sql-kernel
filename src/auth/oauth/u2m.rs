@@ -36,15 +36,16 @@
 //! the cache IS enabled the payload is always encrypted under the
 //! configured passphrase, because it carries that long-lived refresh token.
 
-use crate::auth::oauth::cache::TokenCache;
 use crate::auth::oauth::callback::CallbackServer;
 use crate::auth::oauth::oidc::OidcEndpoints;
+use crate::auth::oauth::persistence::{DiskTokenCache, TokenPersistence};
 use crate::auth::oauth::token::OAuthToken;
 use crate::auth::oauth::token_store::TokenStore;
 use crate::auth::AuthProvider;
 use crate::client::http::DatabricksHttpClient;
 use crate::kernel_error::{Error, Result};
 use crate::util::runtime::block_on_in_runtime;
+use futures::future::BoxFuture;
 use oauth2::basic::BasicClient;
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, CsrfToken, PkceCodeChallenge, RedirectUrl, RefreshToken,
@@ -62,23 +63,204 @@ const DEFAULT_CALLBACK_PORT: u16 = 8030;
 /// Default timeout for waiting for the OAuth callback.
 const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Persist `token` to the on-disk cache, or do nothing when disk caching
-/// is disabled (`passphrase` is `None`).
+/// How long one token-store call may take. A caller-supplied store calls back
+/// into host-language code, and a hung call must not hang connect or every
+/// query waiting on a refresh.
+const DEFAULT_TOKEN_STORE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The token store a provider loads from and saves to, with its call timeout.
+#[derive(Clone)]
+struct PersistenceHandle {
+    store: Arc<dyn TokenPersistence>,
+    timeout: Duration,
+    /// Refresh tokens this provider has taken up (loaded at open, spent or
+    /// received on a refresh, or saved), newest last. A stored token carrying
+    /// one of them is no newer than the token this provider holds.
+    known_refresh_tokens: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    /// Set while a store call's thread is running, including after the caller
+    /// stopped waiting for it.
+    call_in_flight: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Leaves out the remembered refresh tokens, and the store, whose `Debug` is
+/// caller code that may print what it holds.
+impl std::fmt::Debug for PersistenceHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistenceHandle")
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PersistenceHandle {
+    /// Runs one store call on its own thread, bounded by the timeout. Binding
+    /// stores may block inline (taking the Python GIL, a cgo call), which a
+    /// timeout on the future alone could not interrupt. A call that times out
+    /// keeps its thread until it returns; the thread is not in the runtime's
+    /// blocking pool, so it cannot stall runtime shutdown. `None` means it
+    /// timed out.
+    ///
+    /// Only one call runs at a time. While a timed-out call is still running,
+    /// later calls fail at once, so a hung store holds one thread rather than
+    /// one per refresh, and a late save cannot overwrite a newer one.
+    async fn call<T, F>(&self, call: F) -> Option<Result<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<dyn TokenPersistence>) -> BoxFuture<'static, Result<T>> + Send + 'static,
+    {
+        use std::sync::atomic::Ordering;
+        if self.call_in_flight.swap(true, Ordering::AcqRel) {
+            return Some(Err(
+                Error::internal().message("a previous OAuth token store call has not returned")
+            ));
+        }
+        // Cleared when the thread ends, even if the store panics.
+        struct ClearOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let in_flight = ClearOnDrop(Arc::clone(&self.call_in_flight));
+        let runtime = RuntimeHandle::current();
+        let store = Arc::clone(&self.store);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("kernel-token-store".to_string())
+            .stack_size(crate::util::runtime::runtime_thread_stack_size(
+                crate::util::runtime::ambient_rust_min_stack(),
+            ))
+            .spawn(move || {
+                let in_flight = in_flight;
+                let result = runtime.block_on(call(store));
+                // Before sending, so the caller's next call is not refused.
+                drop(in_flight);
+                let _ = sender.send(result);
+            });
+        if let Err(e) = spawned {
+            return Some(Err(Error::internal()
+                .message(format!("could not start an OAuth token store call: {e}"))));
+        }
+        match tokio::time::timeout(self.timeout, receiver).await {
+            Ok(Ok(result)) => Some(result),
+            Ok(Err(_)) => Some(Err(
+                Error::internal().message("OAuth token store call ended without a result")
+            )),
+            Err(_) => None,
+        }
+    }
+
+    fn remember_refresh_token(&self, refresh_token: Option<&str>) {
+        remember_refresh_token(&self.known_refresh_tokens, refresh_token);
+    }
+
+    /// Whether `stored` carries a refresh token this provider has taken up. A
+    /// token another session stored stays unseen until a refresh with it
+    /// succeeds, so a failed attempt is retried with it.
+    fn has_seen(&self, stored: &OAuthToken) -> bool {
+        let Some(refresh_token) = &stored.refresh_token else {
+            return false;
+        };
+        self.known_refresh_tokens
+            .lock()
+            .map(|known| known.contains(refresh_token))
+            .unwrap_or(false)
+    }
+
+    /// Loads the stored token, and whether this provider had already seen its
+    /// refresh token. An error or timeout is a cache miss, per
+    /// the [`TokenPersistence`] contract.
+    async fn load(
+        &self,
+        host: &str,
+        client_id: &str,
+        scopes: &[String],
+    ) -> Option<(OAuthToken, bool)> {
+        let (host, client_id, scopes) = (host.to_string(), client_id.to_string(), scopes.to_vec());
+        let result = self
+            .call(move |store| {
+                Box::pin(async move { store.load(&host, &client_id, &scopes).await })
+            })
+            .await;
+        match result {
+            Some(Ok(token)) => token.map(|token| {
+                let seen = self.has_seen(&token);
+                (token, seen)
+            }),
+            Some(Err(e)) => {
+                crate::klog::warn!(
+                    "Failed to load OAuth token from store (treating as miss): {}",
+                    e.code.slug()
+                );
+                None
+            }
+            None => {
+                crate::klog::warn!("OAuth token store load timed out (treating as miss)");
+                None
+            }
+        }
+    }
+
+    /// Saves `token`. An error or timeout is logged and swallowed: a failed
+    /// write must not fail an otherwise successful authentication.
+    async fn save(&self, host: &str, client_id: &str, scopes: &[String], token: &OAuthToken) {
+        let (host, client_id, scopes) = (host.to_string(), client_id.to_string(), scopes.to_vec());
+        let saved = token.clone();
+        let known = Arc::clone(&self.known_refresh_tokens);
+        let result = self
+            .call(move |store| {
+                Box::pin(async move {
+                    store.save(&host, &client_id, &scopes, &saved).await?;
+                    // Recorded on the call's thread, so a save that finishes
+                    // after the caller stopped waiting still counts as seen.
+                    remember_refresh_token(&known, saved.refresh_token.as_deref());
+                    Ok(())
+                })
+            })
+            .await;
+        match result {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                crate::klog::warn!("Failed to save OAuth token to store: {}", e.code.slug())
+            }
+            None => crate::klog::warn!("OAuth token store save timed out"),
+        }
+    }
+}
+
+/// How many refresh tokens a provider remembers. Enough to cover every token
+/// a store could still hold from this provider after a run of failed saves.
+const MAX_KNOWN_REFRESH_TOKENS: usize = 16;
+
+fn remember_refresh_token(
+    known: &std::sync::Mutex<std::collections::VecDeque<String>>,
+    refresh_token: Option<&str>,
+) {
+    let (Some(refresh_token), Ok(mut known)) = (refresh_token, known.lock()) else {
+        return;
+    };
+    if !known.iter().any(|t| t == refresh_token) {
+        if known.len() == MAX_KNOWN_REFRESH_TOKENS {
+            known.pop_front();
+        }
+        known.push_back(refresh_token.to_owned());
+    }
+}
+
+/// Saves `token` via the configured store; a no-op when persistence is off.
 ///
 /// Exists so the two save sites in the token-acquisition flow (post-refresh
-/// and post-browser-flow) cannot drift apart, in particular so neither can
-/// accidentally write an unencrypted token or write one when the user asked
-/// for no cache at all.
-fn save_to_cache(
-    passphrase: Option<&str>,
+/// and post-browser-flow) cannot drift apart.
+async fn persist_token(
+    persistence: &Option<PersistenceHandle>,
     host: &str,
     client_id: &str,
     scopes: &[String],
     token: &OAuthToken,
 ) {
-    match passphrase {
-        Some(passphrase) => TokenCache::save(host, client_id, scopes, token, passphrase),
-        None => crate::klog::debug!("Token cache disabled; not persisting token to disk"),
+    match persistence {
+        Some(persistence) => persistence.save(host, client_id, scopes, token).await,
+        None => crate::klog::debug!("Token persistence disabled; not saving token"),
     }
 }
 
@@ -143,12 +325,13 @@ pub struct AuthorizationCodeProvider {
     callback_timeout: Duration,
     /// Whether to open browser automatically (set to false in tests)
     open_browser: bool,
-    /// Passphrase for the on-disk token cache, or `None` when disk
-    /// caching is disabled. `Some` implies the cache is enabled: the
-    /// enabled-without-passphrase combination is rejected upstream in
-    /// [`crate::config::TokenCacheConfig::resolve`], so this field carries
-    /// both the "should I cache?" and "with what key?" decisions.
-    cache_passphrase: Option<String>,
+    /// Token store used to load a cached token before opening a browser and to
+    /// persist after every acquisition/refresh, or `None` when persistence is
+    /// disabled. `Session::open` installs the built-in encrypted disk cache
+    /// ([`DiskTokenCache`](crate::auth::oauth::persistence::DiskTokenCache))
+    /// here by default, or a caller-supplied store. See
+    /// [`crate::auth::oauth::persistence`].
+    token_persistence: Option<PersistenceHandle>,
     /// Tokio runtime handle captured from the constructing context;
     /// used to drive the async token exchange from the sync
     /// `get_auth_header` trait method safely whether or not the
@@ -244,7 +427,7 @@ impl AuthorizationCodeProvider {
             vec![callback_port],
             callback_timeout,
             None, // No token_endpoint override
-            None, // On-disk cache disabled: no passphrase available here
+            None, // No token store: persistence disabled
         )
         .await
     }
@@ -257,8 +440,7 @@ impl AuthorizationCodeProvider {
     /// `cache_passphrase` is `Some` to enable the encrypted on-disk token
     /// cache and `None` to disable it; the enabled-but-passphraseless case is
     /// rejected upstream by [`crate::config::TokenCacheConfig::resolve`].
-    // The "full config" constructor is a flat parameter list by design — it is
-    // the single place every U2M knob is threaded in from `Session::open`.
+    /// [`Self::new_with_token_store`] takes any [`TokenPersistence`] instead.
     #[allow(clippy::too_many_arguments)]
     pub async fn new_with_full_config(
         host: &str,
@@ -270,6 +452,43 @@ impl AuthorizationCodeProvider {
         token_endpoint_override: Option<String>,
         cache_passphrase: Option<String>,
     ) -> Result<Self> {
+        Self::new_with_token_store(
+            host,
+            client_id,
+            http_client,
+            scopes,
+            callback_ports,
+            callback_timeout,
+            token_endpoint_override,
+            cache_passphrase.map(|passphrase| {
+                Arc::new(DiskTokenCache::new(passphrase)) as Arc<dyn TokenPersistence>
+            }),
+        )
+        .await
+    }
+
+    /// Like [`Self::new_with_full_config`], loading and saving tokens through
+    /// `token_persistence` (the built-in disk cache or a caller-supplied
+    /// store), or keeping them in memory only when it is `None`.
+    // The "full config" constructor is a flat parameter list by design — it is
+    // the single place every U2M knob is threaded in from `Session::open`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_token_store(
+        host: &str,
+        client_id: &str,
+        http_client: &Arc<DatabricksHttpClient>,
+        scopes: Vec<String>,
+        callback_ports: Vec<u16>,
+        callback_timeout: Duration,
+        token_endpoint_override: Option<String>,
+        token_persistence: Option<Arc<dyn TokenPersistence>>,
+    ) -> Result<Self> {
+        let token_persistence = token_persistence.map(|store| PersistenceHandle {
+            store,
+            timeout: DEFAULT_TOKEN_STORE_TIMEOUT,
+            known_refresh_tokens: Arc::default(),
+            call_in_flight: Arc::default(),
+        });
         // Discover OIDC endpoints (unless token_endpoint is overridden, we still need auth endpoint)
         let endpoints = OidcEndpoints::discover(host, http_client).await?;
 
@@ -279,27 +498,36 @@ impl AuthorizationCodeProvider {
         // Create token store
         let token_store = TokenStore::new();
 
-        // Try loading cached token. A `None` passphrase means the on-disk
-        // cache is disabled, so the file is never even read — the in-memory
-        // TokenStore above still reuses and refreshes within this process.
-        if let Some(cached_token) = cache_passphrase
-            .as_deref()
-            .and_then(|passphrase| TokenCache::load(host, client_id, &scopes, passphrase))
-        {
-            // Check if the cached token has a refresh token
-            if cached_token.refresh_token.is_some() {
-                crate::klog::debug!("Loaded cached token with refresh_token for U2M flow");
-                // Store the cached token - TokenStore will handle refresh if needed
-                // We need to manually insert it since get_or_refresh expects to call the closure
-                // Let's trigger a get_or_refresh with a closure that returns the cached token
-                let _ = token_store.get_or_refresh(move || Ok(cached_token.clone()));
-            } else {
-                crate::klog::debug!("Cached token has no refresh_token, will trigger browser flow");
+        // Try loading a cached token. A `None` store means persistence is
+        // disabled, so nothing is read — the in-memory TokenStore above still
+        // reuses and refreshes within this process. Per the TokenPersistence
+        // contract a load error is treated as a cache miss (browser flow on
+        // first auth), never fatal.
+        if let Some(persistence) = &token_persistence {
+            match persistence
+                .load(host, client_id, &scopes)
+                .await
+                .map(|(token, _)| token)
+            {
+                Some(cached_token) if cached_token.refresh_token.is_some() => {
+                    crate::klog::debug!("Loaded cached token with refresh_token for U2M flow");
+                    persistence.remember_refresh_token(cached_token.refresh_token.as_deref());
+                    // Seed the in-memory TokenStore; it will refresh if needed.
+                    let _ = token_store.get_or_refresh(move || Ok(cached_token.clone()));
+                }
+                Some(_) => {
+                    crate::klog::debug!(
+                        "Cached token has no refresh_token, will trigger browser flow"
+                    );
+                }
+                None => {
+                    crate::klog::debug!(
+                        "No cached token found for U2M flow, will trigger browser flow on first auth"
+                    );
+                }
             }
         } else {
-            crate::klog::debug!(
-                "No cached token found for U2M flow, will trigger browser flow on first auth"
-            );
+            crate::klog::debug!("Token persistence disabled; browser flow on first auth");
         }
 
         Ok(Self {
@@ -313,7 +541,7 @@ impl AuthorizationCodeProvider {
             callback_ports,
             callback_timeout,
             open_browser: true,
-            cache_passphrase,
+            token_persistence,
             // `new_with_full_config` is `async`, so we're guaranteed
             // to be inside a tokio runtime here. Capture that handle
             // so `get_auth_header` can dispatch correctly later via
@@ -331,6 +559,14 @@ impl AuthorizationCodeProvider {
     #[doc(hidden)]
     pub fn suppress_browser(&mut self) {
         self.open_browser = false;
+    }
+
+    /// Overrides how long one token-store call may take (tests only).
+    #[doc(hidden)]
+    pub fn set_token_store_timeout(&mut self, timeout: Duration) {
+        if let Some(persistence) = &mut self.token_persistence {
+            persistence.timeout = timeout;
+        }
     }
 }
 
@@ -365,11 +601,26 @@ impl AuthProvider for AuthorizationCodeProvider {
         let callback_timeout = self.callback_timeout;
         let open_browser = self.open_browser;
         let http_client = self.http_client.clone();
-        let cache_passphrase = self.cache_passphrase.clone();
+        let token_persistence = self.token_persistence.clone();
+        let held_tokens = self.token_store.clone();
 
         // Get or refresh token via TokenStore
         let runtime_handle = self.runtime_handle.clone();
         let token = self.token_store.get_or_refresh(move || {
+            // The token this session holds, read here rather than before the
+            // call: this closure runs under the refresh flag, so it sees a
+            // refresh another caller finished after this one saw the token
+            // expire, and does not repeat it.
+            let held_token = held_tokens.current();
+            if let Some(token) = held_token
+                .as_ref()
+                .filter(|t| !t.is_expired() && !t.is_stale())
+            {
+                return Ok(token.clone());
+            }
+            // Kept so a store that misses or fails mid-session does not send
+            // the session back to the browser.
+            let held_token = held_token.filter(|t| t.refresh_token.is_some());
             let http_client = super::upgrade_http_client(&http_client)?;
             // Execute async token fetch/refresh via the kernel's
             // captured runtime handle. `block_on_in_runtime`
@@ -377,13 +628,53 @@ impl AuthProvider for AuthorizationCodeProvider {
             // inside a runtime, direct `block_on` otherwise. See
             // `crate::util::runtime`.
             block_on_in_runtime(&runtime_handle, async {
-                    // Try loading from cache first (skipped entirely when
-                    // on-disk caching is disabled).
-                    if let Some(cached_token) = cache_passphrase
-                        .as_deref()
-                        .and_then(|p| TokenCache::load(&host, &client_id, &scopes, p))
+                    // Try loading from the store first (skipped when
+                    // persistence is disabled; a load error is treated as a
+                    // miss and falls through to the browser flow).
+                    let cached_token = match &token_persistence {
+                        Some(persistence) => persistence.load(&host, &client_id, &scopes).await,
+                        None => None,
+                    };
+                    // This closure runs only when the in-memory token is
+                    // missing, stale or expired, so a fresh stored token was
+                    // saved by another session sharing the store. Use it
+                    // rather than spend the refresh token again. A seen
+                    // refresh token is reused only when it is the held one
+                    // (an IdP that does not rotate it) with a newer access
+                    // token; otherwise it may already be rotated.
+                    let reusable = |t: &OAuthToken, seen: bool| {
+                        t.refresh_token.is_some()
+                            && !t.is_stale()
+                            && !t.is_expired()
+                            && (!seen
+                                || held_token.as_ref().is_some_and(|h| {
+                                    h.refresh_token == t.refresh_token
+                                        && h.access_token != t.access_token
+                                }))
+                    };
+                    if let Some((cached_token, _)) =
+                        cached_token.as_ref().filter(|(t, seen)| reusable(t, *seen))
                     {
-                        if let Some(ref refresh_token_str) = cached_token.refresh_token {
+                        crate::klog::debug!("Using a fresh token from the token store");
+                        if let Some(persistence) = &token_persistence {
+                            persistence.remember_refresh_token(cached_token.refresh_token.as_deref());
+                        }
+                        return Ok(cached_token.clone());
+                    }
+                    // Refresh with the held token unless another session has
+                    // stored a newer one: after a failed save the store still
+                    // holds a token this provider has seen, whose refresh token
+                    // it may already have rotated.
+                    let refresh_token = match (
+                        cached_token.filter(|(t, _)| t.refresh_token.is_some()),
+                        held_token,
+                    ) {
+                        (Some((_, true)), Some(held)) => held.refresh_token,
+                        (Some((stored, _)), _) => stored.refresh_token,
+                        (None, held) => held.and_then(|t| t.refresh_token),
+                    };
+                    {
+                        if let Some(ref refresh_token_str) = refresh_token {
                             // Try refreshing the token
                             crate::klog::debug!("Attempting to refresh token via refresh_token");
 
@@ -410,6 +701,12 @@ impl AuthProvider for AuthorizationCodeProvider {
                             {
                                 Ok(token_response) => {
                                     crate::klog::debug!("Token refresh successful");
+                                    // That refresh token is spent now, so a store
+                                    // still holding it (if the save below fails)
+                                    // holds nothing newer.
+                                    if let Some(persistence) = &token_persistence {
+                                        persistence.remember_refresh_token(Some(refresh_token_str));
+                                    }
                                     // Convert to OAuthToken
                                     let access_token =
                                         token_response.access_token().secret().to_string();
@@ -439,15 +736,20 @@ impl AuthProvider for AuthorizationCodeProvider {
                                         refresh_token_result,
                                         scopes_result,
                                     );
+                                    if let Some(persistence) = &token_persistence {
+                                        persistence
+                                            .remember_refresh_token(token.refresh_token.as_deref());
+                                    }
 
-                                    // Save to cache (no-op when disabled)
-                                    save_to_cache(
-                                        cache_passphrase.as_deref(),
+                                    // Save via the store (no-op when disabled)
+                                    persist_token(
+                                        &token_persistence,
                                         &host,
                                         &client_id,
                                         &scopes,
                                         &token,
-                                    );
+                                    )
+                                    .await;
                                     return Ok(token);
                                 }
                                 Err(e) => {
@@ -568,14 +870,8 @@ impl AuthProvider for AuthorizationCodeProvider {
                         scopes_result,
                     );
 
-                    // Save to cache (no-op when disabled)
-                    save_to_cache(
-                        cache_passphrase.as_deref(),
-                        &host,
-                        &client_id,
-                        &scopes,
-                        &token,
-                    );
+                    // Save via the store (no-op when disabled)
+                    persist_token(&token_persistence, &host, &client_id, &scopes, &token).await;
 
                     Ok(token)
             })
@@ -589,6 +885,7 @@ impl AuthProvider for AuthorizationCodeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::oauth::cache::TokenCache;
     use crate::client::http::HttpClientConfig;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -679,6 +976,74 @@ mod tests {
             .expect("Failed to get auth header");
 
         assert_eq!(auth_header, "Bearer refreshed-access-token");
+    }
+
+    #[test]
+    fn persistence_handle_debug_omits_the_remembered_refresh_token() {
+        let handle = PersistenceHandle {
+            store: Arc::new(crate::auth::oauth::persistence::DiskTokenCache::new(
+                "passphrase".to_string(),
+            )),
+            timeout: DEFAULT_TOKEN_STORE_TIMEOUT,
+            known_refresh_tokens: Arc::new(std::sync::Mutex::new(
+                ["distinctive-refresh-value".to_string()].into(),
+            )),
+            call_in_flight: Arc::default(),
+        };
+        let debug = format!("{handle:?}");
+        assert!(!debug.contains("distinctive-refresh-value"), "{debug}");
+    }
+
+    /// With persistence disabled there is nothing to load, so an expired token
+    /// refreshes with the refresh token the provider holds (the browser flow
+    /// would time out and fail the request).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_token_refreshes_without_a_store() {
+        let mock_server = MockServer::start().await;
+        mock_oidc_discovery(&mock_server).await;
+        Mock::given(method("POST"))
+            .and(path("/oidc/v1/token"))
+            .and(body_string_contains("refresh_token=held-refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "refreshed",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "next-refresh",
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let http_client = Arc::new(
+            DatabricksHttpClient::with_default_retry(HttpClientConfig::default())
+                .expect("Failed to create HTTP client"),
+        );
+        let scopes = vec!["all-apis".to_string(), "offline_access".to_string()];
+        let mut provider = AuthorizationCodeProvider::new_with_token_store(
+            &mock_server.uri(),
+            "test-client-id",
+            &http_client,
+            scopes.clone(),
+            vec![0],
+            Duration::from_secs(1),
+            None,
+            None,
+        )
+        .await
+        .expect("Failed to create provider");
+        provider.suppress_browser();
+        let held = OAuthToken::new(
+            "held".to_string(),
+            "Bearer".to_string(),
+            1,
+            Some("held-refresh".to_string()),
+            scopes,
+        );
+        provider
+            .token_store
+            .get_or_refresh(move || Ok(held))
+            .unwrap();
+
+        assert_eq!(provider.get_auth_header().unwrap(), "Bearer refreshed");
     }
 
     #[tokio::test(flavor = "multi_thread")]

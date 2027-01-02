@@ -6,8 +6,8 @@ Licensed under the Apache License, Version 2.0.
 # OAuth token persistence on the kernel path (PECOBLR-4146)
 
 **Status:** Decided. **PuPr:** kernel-owned persistence (enable / disable /
-locate the built-in encrypted disk cache). **Post-GA:** caller-supplied custom
-token store, only if a named consumer needs a non-file sink.
+locate the built-in encrypted disk cache) — shipped. **Post-GA:**
+caller-supplied custom token store — implemented (see *Post-GA — as built*).
 **Parent:** PECOBLR-3727 (databricks-sql-kernel Reyden support).
 
 ## Problem
@@ -140,6 +140,31 @@ multi-tenant server sharing tokens in a DB). Until then it stays deferred.
 and compiles / unit-tests clean; it lives in the branch history of the initial
 PECOBLR-4146 PR. **It was not E2E-tested against live Node/Python U2M** — that,
 plus a named requirement, is the gate before it ships.
+
+## Post-GA — as built
+
+The custom store follows the design above, with these changes from review:
+
+- `SessionBuilder::u2m_token_store(store)` attaches it, as an optional
+  `SessionConfig` field, so `AuthConfig` is unchanged and the change is
+  additive. Opening a non-U2M session with a store fails with
+  `InvalidArgument`.
+- Each `load`/`save` runs on its own thread under a 30s timeout, so a store
+  that blocks inline (Python GIL, a cgo call) or hangs cannot hang connect or
+  queries. One call runs at a time: while a timed-out call is still running,
+  later calls fail at once (a load is a miss, a save is skipped).
+- Mid-session, the kernel refreshes with the token it holds unless another
+  session has stored one it has not seen, and uses the held refresh token when
+  the store misses or fails, rather than opening a browser. A fresh token another session saved is reused
+  instead of refreshing again.
+- `token_from_store_json` accepts the connectors' smaller tokens (expiry from
+  the JWT, stale threshold from the token's full lifetime).
+- Bindings: napi `openSession(..., tokenLoad, tokenSave)`, pyo3
+  `Session(token_store=...)`, and the C ABI
+  `kernel_session_config_set_u2m_token_store`. The connectors key their
+  host-keyed stores on the host as configured, exactly as their Thrift path does,
+  and skip the store where Thrift uses Azure Entra (its tokens are not
+  interchangeable with the kernel's in-house flow).
 
 ## Testing
 

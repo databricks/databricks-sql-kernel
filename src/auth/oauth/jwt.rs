@@ -36,6 +36,29 @@ struct Claims {
     iss: Option<String>,
 }
 
+/// Lifetime claims, kept apart from [`Claims`] and untyped so an IdP's
+/// non-integer `NumericDate` cannot make issuer parsing fail.
+#[derive(Debug, Deserialize)]
+struct LifetimeClaims {
+    exp: Option<serde_json::Value>,
+    iat: Option<serde_json::Value>,
+}
+
+fn payload<T: serde::de::DeserializeOwned>(token: &str) -> Option<T> {
+    // A JWT is `header.payload.signature`; the payload is the middle segment.
+    let payload_b64 = token.split('.').nth(1)?;
+    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    serde_json::from_slice(&payload_bytes).ok()
+}
+
+/// A `NumericDate` claim as whole seconds; fractional values are truncated.
+fn numeric_date(value: Option<serde_json::Value>) -> Option<i64> {
+    let value = value?;
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|seconds| seconds as i64))
+}
+
 /// Decodes the payload of a JWT without verifying its signature and returns
 /// the `iss` claim.
 ///
@@ -44,11 +67,17 @@ struct Claims {
 /// or when the `iss` claim is absent or empty. Callers treat `None` as "not a
 /// federatable token — use it as-is".
 pub(crate) fn issuer(token: &str) -> Option<String> {
-    // A JWT is `header.payload.signature`; the payload is the middle segment.
-    let payload_b64 = token.split('.').nth(1)?;
-    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
-    let claims: Claims = serde_json::from_slice(&payload_bytes).ok()?;
-    claims.iss.filter(|iss| !iss.is_empty())
+    payload::<Claims>(token)?.iss.filter(|iss| !iss.is_empty())
+}
+
+/// Decodes the payload of a JWT without verifying its signature and returns
+/// its `exp` and `iat` claims in seconds since the Unix epoch, each `None`
+/// when absent or not a number (or when the input is not a JWT).
+pub(crate) fn lifetime(token: &str) -> (Option<i64>, Option<i64>) {
+    match payload::<LifetimeClaims>(token) {
+        Some(claims) => (numeric_date(claims.exp), numeric_date(claims.iat)),
+        None => (None, None),
+    }
 }
 
 #[cfg(test)]
@@ -73,6 +102,26 @@ mod tests {
             issuer(&token).as_deref(),
             Some("https://adb-123.4.azuredatabricks.net/oidc")
         );
+    }
+
+    #[test]
+    fn extracts_lifetime_claims() {
+        let token = jwt_with_payload(
+            serde_json::json!({ "exp": 1_736_274_838i64, "iat": 1_736_271_238.7 }),
+        );
+        assert_eq!(lifetime(&token), (Some(1_736_274_838), Some(1_736_271_238)));
+        assert_eq!(lifetime("dapi-not-a-jwt"), (None, None));
+        let token = jwt_with_payload(serde_json::json!({ "exp": "soon" }));
+        assert_eq!(lifetime(&token), (None, None));
+    }
+
+    #[test]
+    fn non_integer_expiry_does_not_hide_the_issuer() {
+        let token = jwt_with_payload(serde_json::json!({
+            "iss": "https://idp.example.com",
+            "exp": 1_736_274_838.5,
+        }));
+        assert_eq!(issuer(&token).as_deref(), Some("https://idp.example.com"));
     }
 
     #[test]
