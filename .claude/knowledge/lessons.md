@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-29 -->
 
 ## Public API and bindings
 - L-0001 (4×, #250 #184 #372): Preserve public Rust compatibility: non-exhaustive structs need external builders, public enums need fallback arms, and breaking 1.x type changes require a major release.
@@ -103,12 +103,13 @@
 - L-0086 (2×, #293 #312): Sequence concurrency tests so operations truly overlap and bound both client/server waits. A fixed mock accept-count wait can otherwise hang on a missing retry.
 - L-0087 (2×, #326 #454 #462): Test singleton/env/global-subscriber behavior in child processes or separate integration-test binaries; cargo unit tests share one process and global state.
 - L-0088 (4×, #288 #316 #425): Root cargo commands omit standalone adbc/pyo3/napi workspaces. Target each manifest and lockfile, align CI/local feature flags, and ensure filtered jobs actually execute feature-gated tests.
-- L-0089 (1×, #287): Keep PyO3 extension-module off for Rust cargo tests; enable it for maturin wheel builds where the interpreter supplies libpython symbols.
+- L-0089 (2×, #584 #287): PyO3 Rust cargo tests embed libpython: keep extension-module off (enable it only for maturin wheels), and with uv-managed Python run cargo test via uv run --no-sync with sysconfig LIBDIR prepended to LD_LIBRARY_PATH.
 - L-0090 (1×, #288): Compare floating-point values with guards/if, not literal match patterns that trigger the illegal_floating_point_literal_pattern lint under -D warnings.
 - L-0091 (1×, #333): Avoid PowerShell automatic-variable names such as $host, $profile and $error for locals; use distinct task-specific names.
 - L-0092 (2×, #333 #429): Keep required checks always present. Compute path changes from BASE...HEAD with full history and include standalone workspaces plus their root path dependencies.
 - L-0093 (1×, #429): repository_dispatch 204 only acknowledges delivery. Sender-owned checks need cancellation/failure completion and stale-check expiry; list check runs with filter: all.
 - L-0094 (2×, #411 #412 #473): Regenerate dependency pins on the normal toolchain with a healthy registry. Inspect every lockfile for unrelated downgrades/checksum drift and validate locked builds.
+- L-0190 (1×, #584): Hosted macOS runners can't reach private repos or Cargo proxies reliably: cargo vendor --locked on the protected runner, pass source+vendor+.cargo/config.toml as an artifact, build with CARGO_NET_OFFLINE=true.
 
 ## Review follow-up [phase=review,followup]
 - L-0095 (1×, #257): Before claiming a review finding is already fixed or a symbol exists, reread HEAD and cite its current lines; remembered or partial source reads waste review rounds.
